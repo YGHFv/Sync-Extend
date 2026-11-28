@@ -23,6 +23,8 @@ pub(crate) mod payload_schema;
 pub(crate) mod schema;
 pub(crate) mod terminal;
 pub(crate) mod terminal_schema;
+mod capacity_read;
+pub(crate) use capacity_read::read as capacity_charges;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct StorageRetirementAdmission {
@@ -324,7 +326,11 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<StorageRetirementAdmi
 }
 
 pub(crate) fn outstanding(connection: &Connection) -> Result<TreeStorageCharge> {
-    let count = audit(connection)?
+    charge(&audit(connection)?)
+}
+
+fn charge(admissions: &[StorageRetirementAdmission]) -> Result<TreeStorageCharge> {
+    let count = admissions
         .iter()
         .filter(|row| row.content_fenced)
         .count() as u64;

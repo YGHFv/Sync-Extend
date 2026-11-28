@@ -38,6 +38,21 @@ fn marker(request: &EntryId, activation: &EntryId) -> Vec<u8> {
 }
 
 pub(crate) fn audit(connection: &Connection) -> Result<Vec<StorageRetirementOwnerReceipt>> {
+    preflight_family(connection)?;
+    let admissions = super::audit(connection)?;
+    let result = audit_core(connection, &admissions)?;
+    super::terminal::validate_releases(connection, &admissions, &result)?;
+    Ok(result)
+}
+
+pub(super) fn audit_in_phase(phase: &super::capacity_read::ReadPhase<'_>,
+    admissions: &[super::StorageRetirementAdmission]) -> Result<Vec<StorageRetirementOwnerReceipt>> {
+    let connection = phase.connection()?;
+    preflight_family(connection)?;
+    audit_core(connection, admissions)
+}
+
+fn preflight_family(connection: &Connection) -> Result<()> {
     owner_schema::validate(connection)?;
     preflight(
         connection,
@@ -45,7 +60,11 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<StorageRetirementOwne
         crate::limits::MAX_ENTRIES,
         crate::limits::MAX_ENTRIES as u64 * 1024,
     )?;
-    let admissions = super::audit(connection)?;
+    Ok(())
+}
+
+fn audit_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission])
+    -> Result<Vec<StorageRetirementOwnerReceipt>> {
     let clock: Option<u64> = connection
         .query_row(
             "SELECT observed_at_ms FROM main.storage_retirement_clock WHERE singleton=1",
@@ -138,12 +157,19 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<StorageRetirementOwne
     if orphan {
         return Err(invalid());
     }
-    super::terminal::validate_releases(connection, &admissions, &result)?;
     Ok(result)
 }
 
 pub(crate) fn outstanding(connection: &Connection) -> Result<TreeStorageCharge> {
     audit(connection)?;
+    outstanding_core(connection)
+}
+
+pub(super) fn outstanding_in_phase(phase: &super::capacity_read::ReadPhase<'_>) -> Result<TreeStorageCharge> {
+    outstanding_core(phase.connection()?)
+}
+
+fn outstanding_core(connection: &Connection) -> Result<TreeStorageCharge> {
     let count: u64 = connection.query_row(
         "SELECT count(*) FROM main.storage_retirement_owner_activations a
          WHERE NOT EXISTS(SELECT 1 FROM main.storage_retirement_owner_creations c

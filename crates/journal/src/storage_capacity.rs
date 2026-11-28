@@ -376,7 +376,8 @@ impl crate::JournalReadView<'_> {
                 charge: internal,
             });
         }
-        let retirement = crate::storage_retirement::outstanding(view.connection)?;
+        let retirement_charges = crate::storage_retirement::capacity_charges(view.connection)?;
+        let retirement = retirement_charges.retirement;
         let unix_retirement = crate::storage_retirement_unix::outstanding(view.connection)?;
         if unix_retirement.rows != 0 {
             liabilities.obligations.push(JournalCapacityObligation {
@@ -393,12 +394,10 @@ impl crate::JournalReadView<'_> {
                 charge: unix_native,
             });
         }
-        let retirement_owner = crate::storage_retirement::owner::outstanding(view.connection)?;
-        let retirement_payload = crate::storage_retirement::payload::outstanding(view.connection)?;
-        let retirement_disposal =
-            crate::storage_retirement::disposal::outstanding(view.connection)?;
-        let retirement_terminal =
-            crate::storage_retirement::terminal::outstanding(view.connection)?;
+        let retirement_owner = retirement_charges.owner;
+        let retirement_payload = retirement_charges.payload;
+        let retirement_disposal = retirement_charges.disposal;
+        let retirement_terminal = retirement_charges.terminal;
         if retirement_terminal.rows != 0 {
             liabilities.obligations.push(JournalCapacityObligation {
                 family: "storage_retirement_restored_marker_terminal",

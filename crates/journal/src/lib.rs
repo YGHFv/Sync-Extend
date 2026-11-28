@@ -11,6 +11,12 @@ const SCHEMA_VERSION: u32 = 74;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
+    #[error("retirement capacity read failed: {first}; terminal observation failed: {terminal}")]
+    RetirementCapacityRead {
+        #[source]
+        first: Box<JournalError>,
+        terminal: Box<JournalError>,
+    },
     #[error("journal filesystem error: {0}")]
     Io(#[from] std::io::Error),
     #[error("journal database error: {0}")]

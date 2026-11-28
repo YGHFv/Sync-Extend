@@ -53,6 +53,20 @@ pub(super) fn audit_with_owners(
     connection: &Connection,
     owners: &[super::owner::StorageRetirementOwnerReceipt],
 ) -> Result<Vec<StorageRetirementPayloadReport>> {
+    preflight_family(connection)?;
+    let admissions = super::audit(connection)?;
+    audit_core(connection, &admissions, owners)
+}
+
+pub(super) fn audit_in_phase(phase: &super::capacity_read::ReadPhase<'_>,
+    admissions: &[super::StorageRetirementAdmission], owners: &[super::owner::StorageRetirementOwnerReceipt])
+    -> Result<Vec<StorageRetirementPayloadReport>> {
+    let connection = phase.connection()?;
+    preflight_family(connection)?;
+    audit_core(connection, admissions, owners)
+}
+
+fn preflight_family(connection: &Connection) -> Result<()> {
     payload_schema::validate(connection)?;
     preflight(
         connection,
@@ -60,7 +74,11 @@ pub(super) fn audit_with_owners(
         crate::limits::MAX_ENTRIES,
         crate::limits::MAX_ENTRIES as u64 * 1024,
     )?;
-    let admissions = super::audit(connection)?;
+    Ok(())
+}
+
+fn audit_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission],
+    owners: &[super::owner::StorageRetirementOwnerReceipt]) -> Result<Vec<StorageRetirementPayloadReport>> {
     let clock: Option<u64> = connection
         .query_row(
             "SELECT observed_at_ms FROM main.storage_retirement_clock WHERE singleton=1",
@@ -121,9 +139,24 @@ pub(super) fn audit_with_owners(
 }
 
 pub(crate) fn outstanding(connection: &Connection) -> Result<TreeStorageCharge> {
-    let mut result = TreeStorageCharge::default();
     let disposals = super::disposal::audit(connection)?;
-    for owner in audit(connection)? {
+    let payloads = audit(connection)?;
+    let result = outstanding_report_core(&payloads, &disposals)?;
+    let unresolved = super::owner::outstanding(connection)?.rows;
+    outstanding_unresolved(result, unresolved)
+}
+
+pub(super) fn outstanding_in_phase(phase: &super::capacity_read::ReadPhase<'_>,
+    payloads: &[StorageRetirementPayloadReport], disposals: &[super::disposal::StorageRetirementDisposalReport],
+    unresolved: u64) -> Result<TreeStorageCharge> {
+    phase.connection()?;
+    outstanding_unresolved(outstanding_report_core(payloads, disposals)?, unresolved)
+}
+
+fn outstanding_report_core(payloads: &[StorageRetirementPayloadReport],
+    disposals: &[super::disposal::StorageRetirementDisposalReport]) -> Result<TreeStorageCharge> {
+    let mut result = TreeStorageCharge::default();
+    for owner in payloads {
         let disposed = disposals
             .iter()
             .find(|r| r.request_id == owner.request_id)
@@ -139,9 +172,12 @@ pub(crate) fn outstanding(connection: &Connection) -> Result<TreeStorageCharge> 
             rows.checked_mul(EVENT_PEAK).ok_or_else(invalid)?,
         )?;
     }
+    Ok(result)
+}
+
+fn outstanding_unresolved(mut result: TreeStorageCharge, unresolved: u64) -> Result<TreeStorageCharge> {
     // Activation already owns an eventual receipt and must reserve all future
     // payload liabilities before the original CREATE, even after process death.
-    let unresolved = super::owner::outstanding(connection)?.rows;
     result.rows = add(result.rows, unresolved.checked_mul(4).ok_or_else(invalid)?)?;
     result.logical_bytes = add(
         result.logical_bytes,

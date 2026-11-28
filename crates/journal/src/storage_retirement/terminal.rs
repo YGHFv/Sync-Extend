@@ -61,6 +61,18 @@ pub(super) fn validate_releases(
     }
     let restored = audit_with_owners(connection, owners)?;
     let deleted = super::disposal::audit_with_owners(connection, owners)?;
+    validate_releases_core(connection, admissions, owners, &restored, &deleted)
+}
+
+pub(super) fn validate_releases_in_phase(phase: &super::capacity_read::ReadPhase<'_>,
+    admissions: &[super::StorageRetirementAdmission], owners: &[super::owner::StorageRetirementOwnerReceipt],
+    restored: &[StorageRetirementTerminalReport], deleted: &[super::disposal::StorageRetirementDisposalReport]) -> Result<()> {
+    validate_releases_core(phase.connection()?, admissions, owners, restored, deleted)
+}
+
+fn validate_releases_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission],
+    owners: &[super::owner::StorageRetirementOwnerReceipt], restored: &[StorageRetirementTerminalReport],
+    deleted: &[super::disposal::StorageRetirementDisposalReport]) -> Result<()> {
     for owner in owners {
         let admission = admissions
             .iter()
@@ -100,6 +112,23 @@ fn audit_with_owners(
     connection: &Connection,
     owners: &[super::owner::StorageRetirementOwnerReceipt],
 ) -> Result<Vec<StorageRetirementTerminalReport>> {
+    preflight_family(connection)?;
+    let admissions = super::audit(connection)?;
+    let payloads = super::payload::audit_with_owners(connection, owners)?;
+    let disposals = super::disposal::audit_with_owners(connection, owners)?;
+    audit_core(connection, &admissions, owners, &payloads, &disposals)
+}
+
+pub(super) fn audit_in_phase(phase: &super::capacity_read::ReadPhase<'_>,
+    admissions: &[super::StorageRetirementAdmission], owners: &[super::owner::StorageRetirementOwnerReceipt],
+    payloads: &[super::payload::StorageRetirementPayloadReport], disposals: &[super::disposal::StorageRetirementDisposalReport])
+    -> Result<Vec<StorageRetirementTerminalReport>> {
+    let connection = phase.connection()?;
+    preflight_family(connection)?;
+    audit_core(connection, admissions, owners, payloads, disposals)
+}
+
+fn preflight_family(connection: &Connection) -> Result<()> {
     terminal_schema::validate(connection)?;
     preflight(
         connection,
@@ -107,9 +136,12 @@ fn audit_with_owners(
         crate::limits::MAX_ENTRIES,
         crate::limits::MAX_ENTRIES as u64 * 1024,
     )?;
-    let admissions = super::audit(connection)?;
-    let payloads = super::payload::audit_with_owners(connection, owners)?;
-    let disposals = super::disposal::audit_with_owners(connection, owners)?;
+    Ok(())
+}
+
+fn audit_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission],
+    owners: &[super::owner::StorageRetirementOwnerReceipt], payloads: &[super::payload::StorageRetirementPayloadReport],
+    disposals: &[super::disposal::StorageRetirementDisposalReport]) -> Result<Vec<StorageRetirementTerminalReport>> {
     let clock: Option<u64> = connection
         .query_row(
             "SELECT observed_at_ms FROM main.storage_retirement_clock WHERE singleton=1",
@@ -195,6 +227,18 @@ pub(crate) fn outstanding(connection: &Connection) -> Result<TreeStorageCharge> 
     let reports = audit(connection)?;
     let disposals = super::disposal::audit(connection)?;
     let unresolved = super::owner::outstanding(connection)?.rows;
+    outstanding_core(&reports, &disposals, unresolved)
+}
+
+pub(super) fn outstanding_in_phase(phase: &super::capacity_read::ReadPhase<'_>,
+    reports: &[StorageRetirementTerminalReport], disposals: &[super::disposal::StorageRetirementDisposalReport],
+    unresolved: u64) -> Result<TreeStorageCharge> {
+    phase.connection()?;
+    outstanding_core(reports, disposals, unresolved)
+}
+
+fn outstanding_core(reports: &[StorageRetirementTerminalReport],
+    disposals: &[super::disposal::StorageRetirementDisposalReport], unresolved: u64) -> Result<TreeStorageCharge> {
     let mut result = TreeStorageCharge {
         rows: unresolved.checked_mul(2).ok_or_else(invalid)?,
         logical_bytes: unresolved.checked_mul(2 * PEAK).ok_or_else(invalid)?,
