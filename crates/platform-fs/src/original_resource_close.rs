@@ -125,6 +125,16 @@ impl WindowsOriginalCloseAttempt {
     pub fn note_error(&mut self, error: io::Error) {
         self.first_error.get_or_insert(error);
     }
+    /// Preserve the actual error object even if another failure is already
+    /// first. Used by publication scopes whose error may itself retain owners.
+    /// The extra error has no retry/effect authority and lives until process exit.
+    pub fn note_error_retaining(&mut self, error: io::Error) {
+        if self.first_error.is_some() {
+            let _ = Box::leak(Box::new(error));
+        } else {
+            self.first_error = Some(error);
+        }
+    }
     /// Only platform-native owners call this after CloseHandle has actually
     /// succeeded on their original non-File HANDLE, such as a mapping section.
     pub(crate) fn note_actual_handle_closed(&mut self) {

@@ -114,6 +114,7 @@ pub use protected_artifact_unix::fresh_native::{
 };
 #[cfg(windows)]
 pub use windows::{
+    OriginalPublishedFileWriter, OriginalWriterPublicationFailure, OriginalHandleReader,
     regular_file_link_count, regular_file_matches_path, sqlite_main_file_identity,
     verify_regular_file, FreshExclusiveSqliteFile, GuardedReadFile, LockedDirectory,
     LockedDirectoryMutation, LockedFile, OriginalDirectoryCreation, OriginalFileCreation,

@@ -35,6 +35,7 @@ pub use protected_artifact::{
 #[path = "owned_file.rs"]
 mod owned_file;
 pub use owned_file::{
+    OriginalPublishedFileWriter, OriginalWriterPublicationFailure, OriginalHandleReader,
     FreshExclusiveSqliteFile, OriginalFileCreation, OriginalFileSealFailure, OwnedFileCreation,
     PublishedOriginalFile, ReacquiredNodeFile, ReacquiredNodeLock,
     ReleasedOriginalCoordinationFile, ReleasedOriginalFileIdentity, ReleasedOriginalReadFile,

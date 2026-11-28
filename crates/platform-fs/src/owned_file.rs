@@ -6,6 +6,10 @@ use super::{
 use crate::FileKey;
 use std::{fs::File, io, path::Path};
 
+#[path = "owned_file/writer_publication.rs"]
+mod writer_publication;
+pub use writer_publication::{OriginalPublishedFileWriter, OriginalWriterPublicationFailure};
+
 /// Original newly created READ|WRITE|DELETE file handle with no shared opens.
 /// Native success is not durable restart-safe ownership; callers journal intent
 /// before creation and the full identity before publication. Errors preserve
@@ -208,7 +212,7 @@ impl OriginalFileSealFailure {
     }
 
     pub fn close_into_attempt(self, attempt: &mut crate::WindowsOriginalCloseAttempt) {
-        attempt.note_error(self.error);
+        attempt.note_error_retaining(self.error);
         match self.original {
             OriginalFileSealFailureState::Creator(creator) => creator.close_into_attempt(attempt),
             OriginalFileSealFailureState::Sealed {
@@ -1432,4 +1436,110 @@ impl LockedDirectory {
         }
         Ok(Self { file })
     }
+}
+
+/// A NULL root means a simple-name rename within the source's current parent.
+/// The only other form accepts an actual retained parent; never a target path.
+fn rename_original_component(file: &File, parent: Option<&File>, name: &str) -> io::Result<()> {
+    use std::mem::{offset_of, size_of};
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::{
+        Foundation::{RtlNtStatusToDosError, HANDLE, STATUS_SUCCESS},
+        Storage::FileSystem::FILE_RENAME_INFO,
+        System::IO::IO_STATUS_BLOCK,
+    };
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtSetInformationFile(
+            handle: HANDLE,
+            status: *mut IO_STATUS_BLOCK,
+            information: *const std::ffi::c_void,
+            length: u32,
+            class: u32,
+        ) -> i32;
+    }
+    if name.is_empty()
+        || name.len() > 255
+        || name == "."
+        || name == ".."
+        || (parent.is_some() && name.starts_with('.'))
+        || name.ends_with(['.', ' '])
+        || name
+            .chars()
+            .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+    {
+        return Err(super::invalid("namespace relative rename safe component"));
+    }
+    let encoded: Vec<u16> = name.encode_utf16().collect();
+    let bytes = encoded
+        .len()
+        .checked_mul(2)
+        .ok_or_else(|| super::invalid("namespace name size"))?;
+    let length = offset_of!(FILE_RENAME_INFO, FileName)
+        .checked_add(bytes)
+        .ok_or_else(|| super::invalid("namespace rename structure size"))?
+        .max(size_of::<FILE_RENAME_INFO>());
+    let size =
+        u32::try_from(length).map_err(|_| super::invalid("namespace rename size conversion"))?;
+    let mut storage = vec![0usize; length.div_ceil(size_of::<usize>())];
+    let header = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+    let mut status = IO_STATUS_BLOCK::default();
+    // SAFETY: aligned zeroed header and counted UTF16 tail remain live; both
+    // native handles are retained, exact RootDirectory (or same-parent NULL)
+    // and replace=false. The name cannot contain a path separator.
+    let result = unsafe {
+        std::ptr::write(header, FILE_RENAME_INFO::default());
+        (*header).RootDirectory = parent.map_or(std::ptr::null_mut(), |parent| parent.as_raw_handle() as HANDLE);
+        (*header).FileNameLength = bytes as u32;
+        std::ptr::copy_nonoverlapping(
+            encoded.as_ptr(),
+            std::ptr::addr_of_mut!((*header).FileName).cast(),
+            encoded.len(),
+        );
+        NtSetInformationFile(
+            file.as_raw_handle() as HANDLE,
+            &mut status,
+            header.cast(),
+            size,
+            10,
+        )
+    };
+    if result != STATUS_SUCCESS {
+        // SAFETY: pointer-free conversion of the returned NTSTATUS.
+        return Err(io::Error::from_raw_os_error(
+            unsafe { RtlNtStatusToDosError(result) } as i32,
+        ));
+    }
+    Ok(())
+}
+
+
+/// A finite read borrow of one continuously held original HANDLE. The caller
+/// cannot obtain, clone or reopen the handle, and reads use explicit offsets.
+pub struct OriginalHandleReader<'original> {
+    file: &'original File,
+    key: FileKey,
+    length: u64,
+    offset: u64,
+}
+impl io::Read for OriginalHandleReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        use std::os::windows::fs::FileExt;
+        if self.offset == self.length || buffer.is_empty() { return Ok(0); }
+        regular(self.file, false)?;
+        if key(self.file)? != self.key || self.file.metadata()?.len() != self.length {
+            return Err(super::invalid("original finite reader identity/length changed"));
+        }
+        let count = buffer.len().min(64 * 1024).min((self.length - self.offset) as usize);
+        let read = self.file.seek_read(&mut buffer[..count], self.offset)?;
+        if read == 0 { return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "original finite reader short read")); }
+        self.offset += read as u64;
+        Ok(read)
+    }
+}
+fn original_reader(file: &File, maximum: u64) -> io::Result<OriginalHandleReader<'_>> {
+    regular(file, false)?;
+    let length = file.metadata()?.len();
+    if length > maximum { return Err(super::invalid("original reader exceeds admitted length")); }
+    Ok(OriginalHandleReader { file, key: key(file)?, length, offset: 0 })
 }
