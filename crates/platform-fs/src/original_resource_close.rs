@@ -123,7 +123,7 @@ impl WindowsOriginalCloseAttempt {
         }
     }
     pub fn note_error(&mut self, error: io::Error) {
-        self.first_error.get_or_insert(error);
+        self.note_error_retaining(error);
     }
     /// Preserve the actual error object even if another failure is already
     /// first. Used by publication scopes whose error may itself retain owners.
@@ -191,7 +191,7 @@ impl WindowsOriginalCloseAttempt {
         }
     }
     pub fn append_failure(&mut self, failure: WindowsOriginalResourceCloseFailure) {
-        self.note_error(failure.error);
+        self.note_error_retaining(failure.error);
         self.actual_closed_handles += failure.actual_closed_handles;
         self.original_files.extend(failure.original_files);
         self.original_artifact_parents
