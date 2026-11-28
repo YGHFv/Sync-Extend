@@ -5,6 +5,10 @@
 function New-SyncExtendProtectedRuntimeRows($Status) {
     if ($null -eq $Status) { return }
     Assert-SyncExtendViewObject $Status
+    if ($Status.Contains('metadata') -and $null -ne $Status.metadata) {
+        New-SyncExtendProtectedMetadataRows $Status
+        return
+    }
     if (!$Status.Contains('easytier')) { return }
     Assert-SyncExtendProtectedFields $Status @('easytier', 'runtime', 'gateway')
     $sidecar = $Status.easytier
@@ -23,6 +27,96 @@ function New-SyncExtendProtectedRuntimeRows($Status) {
         return
     }
     New-SyncExtendEasyTierView $sidecar.observation
+}
+
+function New-SyncExtendProtectedMetadataRows($Status) {
+    Assert-SyncExtendProtectedFields $Status @('runtime', 'gateway', 'metadata', 'application_budget')
+    if ($null -ne $Status.gateway) { throw 'The metadata role cannot claim a WebDAV gateway.' }
+    Assert-SyncExtendProtectedFields $Status.runtime @('actual_fresh_native_nodes_verified',
+        'actual_original_installed_files_verified', 'nodes')
+    foreach ($name in @('actual_fresh_native_nodes_verified', 'actual_original_installed_files_verified')) {
+        Assert-SyncExtendViewFlag $Status.runtime[$name]
+        if (!$Status.runtime[$name]) { throw 'The original metadata runtime is unverified.' }
+    }
+    Assert-SyncExtendViewList $Status.runtime.nodes 64
+    if ($Status.runtime.nodes.Count -lt 1) { throw 'The original metadata node is absent.' }
+    $metadata = $Status.metadata
+    Assert-SyncExtendProtectedFields $metadata @('completed_cycles', 'network_retries', 'last_cycle',
+        'listener', 'stopped', 'failed', 'first_error')
+    foreach ($name in @('completed_cycles', 'network_retries')) { $null = Get-SyncExtendViewInteger $metadata[$name] }
+    foreach ($name in @('stopped', 'failed')) { Assert-SyncExtendViewFlag $metadata[$name] }
+    if ($null -ne $metadata.first_error) { Assert-SyncExtendViewText $metadata.first_error 65536 }
+    if (!$metadata.failed -and $null -ne $metadata.first_error) { throw 'The metadata failure state is inconsistent.' }
+    if ($null -ne $metadata.listener) { Assert-SyncExtendViewText $metadata.listener 256 }
+    ,@('元数据传输', $(if ($metadata.failed) { '失败；本次代次不能继续启动' }
+        elseif ($metadata.stopped) { '网络工作已结束，等待实际资源关闭' }
+        else { '本次安装的已配对节点，正在运行' }))
+    ,@('已完成传输轮次', [string]$metadata.completed_cycles)
+    ,@('网络重试次数', [string]$metadata.network_retries)
+    if ($null -ne $metadata.listener) { ,@('实际监听地址', $metadata.listener) }
+    if ($null -eq $metadata.last_cycle) {
+        if ($metadata.completed_cycles -ne 0) { throw 'A completed metadata cycle requires its report.' }
+        ,@('接收状态', '尚无完成轮次的实际接收记录')
+    } else {
+        $cycle = $metadata.last_cycle
+        Assert-SyncExtendProtectedFields $cycle @('local_device', 'peer_device', 'completed_rounds',
+            'received_operations', 'duplicate_operations', 'pending_on_admission',
+            'last_advertised_peer_tip', 'contiguous_received_sequence', 'worktree_materialized',
+            'whole_space_converged', 'remote_backup_complete')
+        foreach ($name in @('local_device', 'peer_device')) { Assert-SyncExtendViewId $cycle[$name] 64 }
+        foreach ($name in @('completed_rounds', 'received_operations', 'duplicate_operations',
+                'pending_on_admission', 'last_advertised_peer_tip', 'contiguous_received_sequence')) {
+            $null = Get-SyncExtendViewInteger $cycle[$name]
+        }
+        if ($metadata.completed_cycles -lt 1 -or $cycle.completed_rounds -lt 1 -or
+            $cycle.completed_rounds -gt 64 -or $cycle.local_device -ceq $cycle.peer_device) {
+            throw 'The actual metadata cycle identity or count is inconsistent.'
+        }
+        foreach ($name in @('worktree_materialized', 'whole_space_converged', 'remote_backup_complete')) {
+            Assert-SyncExtendViewFlag $cycle[$name]
+            if ($cycle[$name]) { throw 'A metadata-only cycle cannot claim file or backup completion.' }
+        }
+        ,@('已配对设备', $cycle.peer_device)
+        ,@('本轮接收 / 重复 / 待依赖', "$($cycle.received_operations) / $($cycle.duplicate_operations) / $($cycle.pending_on_admission)")
+        ,@('连续接收序号 / 对端已声明序号', "$($cycle.contiguous_received_sequence) / $($cycle.last_advertised_peer_tip)")
+    }
+    ,@('本次传输范围', '签名操作元数据；文件内容、工作树同步与远端备份尚未由此轮次证明完成')
+    if ($null -eq $Status.application_budget) {
+        ,@('传输尝试预算', '本次部署未选定应用帧预算')
+    } else {
+        New-SyncExtendProtectedApplicationBudgetRows $Status.application_budget
+    }
+}
+
+function New-SyncExtendProtectedApplicationBudgetRows($Budget) {
+    Assert-SyncExtendProtectedFields $Budget @('budget_id', 'policy_fingerprint', 'owner',
+        'approved_peer', 'data_root', 'control_root', 'meter_unit', 'route_scope',
+        'period_start_ms', 'period_end_ms', 'reserved_frame_bytes', 'remaining_frame_bytes',
+        'attempt_entries', 'remaining_attempt_entries', 'clock_high_water_ms', 'producers',
+        'actual_wire_bytes', 'automatic_rollover', 'failed_reservations_refunded', 'logical_dedup_affects_attempts')
+    Assert-SyncExtendViewId $Budget.budget_id 32
+    foreach ($name in @('owner', 'approved_peer')) { Assert-SyncExtendViewId $Budget[$name] 64 }
+    Assert-SyncExtendViewId $Budget.policy_fingerprint
+    foreach ($name in @('data_root', 'control_root')) { Assert-SyncExtendViewText $Budget[$name] 32768 }
+    foreach ($name in @('period_start_ms', 'period_end_ms', 'reserved_frame_bytes',
+            'remaining_frame_bytes', 'attempt_entries', 'remaining_attempt_entries', 'clock_high_water_ms')) {
+        $null = Get-SyncExtendViewInteger $Budget[$name]
+    }
+    foreach ($name in @('automatic_rollover', 'failed_reservations_refunded', 'logical_dedup_affects_attempts')) {
+        Assert-SyncExtendViewFlag $Budget[$name]
+        if ($Budget[$name]) { throw 'The selected application budget accounting semantics changed.' }
+    }
+    Assert-SyncExtendViewList $Budget.producers 64
+    if ($null -ne $Budget.actual_wire_bytes -or $Budget.period_start_ms -ge $Budget.period_end_ms -or
+        $Budget.meter_unit -cne 'reserved_sync_quic_application_frame_bytes' -or
+        $Budget.route_scope -cne 'all_sync_quic_application_paths') {
+        throw 'The selected application budget scope cannot be verified.'
+    }
+    ,@('传输尝试预算', '使用本次安装持续持有的签名预算；停止后重启继续计费')
+    ,@('预算编号', $Budget.budget_id)
+    ,@('已预留 / 剩余应用帧字节', "$($Budget.reserved_frame_bytes) / $($Budget.remaining_frame_bytes)")
+    ,@('已记录 / 剩余尝试条数', "$($Budget.attempt_entries) / $($Budget.remaining_attempt_entries)")
+    ,@('计量范围', '预留的应用帧字节；实际网络流量未知，失败预留不退回，周期不自动续期')
 }
 
 function Test-SyncExtendProtectedClientActive($Client) {
