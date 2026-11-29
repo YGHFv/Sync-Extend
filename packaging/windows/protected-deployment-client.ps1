@@ -28,6 +28,10 @@ function New-SyncExtendProtectedRuntimeRows($Status) {
         New-SyncExtendProtectedMetadataRows $Status
         return
     }
+    if ($Status.Contains('gateway') -and $null -ne $Status.gateway) {
+        New-SyncExtendProtectedGatewayRows $Status
+        return
+    }
     if (!$Status.Contains('easytier')) { return }
     Assert-SyncExtendProtectedFields $Status @('easytier', 'runtime', 'gateway')
     $sidecar = $Status.easytier
@@ -46,6 +50,106 @@ function New-SyncExtendProtectedRuntimeRows($Status) {
         return
     }
     New-SyncExtendEasyTierView $sidecar.observation
+}
+
+function Assert-SyncExtendProtectedPollingLimits($Limits, [long]$Entries) {
+    Assert-SyncExtendProtectedFields $Limits @('max_scan_entries', 'max_scan_bytes', 'max_file_bytes',
+        'max_scan_chunks', 'max_file_chunks', 'native_history_commits_per_generation', 'ordinary_local_space_opened')
+    foreach ($name in @('max_scan_entries', 'max_scan_bytes', 'max_file_bytes', 'max_scan_chunks',
+            'max_file_chunks', 'native_history_commits_per_generation')) {
+        if ((Get-SyncExtendViewInteger $Limits[$name]) -lt 1) { throw 'The actual polling limit must be positive.' }
+    }
+    Assert-SyncExtendViewFlag $Limits.ordinary_local_space_opened
+    if ($Limits.ordinary_local_space_opened -or $Limits.max_scan_entries -gt 1000000 -or
+        $Limits.max_scan_bytes -gt 67108864 -or $Limits.max_file_bytes -gt 8388608 -or
+        $Limits.max_scan_chunks -gt 1000000 -or $Limits.max_file_chunks -ne 128 -or
+        $Limits.native_history_commits_per_generation -ne 128 -or $Entries -gt $Limits.max_scan_entries) {
+        throw 'The actual original polling bounds differ.'
+    }
+}
+
+function New-SyncExtendProtectedGatewayRows($Status) {
+    Assert-SyncExtendProtectedFields $Status @('runtime', 'gateway')
+    Assert-SyncExtendProtectedFields $Status.runtime @('actual_fresh_native_nodes_verified',
+        'actual_original_installed_files_verified', 'nodes')
+    foreach ($name in @('actual_fresh_native_nodes_verified', 'actual_original_installed_files_verified')) {
+        Assert-SyncExtendViewFlag $Status.runtime[$name]
+        if (!$Status.runtime[$name]) { throw 'The original gateway runtime is unverified.' }
+    }
+    Assert-SyncExtendViewList $Status.runtime.nodes 64
+    if (!$Status.runtime.nodes.Count) { throw 'The original gateway node is absent.' }
+    $ids = [Collections.Generic.HashSet[long]]::new()
+    $sessions = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $spaces = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($node in $Status.runtime.nodes) {
+        Assert-SyncExtendProtectedFields $node @('node_id', 'fresh_session_id', 'status', 'polling_limits')
+        $id = Get-SyncExtendViewInteger $node.node_id
+        Assert-SyncExtendViewId $node.fresh_session_id 32
+        $local = $node.status
+        Assert-SyncExtendProtectedFields $local @('space_id', 'device_id', 'snapshot_id', 'entries',
+            'operations', 'snapshots', 'network_enabled')
+        Assert-SyncExtendViewId $local.space_id 32
+        Assert-SyncExtendViewId $local.device_id 64
+        Assert-SyncExtendViewId $local.snapshot_id 64
+        foreach ($name in @('entries', 'operations', 'snapshots')) { $null = Get-SyncExtendViewInteger $local[$name] }
+        Assert-SyncExtendViewFlag $local.network_enabled
+        if ($id -lt 1 -or $id -gt [uint32]::MaxValue -or !$ids.Add($id) -or
+            !$sessions.Add($node.fresh_session_id) -or !$spaces.Add($local.space_id) -or
+            $local.network_enabled -or $local.snapshots -lt 1) {
+            throw 'The original gateway node identity or state is inconsistent.'
+        }
+        if ($null -ne $node.polling_limits) {
+            Assert-SyncExtendProtectedPollingLimits $node.polling_limits $local.entries
+        }
+    }
+    $gateway = $Status.gateway
+    Assert-SyncExtendProtectedFields $gateway @('listener', 'listener_id', 'scheme', 'authenticated',
+        'requests', 'max_requests', 'exports', 'ordinary_local_space_opened', 'remote_backup_complete')
+    Assert-SyncExtendViewId $gateway.listener_id 32
+    Assert-SyncExtendViewText $gateway.listener 256
+    $endpoint = [Net.IPEndPoint]::Parse($gateway.listener)
+    foreach ($name in @('authenticated', 'ordinary_local_space_opened', 'remote_backup_complete')) {
+        Assert-SyncExtendViewFlag $gateway[$name]
+    }
+    $requests = Get-SyncExtendViewInteger $gateway.requests
+    $maximum = Get-SyncExtendViewInteger $gateway.max_requests
+    if (![Net.IPAddress]::IsLoopback($endpoint.Address) -or $endpoint.Port -eq 0 -or
+        $gateway.scheme -cnotin @('http', 'https') -or !$gateway.authenticated -or
+        $gateway.ordinary_local_space_opened -or $gateway.remote_backup_complete -or
+        $maximum -lt 1 -or $maximum -gt 1000000 -or $requests -gt $maximum) {
+        throw 'The original bounded gateway listener cannot be verified.'
+    }
+    Assert-SyncExtendViewList $gateway.exports 64
+    if (!$gateway.exports.Count) { throw 'The original gateway export is absent.' }
+    $exports = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($export in $gateway.exports) {
+        Assert-SyncExtendProtectedFields $export @('name', 'space_id', 'writable')
+        Assert-SyncExtendViewText $export.name 64
+        Assert-SyncExtendViewId $export.space_id 32
+        Assert-SyncExtendViewFlag $export.writable
+        if ($export.name -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z' -or
+            !$exports.Add($export.name) -or !$spaces.Contains($export.space_id)) {
+            throw 'The original gateway export and node binding differ.'
+        }
+    }
+    # Emit only after the complete original response has passed validation.
+    ,@('WebDAV 服务', '同一本次安装的原生节点与认证监听已核验')
+    ,@('实际监听地址', "$($gateway.scheme)://$($gateway.listener)")
+    ,@('本次监听编号', $gateway.listener_id)
+    ,@('已接收请求 / 本次上限', "$requests / $maximum")
+    foreach ($export in $gateway.exports) {
+        ,@("导出 $($export.name)", "$($export.space_id)；$(if ($export.writable) { '允许已授权账号写入' } else { '只读' })")
+    }
+    foreach ($node in $Status.runtime.nodes) {
+        $local = $node.status
+        ,@("节点 $($node.node_id) / 本次会话", $node.fresh_session_id)
+        ,@("节点 $($node.node_id) / 空间", $local.space_id)
+        ,@("节点 $($node.node_id) / 设备", $local.device_id)
+        ,@("节点 $($node.node_id) / 当前快照", $local.snapshot_id)
+        ,@("节点 $($node.node_id) / 条目、操作、快照", "$($local.entries) / $($local.operations) / $($local.snapshots)")
+        ,@("节点 $($node.node_id) / 本地轮询", $(if ($null -eq $node.polling_limits) { '未配置' } else { '已配置本次原生扫描上限' }))
+    }
+    ,@('写入与备份状态', '请求数量不代表成功写入；本地提交以操作响应为准，远端备份以签名存储回执为准')
 }
 
 function New-SyncExtendProtectedMetadataRows($Status) {
