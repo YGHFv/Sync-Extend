@@ -487,7 +487,13 @@ unsafe extern "C" fn delete(vfs: *mut ffi::sqlite3_vfs, name: *const c_char, _: 
             return Err(refuse("original SQLite namespace deletion refused"));
         }
         let file = &owner.files[class].file();
-        file.set_len(0)?;
+        // xDelete keeps this retained sidecar slot and clears its contents.
+        // A same-length ftruncate is still a metadata mutation on Linux, so an
+        // already empty original needs only the existing durability barrier.
+        // guarded() verifies the same owner before and after either path.
+        if file.metadata()?.len() != 0 {
+            file.set_len(0)?;
+        }
         file.sync_all()?;
         Ok(ffi::SQLITE_OK)
     })
