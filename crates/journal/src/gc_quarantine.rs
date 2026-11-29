@@ -49,6 +49,28 @@ pub struct GcQuarantineAudit {
 }
 
 impl Journal {
+    /// Read the complete GC recovery graph in one original SQLite snapshot.
+    /// This is an observation only: no clock, fence or execution is issued.
+    /// The nested public inspectors each include their own capacity preflight;
+    /// recovery needs their union once, before any subsequent recovery writes.
+    pub fn audit_gc_recovery(&self, space: &SpaceId, max_entries: usize) -> Result<()> {
+        if !self.connection.is_autocommit() {
+            return Err(JournalError::Invariant("GC recovery requires its own read snapshot"));
+        }
+        let transaction =
+            Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
+        self.check_storage_metadata_limit(max_entries)?;
+        let view = self.read_view();
+        let marks = view.gc_marks(space)?;
+        let authorizations = view.gc_authorizations(space, &marks)?;
+        let executions = view.gc_executions(&authorizations)?;
+        let quarantines = view.audit_gc_quarantines(&executions)?;
+        view.audit_gc_disposals(&quarantines, &executions)?;
+        // No retained rows or authority escape the owned read transaction.
+        transaction.rollback()?;
+        Ok(())
+    }
+
     pub fn recheck_gc_execution_authority<E>(
         &self,
         space: &SpaceId,
