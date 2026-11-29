@@ -5,6 +5,25 @@
 function New-SyncExtendProtectedRuntimeRows($Status) {
     if ($null -eq $Status) { return }
     Assert-SyncExtendViewObject $Status
+    if ($Status.Contains('role') -and $Status.role -ceq 'storage') {
+        Assert-SyncExtendProtectedFields $Status @('format_version','role','generation','resources_ready',
+            'services_started','stored_bytes','completed_sessions','listener','listener_closed','application_budget')
+        if ($Status.format_version -ne 1) { throw 'The original storage status version differs.' }
+        foreach ($name in @('generation','stored_bytes','completed_sessions')) { $null=Get-SyncExtendViewInteger $Status[$name] }
+        foreach ($name in @('resources_ready','services_started','listener_closed')) { Assert-SyncExtendViewFlag $Status[$name] }
+        if ($null -ne $Status.listener) { Assert-SyncExtendViewText $Status.listener 256 }
+        ,@('存储节点', $(if ($Status.resources_ready) { '本次原资源已核验' } else { '本次原资源未核验' }))
+        ,@('存储服务', $(if ($Status.services_started) { '已启动' } else { '待启动' }))
+        ,@('存储监听', $(if ($Status.listener_closed) { '已关闭' }
+            elseif ($null -eq $Status.listener -and !$Status.services_started) { '待启动' }
+            else { '尚未确认关闭' }))
+        ,@('已存储内容字节', [string]$Status.stored_bytes)
+        ,@('已完成连接会话', [string]$Status.completed_sessions)
+        if ($null -ne $Status.listener) { ,@('实际监听地址', $Status.listener) }
+        if ($null -ne $Status.application_budget) { New-SyncExtendProtectedApplicationBudgetRows $Status.application_budget }
+        ,@('备份完成状态', '以服务端签名存储回执为准')
+        return
+    }
     if ($Status.Contains('metadata') -and $null -ne $Status.metadata) {
         New-SyncExtendProtectedMetadataRows $Status
         return
