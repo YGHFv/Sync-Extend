@@ -462,6 +462,27 @@ pub(crate) fn audit_archived_unix(
     audit_with_requests(connection, super::audit_archived_unix)
 }
 
+/// Consume complete source Unix descriptions without reentering native policy.
+pub(crate) fn audit_archived_source(
+    connection: &Connection,
+    windows: &crate::storage_retirement::ArchivedRetirementFamily<'_>,
+    requests: &[super::UnixStorageRetirementAdmission],
+) -> Result<Vec<UnixStorageRetirementNativeState>> {
+    crate::archived_source_paths::with_readonly(connection, || {
+        windows.verify(connection)?;
+        super::native_schema::validate(connection)?;
+        preflight(
+            connection,
+            super::native_schema::TABLES,
+            crate::limits::MAX_ENTRIES,
+            crate::limits::MAX_ENTRIES as u64 * 1024,
+        )?;
+        let result = audit_with_audited_requests(connection, requests)?;
+        windows.verify(connection)?;
+        Ok(result)
+    })
+}
+
 fn audit_with_requests(
     connection: &Connection,
     audit_requests: fn(&Connection) -> Result<Vec<super::UnixStorageRetirementAdmission>>,
@@ -474,6 +495,13 @@ fn audit_with_requests(
         crate::limits::MAX_ENTRIES as u64 * 1024,
     )?;
     let requests = audit_requests(connection)?;
+    audit_with_audited_requests(connection, &requests)
+}
+
+fn audit_with_audited_requests(
+    connection: &Connection,
+    requests: &[super::UnixStorageRetirementAdmission],
+) -> Result<Vec<UnixStorageRetirementNativeState>> {
     let clock: Option<u64> = connection.query_row(
         "SELECT observed_at_ms FROM main.unix_storage_retirement_native_v1_clock WHERE singleton=1",
         [], |row| crate::sql_u64(row, 0),

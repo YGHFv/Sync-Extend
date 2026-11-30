@@ -39,6 +39,10 @@ pub(crate) fn migrate_schema74(connection: &mut Connection) -> Result<()> {
     super::native_history_source_audit::migrate_schema74(connection)
 }
 
+pub(crate) fn migrate_schema75(connection: &mut Connection) -> Result<()> {
+    super::native_history_source_audit::migrate_schema75(connection)
+}
+
 /// The complete native-history persistence inventory. Storage-role capacity
 /// audits may accept these rows only when the exact fresh-writer/source
 /// contract below owns every one of them.
@@ -855,7 +859,12 @@ pub(crate) fn validate_storage_role_owners(
             .filter(|row| row.table() == "local_state")
             .filter_map(|row| row.primary_key().first().map(String::as_str))
             .collect();
-        if keys != BTreeSet::from(["device_id", "space_id", "storage_role"]) {
+        let mut expected = BTreeSet::from(["device_id", "space_id", "storage_role"]);
+        if let Some(value) = source_local_state(&source, crate::STORAGE_DEPLOYMENT_GENERATION_KEY)? {
+            crate::StorageDeploymentGeneration::decode_original(value)?;
+            expected.insert(crate::STORAGE_DEPLOYMENT_GENERATION_KEY);
+        }
+        if keys != expected {
             return Err(JournalError::Invariant(
                 "storage role native history source identity keys",
             ));

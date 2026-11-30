@@ -33,6 +33,7 @@ impl JournalBackupImage {
     /// fresh node. This grants no permission to overwrite an existing Journal.
     pub fn verify(bytes: Vec<u8>, expected_digest: &str, max_bytes: usize) -> Result<Self> {
         limit(max_bytes)?;
+        inspection_deadline::check()?;
         if bytes.len() < MIN_IMAGE_BYTES || bytes.len() > max_bytes {
             return Err(JournalError::Invariant("backup image size outside bound"));
         }
@@ -50,6 +51,7 @@ impl JournalBackupImage {
             ));
         }
         let mut database = Connection::open_in_memory()?;
+        inspection_deadline::install_memory(&mut database)?;
         database.deserialize_read_exact(
             MAIN_DB,
             std::io::Cursor::new(&bytes),
@@ -57,6 +59,7 @@ impl JournalBackupImage {
             true,
         )?;
         let version = validate(&database)?;
+        inspection_deadline::check()?;
         Ok(Self {
             bytes,
             schema_version: version,
@@ -75,6 +78,7 @@ fn limit(max_bytes: usize) -> Result<()> {
 }
 
 pub(crate) fn validate(database: &Connection) -> Result<u32> {
+    inspection_deadline::check()?;
     let version: u32 = database.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if !(1..=SCHEMA_VERSION).contains(&version) {
         return Err(JournalError::Invariant("backup schema version unsupported"));
@@ -112,6 +116,7 @@ pub(crate) fn validate(database: &Connection) -> Result<u32> {
         }
     }
     schema_catalog::validate_schema(database, version)?;
+    inspection_deadline::check()?;
     Ok(version)
 }
 
@@ -125,6 +130,7 @@ impl Journal {
     /// A busy/locked copy fails immediately; there is no unbounded retry loop.
     pub fn backup_image(&self, max_bytes: usize) -> Result<JournalBackupImage> {
         limit(max_bytes)?;
+        inspection_deadline::check()?;
         if !self.connection.is_autocommit() {
             return Err(JournalError::Invariant("caller transaction refuses backup"));
         }
@@ -144,6 +150,7 @@ impl Journal {
             return Err(JournalError::Invariant("backup image page budget exceeded"));
         }
         let mut copy = Connection::open_in_memory()?;
+        inspection_deadline::install_memory(&mut copy)?;
         {
             let backup = Backup::new(&read, &mut copy)?;
             let mut finished = false;
@@ -151,6 +158,7 @@ impl Journal {
             // Even a library/kernel regression cannot turn this into an endless loop.
             let max_steps = pages.div_ceil(64).saturating_add(1);
             for _ in 0..max_steps {
+                inspection_deadline::check()?;
                 match backup.step(64)? {
                     StepResult::Done => {
                         finished = true;
@@ -167,6 +175,7 @@ impl Journal {
             }
         }
         read.rollback()?;
+        inspection_deadline::check()?;
         // SQLite backup copies the source WAL header. Convert this separate
         // in-memory database to rollback journaling before serializing it,
         // without touching the live source database or its WAL.
@@ -199,6 +208,9 @@ impl Journal {
 mod restore_created;
 #[cfg(windows)]
 pub use restore_created::CreatedJournalRestore;
+
+pub(crate) mod inspection_deadline;
+pub use inspection_deadline::OriginalStorageControlBudget;
 
 mod readonly;
 pub use readonly::NodeInspectionBounds;
@@ -249,4 +261,19 @@ pub(crate) fn retention_catalog_variants(version: u32) -> Result<Vec<Vec<(String
 
 pub(crate) fn validate_current_catalog(connection: &Connection) -> Result<()> {
     schema_catalog::validate_schema(connection, SCHEMA_VERSION)
+}
+
+/// The retirement75 trigger is always canonical, including when retention74
+/// retains its registered historical CRLF lineage.
+pub(crate) fn unix_retirement_catalog(
+    version: u32,
+) -> Result<Vec<(String, String, String, Option<String>)>> {
+    Ok(schema_catalog::compiled_definitions(version)?
+        .iter()
+        .filter(|(_, name, table, _)| {
+            name.starts_with("unix_storage_retirement_v1_")
+                || table.starts_with("unix_storage_retirement_v1_")
+        })
+        .cloned()
+        .collect())
 }

@@ -66,7 +66,7 @@ pub(super) fn audit_in_phase(phase: &super::capacity_read::ReadPhase<'_>,
     audit_core(connection, admissions, owners)
 }
 
-fn preflight_family(connection: &Connection) -> Result<()> {
+pub(super) fn preflight_family(connection: &Connection) -> Result<()> {
     payload_schema::validate(connection)?;
     preflight(
         connection,
@@ -77,7 +77,7 @@ fn preflight_family(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn audit_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission],
+pub(super) fn audit_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission],
     owners: &[super::owner::StorageRetirementOwnerReceipt]) -> Result<Vec<StorageRetirementPayloadReport>> {
     let clock: Option<u64> = connection
         .query_row(

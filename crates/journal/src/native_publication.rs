@@ -490,6 +490,33 @@ pub(crate) fn scope(rows: &[JournalStoredRow], connection: &rusqlite::Connection
     }
     Ok(())
 }
+pub(crate) fn scope_source(rows: &[JournalStoredRow], connection: &rusqlite::Connection) -> Result<()> {
+    crate::archived_source_paths::with_readonly(connection, || {
+        let root: Option<String> = connection
+            .query_row(
+                "SELECT value FROM main.local_state WHERE key='worktree'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        for row in rows.iter().filter(|row| row.table() == "native_publication_headers") {
+            let header: Header = serde_json::from_str(field(row, "header")?)?;
+            let root = root.as_ref().ok_or(invalid("native root not initialized"))?;
+            let paths = crate::archived_source_paths::parent_ancestors(root, &header.intent.target_path)?;
+            if paths.len() != header.ancestors.len()
+                || paths.iter().zip(&header.ancestors)
+                    .any(|(path, ancestor)| *path != ancestor.path)
+                || header.ancestors.first().map(|ancestor| &ancestor.key) != Some(&header.parent)
+                || !header.ancestors.iter()
+                    .any(|ancestor| ancestor.path == *root && ancestor.key == header.root)
+            {
+                return Err(invalid("native persisted full ancestor scope"));
+            }
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn legacy_gate(connection: &rusqlite::Connection, id: &EntryId) -> Result<()> {
     let exists: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM main.native_publication_headers WHERE transaction_id=?1)",

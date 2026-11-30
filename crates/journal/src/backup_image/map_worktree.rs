@@ -6,6 +6,82 @@ use sync_extend_core_model::{ContentId, SpaceId};
 
 /// This fragment is registered only after the conservative portability module.
 impl JournalBackupImage {
+    /// Inert independent copy only after the existing portable owner gate.
+    pub(super) fn portable_current_copy(
+        &self, space: &SpaceId, bounds: NodeInspectionBounds,
+        max_image_bytes: usize, expected_hold: Option<&ContentId>,
+    ) -> Result<Self> {
+        bounds.validate()?;
+        let deadline = std::time::Instant::now().checked_add(bounds.max_query_time)
+            .ok_or(JournalError::Invariant("portable copy deadline overflow"))?;
+        Self::with_original_inspection_deadline(deadline, || {
+            self.require_portable_source_schema()?;
+            super::limit(max_image_bytes)?;
+            if self.bytes().len() > max_image_bytes { return Err(JournalError::Invariant("portable source image byte limit")); }
+            match expected_hold {
+                Some(hold) => { self.portable_node_scope_with_read_lease_hold(space, bounds, hold)?; }
+                None => { self.portable_node_scope(space, bounds)?; }
+            }
+            let current = self.row_identical_current_copy(space, bounds, max_image_bytes, deadline)?;
+            super::inspection_deadline::check()?;
+            Ok(current)
+        })
+    }
+
+    /// Original bytes/schema/digest remain unchanged. The result is an owned
+    /// immutable image, never a target, native owner, writer or cleanup action.
+    fn row_identical_current_copy(
+        &self, space: &SpaceId, bounds: NodeInspectionBounds,
+        max_image_bytes: usize, deadline: std::time::Instant,
+    ) -> Result<Self> {
+        let remaining_bounds = || -> Result<NodeInspectionBounds> {
+            let remaining = deadline.checked_duration_since(std::time::Instant::now())
+                .filter(|value| !value.is_zero()).ok_or(JournalError::Invariant("portable original copy deadline elapsed"))?;
+            Ok(NodeInspectionBounds { max_query_time: remaining.min(bounds.max_query_time), ..bounds })
+        };
+        if self.schema_version() == crate::SCHEMA_VERSION {
+            return Self::from_current_node_image(self.bytes().to_vec(), self.digest(), max_image_bytes, space, remaining_bounds()?);
+        }
+        if self.schema_version() != 74 || crate::SCHEMA_VERSION != 75 {
+            return Err(JournalError::Invariant("exact portable schema74 to75 transition"));
+        }
+        let original_rows = self.with_portable_source_rows(space, remaining_bounds()?, |_, rows| Ok(rows.to_vec()))?;
+        let mut memory = rusqlite::Connection::open_in_memory()?;
+        crate::storage_generation::register_validator(&memory)?;
+        super::inspection_deadline::install_memory(&mut memory)?;
+        memory.deserialize_read_exact(rusqlite::MAIN_DB, std::io::Cursor::new(self.bytes()), self.bytes().len(), false)?;
+        super::readonly::configure_inspection(&mut memory, remaining_bounds()?)?;
+        memory.pragma_update(None, "query_only", false)?;
+        for schema in ["main", "temp"] {
+            let page_size: u64 = memory.pragma_query_value(Some(schema), "page_size", |row| crate::sql_u64(row, 0))?;
+            if page_size == 0 { return Err(JournalError::Invariant("portable migration page geometry")); }
+            let maximum = max_image_bytes as u64 / page_size;
+            if maximum == 0 { return Err(JournalError::Invariant("portable migration page limit")); }
+            memory.pragma_update(Some(schema), "max_page_count", crate::sql_integer(maximum)?)?;
+            let applied: u64 = memory.pragma_query_value(Some(schema), "max_page_count", |row| crate::sql_u64(row, 0))?;
+            let actual: u64 = memory.pragma_query_value(Some(schema), "page_count", |row| crate::sql_u64(row, 0))?;
+            if applied > maximum || actual > maximum { return Err(JournalError::Invariant("portable migration page bound differs")); }
+        }
+        super::native_history_source_audit::migrate_schema75_before(&mut memory, deadline, bounds.max_vm_instructions)?;
+        // The migration clears its private meter only after its own cleanup.
+        // Reapply readonly limits/hook before any sizing/serialization query.
+        super::readonly::configure_inspection(&mut memory, remaining_bounds()?)?;
+        let pages: u64 = memory.pragma_query_value(None, "page_count", |row| crate::sql_u64(row, 0))?;
+        let page_size: u64 = memory.pragma_query_value(None, "page_size", |row| crate::sql_u64(row, 0))?;
+        if pages.checked_mul(page_size).is_none_or(|size| size > max_image_bytes as u64) {
+            return Err(JournalError::Invariant("portable current copy image bound"));
+        }
+        let bytes = memory.serialize(rusqlite::MAIN_DB)?.to_vec();
+        let digest = ContentId::hash(&bytes);
+        let (version, ()) = Self::inspect_current_node_image_with_audit_rows(
+            &bytes, digest.as_str(), max_image_bytes, space, remaining_bounds()?, |_, rows, _| {
+                if rows != original_rows.as_slice() { return Err(JournalError::Invariant("portable migration changed an original row or cell")); }
+                Ok(())
+            })?;
+        remaining_bounds()?;
+        Ok(Self { bytes, schema_version: version, digest: digest.to_string() })
+    }
+
     /// Caller supplies explicit original scope and desired absolute new worktree.
     /// Mapping grants no filesystem permission, creator adoption or restart authority.
     pub fn mapped_portable_worktree_image(
@@ -57,6 +133,31 @@ impl JournalBackupImage {
         max_image_bytes: usize,
         expected_hold: Option<&ContentId>,
     ) -> Result<Self> {
+        bounds.validate()?;
+        super::limit(max_image_bytes)?;
+        if self.bytes().len() > max_image_bytes { return Err(JournalError::Invariant("portable original source image byte limit")); }
+        let deadline = std::time::Instant::now().checked_add(bounds.max_query_time)
+            .ok_or(JournalError::Invariant("portable mapping deadline overflow"))?;
+        Self::with_original_inspection_deadline(deadline, || {
+            let output = self.map_portable_worktree_before(
+                space, original_worktree, new_worktree, bounds, max_image_bytes, expected_hold, deadline)?;
+            super::inspection_deadline::check()?;
+            Ok(output)
+        })
+    }
+
+    fn map_portable_worktree_before(
+        &self, space: &SpaceId, original_worktree: &Path, new_worktree: &Path,
+        bounds: NodeInspectionBounds, max_image_bytes: usize, expected_hold: Option<&ContentId>,
+        deadline: std::time::Instant,
+    ) -> Result<Self> {
+        if self.schema_version() != crate::SCHEMA_VERSION {
+            let current = self.portable_current_copy(space, bounds, max_image_bytes, expected_hold)?;
+            let remaining = deadline.checked_duration_since(std::time::Instant::now()).filter(|value| !value.is_zero())
+                .ok_or(JournalError::Invariant("portable mapping original deadline elapsed"))?;
+            return current.map_portable_worktree_before(space, original_worktree, new_worktree,
+                NodeInspectionBounds { max_query_time: remaining.min(bounds.max_query_time), ..bounds }, max_image_bytes, expected_hold, deadline);
+        }
         let scope = if let Some(hold) = expected_hold {
             self.portable_node_scope_with_read_lease_hold(space, bounds, hold)?
         } else {
@@ -78,6 +179,8 @@ impl JournalBackupImage {
         }
         super::limit(max_image_bytes)?;
         let mut memory = rusqlite::Connection::open_in_memory()?;
+        crate::storage_generation::register_validator(&memory)?;
+        super::inspection_deadline::install_memory(&mut memory)?;
         memory.deserialize_read_exact(
             rusqlite::MAIN_DB,
             std::io::Cursor::new(self.bytes()),

@@ -162,6 +162,25 @@ pub(super) fn audit_archived(
     Ok(())
 }
 
+/// The archive branch returns arithmetic, never CompleteManifest authority.
+pub(super) fn archived_charges(connection: &Connection) -> Result<super::DavReadCharges> {
+    let descriptions = super::read_phase::VerifiedDescriptions::read(connection)?;
+    let executions = super::execution::audit_verified(&descriptions)?;
+    let manifests = audit_with_origin(
+        connection,
+        descriptions.values(connection)?,
+        &executions,
+        DatabaseOrigin::Archived,
+    )?;
+    let charges = super::read_phase::charges_from_audit(
+        descriptions.values(connection)?,
+        &executions,
+        &manifests,
+    )?;
+    descriptions.verify(connection)?;
+    Ok(charges)
+}
+
 #[derive(Clone, Copy)]
 enum DatabaseOrigin {
     Live,

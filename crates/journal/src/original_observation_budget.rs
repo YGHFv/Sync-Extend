@@ -6,8 +6,6 @@ use std::{
     time::{Duration, Instant},
 };
 
-const PROGRESS_OPS: u64 = 1_000;
-
 #[derive(Clone)]
 pub(crate) struct OriginalObservationBudget {
     state: Arc<Mutex<BudgetState>>,
@@ -48,22 +46,25 @@ impl OriginalObservationBudget {
     }
 
     pub(crate) fn interrupt(&self) -> bool {
+        let scoped = crate::backup_image::inspection_deadline::progress();
         let Ok(mut state) = self.state.lock() else {
             return true;
         };
         let current = &mut state.current;
-        if current.interrupted
-            || current.remaining < PROGRESS_OPS
+        let local = crate::backup_image::inspection_deadline::charge_local(&mut current.remaining);
+        if scoped
+            || current.interrupted
+            || local
             || current.started.elapsed() >= self.max_query_time
         {
             current.interrupted = true;
             return true;
         }
-        current.remaining -= PROGRESS_OPS;
         false
     }
 
     pub(crate) fn begin(&self) -> Result<OriginalObservationScope> {
+        crate::backup_image::inspection_deadline::check()?;
         let mut state = self
             .state
             .lock()
@@ -99,7 +100,8 @@ impl OriginalObservationScope {
             .lock()
             .map_err(|_| JournalError::Invariant("original observation budget was poisoned"))
             .and_then(|state| {
-                if !state.observing
+                if crate::backup_image::inspection_deadline::expired()
+                    || !state.observing
                     || state.current.interrupted
                     || state.current.started.elapsed() >= self.budget.max_query_time
                 {

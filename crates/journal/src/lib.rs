@@ -7,7 +7,7 @@ use sync_extend_core_model::*;
 
 const MAX_OPERATION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_OPS: u64 = 10_000;
-const SCHEMA_VERSION: u32 = 74;
+const SCHEMA_VERSION: u32 = 75;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -247,6 +247,8 @@ pub use remote_delete::{RemoteDeleteObservation, RemoteDeleteSource};
 pub use remote_delete::{RemoteDeleteReceipt, RemoteDeleteStage, remote_delete_transaction};
 mod storage_page_handoff;
 mod storage_policy;
+mod storage_generation;
+pub use storage_generation::{StorageDeploymentGeneration, STORAGE_DEPLOYMENT_GENERATION_KEY};
 mod storage_retirement;
 mod storage_retirement_unix;
 pub use storage_retirement_unix::UnixStorageRetirementAdmission;
@@ -1017,6 +1019,7 @@ impl Journal {
         >,
         #[cfg(target_os = "linux")] storage_bootstrap_memory: bool,
     ) -> Result<Self> {
+        backup_image::inspection_deadline::check()?;
         // Retain bounded bytecode and committed descriptive read proofs only
         // after the original identity and Linux VFS opening checks.
         // The held-metadata path repeats the complete 134-table inventory
@@ -1044,10 +1047,17 @@ impl Journal {
         if opening_version == 72 {
             connection.pragma_update(None, "foreign_keys", true)?;
             backup_image::native_history_persistence::migrate_schema73(&mut connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
         }
         if matches!(opening_version, 72 | 73) {
             connection.pragma_update(None, "foreign_keys", true)?;
             backup_image::native_history_persistence::migrate_schema74(&mut connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+        }
+        if matches!(opening_version, 72 | 73 | 74) {
+            connection.pragma_update(None, "foreign_keys", true)?;
+            backup_image::native_history_persistence::migrate_schema75(&mut connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
         }
         if opening_version == SCHEMA_VERSION {
             backup_image::validate_current_catalog(&connection)?;
@@ -1436,9 +1446,15 @@ impl Journal {
         }
         if version < 73 {
             backup_image::native_history_persistence::migrate_schema73(&mut connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
         }
         if version < 74 {
             backup_image::native_history_persistence::migrate_schema74(&mut connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+        }
+        if version < 75 {
+            backup_image::native_history_persistence::migrate_schema75(&mut connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
         }
         backup_image::native_history_persistence::schema::validate(&connection)?;
         deletion_retention::validate_schema(&connection)?;
@@ -1531,6 +1547,7 @@ impl Journal {
             "sync_storage_retirement_cancel",
         )?;
         storage_retirement_unix::schema::validate(&connection)?;
+        storage_generation::register_validator(&connection)?;
         let unix_storage_retirement_issuance = storage_retirement::gate::Gate::register(
             &connection,
             "sync_unix_storage_retirement_issue",
@@ -3654,6 +3671,7 @@ fn sql_u64(row: &rusqlite::Row<'_>, index: usize) -> rusqlite::Result<u64> {
     sql_nonnegative(row.get::<_, i64>(index)?, index)
 }
 
+mod archived_source_paths;
 mod archived_windows_path;
 mod backup_image;
 mod recovered_history_tables;
@@ -3665,7 +3683,7 @@ pub use backup_image::{
     NativeHistoryColumnSpec, NativeHistoryFamilyRegistry, NativeHistoryHoldSpec,
     NativeHistoryProjectionPlan, NativeHistoryReferenceKind, NativeHistoryRootColumnMapping,
     NativeHistoryRootMapping, NativeHistoryRowKey, NativeHistorySliceSpec,
-    NativeHistorySourceTable, NativeHistoryTableRule, NodeInspectionBounds, PortableNodeImageScope,
+    NativeHistorySourceTable, NativeHistoryTableRule, NodeInspectionBounds, OriginalStorageControlBudget, PortableNodeImageScope,
 };
 pub use backup_image::native_history_persistence::{
     NativeHistoryAuthorityObservation, NativeHistoryFreshWriter,
@@ -3882,6 +3900,7 @@ impl Journal {
                 "sync_storage_retirement_cancel",
             )?;
             storage_retirement_unix::schema::validate(&connection)?;
+            storage_generation::register_validator(&connection)?;
             let unix_storage_retirement_issuance = storage_retirement::gate::Gate::register(
                 &connection,
                 "sync_unix_storage_retirement_issue",

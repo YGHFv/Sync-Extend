@@ -107,10 +107,11 @@ pub(crate) fn validate_schema(connection: &Connection) -> Result<()> {
             .collect::<rusqlite::Result<_>>()?)
     }
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if !(66..=74).contains(&version) {
+    if !(66..=crate::SCHEMA_VERSION).contains(&version) {
         return Err(invalid("retention exact registered schema version"));
     }
-    let expected = crate::backup_image::retention_catalog_variants(version)?;
+    // Schema75 changes no retention object; its historical component is74.
+    let expected = crate::backup_image::retention_catalog_variants(version.min(74))?;
     let observed = objects(connection)?;
     if !expected.iter().any(|candidate| *candidate == observed) {
         return Err(invalid("retention exact schema/immutable guards differ"));
@@ -677,7 +678,13 @@ impl ReadOnlyJournal {
         self.verify_readonly_files()?;
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
         self.integrity_check()?;
-        let inputs = preview(&self.read_view(), space, requested, max_entries)?;
+        let phase = crate::webdav_native::VerifiedDavReadChargePhase::read_archived(&self.connection)?;
+        let view = JournalReadView {
+            connection: &self.connection,
+            dav_read_charge_cache: Some(phase.reader()),
+        };
+        let inputs = preview(&view, space, requested, max_entries)?;
+        phase.verify(&self.connection)?;
         tx.commit()?;
         self.verify_readonly_files()?;
         Ok(inputs)

@@ -180,6 +180,27 @@ impl Journal {
 impl crate::JournalReadView<'_> {
     pub(crate) fn require_cas_access(&self, content: &ContentId) -> Result<()> {
         let unix = crate::storage_retirement_unix::audit(self.connection)?;
+        self.require_cas_access_with_unix(content, &unix)
+    }
+
+    pub(crate) fn require_cas_access_source(
+        &self,
+        content: &ContentId,
+        windows: &crate::storage_retirement::ArchivedRetirementFamily<'_>,
+        unix: &[crate::storage_retirement_unix::UnixStorageRetirementAdmission],
+    ) -> Result<()> {
+        crate::archived_source_paths::with_readonly(self.connection, || {
+            windows.verify(self.connection)?;
+            self.require_cas_access_with_unix(content, unix)?;
+            windows.verify(self.connection)
+        })
+    }
+
+    fn require_cas_access_with_unix(
+        &self,
+        content: &ContentId,
+        unix: &[crate::storage_retirement_unix::UnixStorageRetirementAdmission],
+    ) -> Result<()> {
         if unix
             .iter()
             .any(|row| row.content_fenced && row.request.content_id == *content)
@@ -216,6 +237,23 @@ impl crate::JournalReadView<'_> {
     pub(crate) fn gc_executions(
         &self,
         authorizations: &[crate::GcAuthorizationAudit],
+    ) -> Result<Vec<GcExecutionAudit>> {
+        self.gc_executions_inner(authorizations, |id| self.gc_protected(id))
+    }
+
+    pub(crate) fn gc_executions_source(
+        &self,
+        authorizations: &[crate::GcAuthorizationAudit],
+    ) -> Result<Vec<GcExecutionAudit>> {
+        crate::archived_source_paths::with_readonly(self.connection, || {
+            self.gc_executions_inner(authorizations, |id| self.gc_protected_source(id))
+        })
+    }
+
+    fn gc_executions_inner(
+        &self,
+        authorizations: &[crate::GcAuthorizationAudit],
+        protected: impl Fn(&ContentId) -> Result<bool>,
     ) -> Result<Vec<GcExecutionAudit>> {
         let watermark: Option<i64> = self
             .connection
@@ -301,7 +339,7 @@ impl crate::JournalReadView<'_> {
             if aborted.is_none()
                 && deleted.is_none()
                 && (!active.insert(content.clone())
-                    || self.gc_protected(&intent.authorization.mark.content_id)?)
+                    || protected(&intent.authorization.mark.content_id)?)
             {
                 return Err(JournalError::Invariant(
                     "GC execution fence/reference mismatch",

@@ -214,6 +214,14 @@ impl Journal {
 
 impl crate::JournalReadView<'_> {
     pub(crate) fn validate_original_disposal(&self, intent: &OriginalDisposalIntent) -> Result<()> {
+        self.validate_original_disposal_inner(intent, &|content| self.require_cas_access(content))
+    }
+
+    fn validate_original_disposal_inner(
+        &self,
+        intent: &OriginalDisposalIntent,
+        require_access: &impl Fn(&ContentId) -> Result<()>,
+    ) -> Result<()> {
         let scope = &intent.scope;
         scope.validate()?;
         sql_integer(intent.prepared_at_ms)?;
@@ -254,7 +262,7 @@ impl crate::JournalReadView<'_> {
             ));
         }
         for chunk in &scope.content.chunks {
-            self.require_cas_access(&chunk.content_id)?;
+            require_access(&chunk.content_id)?;
         }
         Ok(())
     }
@@ -263,6 +271,30 @@ impl crate::JournalReadView<'_> {
         &self,
         space: &SpaceId,
         max: usize,
+    ) -> Result<Vec<OriginalDisposalAudit>> {
+        self.audit_original_disposals_inner(space, max, &|intent| {
+            self.validate_original_disposal(intent)
+        })
+    }
+
+    pub(crate) fn audit_original_disposals_source(
+        &self,
+        space: &SpaceId,
+        max: usize,
+        require_access: impl Fn(&ContentId) -> Result<()>,
+    ) -> Result<Vec<OriginalDisposalAudit>> {
+        crate::archived_source_paths::with_readonly(self.connection, || {
+            self.audit_original_disposals_inner(space, max, &|intent| {
+                self.validate_original_disposal_inner(intent, &require_access)
+            })
+        })
+    }
+
+    fn audit_original_disposals_inner(
+        &self,
+        space: &SpaceId,
+        max: usize,
+        validate: &impl Fn(&OriginalDisposalIntent) -> Result<()>,
     ) -> Result<Vec<OriginalDisposalAudit>> {
         if self.state("space_id")?.as_deref() != Some(space.as_str()) {
             return Err(JournalError::Invariant(
@@ -316,7 +348,7 @@ impl crate::JournalReadView<'_> {
                     "original preparation integrity mismatch",
                 ));
             }
-            self.validate_original_disposal(&intent)?;
+            validate(&intent)?;
             let completion: Option<(String, String, i64)> = self
                 .connection
                 .query_row(

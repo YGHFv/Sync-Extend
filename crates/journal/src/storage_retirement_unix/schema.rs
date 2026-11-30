@@ -92,14 +92,26 @@ pub(crate) fn validate(connection: &Connection) -> Result<()> {
             .collect::<rusqlite::Result<_>>()?)
     }
     static EXPECTED: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
-    if EXPECTED.get().is_none() {
-        let expected = Connection::open_in_memory()?;
-        for table in REFERENCES {
-            expected.execute_batch(&format!("CREATE TABLE {table}(content_id TEXT);"))?;
+    static CURRENT: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
+    let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
+    if !(68..=crate::SCHEMA_VERSION).contains(&version) {
+        return Err(JournalError::Invariant(
+            "registered Unix retirement schema version required",
+        ));
+    }
+    let expected_catalog = if version == 75 { &CURRENT } else { &EXPECTED };
+    if expected_catalog.get().is_none() {
+        if version == 75 {
+            let _ = expected_catalog.set(crate::backup_image::unix_retirement_catalog(version)?);
+        } else {
+            let expected = Connection::open_in_memory()?;
+            for table in REFERENCES {
+                expected.execute_batch(&format!("CREATE TABLE {table}(content_id TEXT);"))?;
+            }
+            expected.execute_batch(journal_sql!("migration-068.sql"))?;
+            expected.execute_batch(journal_sql!("migration-069.sql"))?;
+            let _ = expected_catalog.set(objects(&expected)?);
         }
-        expected.execute_batch(journal_sql!("migration-068.sql"))?;
-        expected.execute_batch(journal_sql!("migration-069.sql"))?;
-        let _ = EXPECTED.set(objects(&expected)?);
     }
     let shadow: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM temp.sqlite_schema
@@ -110,7 +122,7 @@ pub(crate) fn validate(connection: &Connection) -> Result<()> {
     )?;
     if shadow
         || objects(connection)?
-            != *EXPECTED.get().ok_or(JournalError::Invariant(
+            != *expected_catalog.get().ok_or(JournalError::Invariant(
                 "compiled Unix retirement schema absent",
             ))?
     {

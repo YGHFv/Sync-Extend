@@ -246,6 +246,56 @@ fn read_lease_hold(
 }
 
 impl JournalBackupImage {
+    /// Only74/current has the exact row-identical portable copy contract.
+    /// Other registered sources remain readonly inspection inputs only.
+    pub(super) fn require_portable_source_schema(&self) -> Result<()> {
+        if self.schema_version() != 74 && self.schema_version() != crate::SCHEMA_VERSION {
+            return Err(JournalError::Invariant("portable source requires schema74 or current"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn with_portable_source_readonly<T>(
+        &self, space: &SpaceId, bounds: NodeInspectionBounds,
+        inspect: impl FnOnce(&rusqlite::Connection) -> Result<T>,
+    ) -> Result<T> {
+        self.require_portable_source_schema()?;
+        if self.schema_version() == crate::SCHEMA_VERSION {
+            return self.with_audited_readonly(space, bounds, inspect);
+        }
+        let (schema, value) = Self::inspect_registered_node_image(
+            self.bytes(), self.digest(), self.bytes().len(), space, bounds, inspect)?;
+        if schema != self.schema_version() { return Err(JournalError::Invariant("portable original source schema differs")); }
+        Ok(value)
+    }
+
+    pub(super) fn with_portable_source_rows<T>(
+        &self, space: &SpaceId, bounds: NodeInspectionBounds,
+        inspect: impl FnOnce(&rusqlite::Connection, &[JournalStoredRow]) -> Result<T>,
+    ) -> Result<T> {
+        self.require_portable_source_schema()?;
+        if self.schema_version() == crate::SCHEMA_VERSION {
+            return Self::inspect_current_node_image_with_audit_rows(
+                self.bytes(), self.digest(), self.bytes().len(), space, bounds,
+                |database, rows, _| inspect(database, rows)).map(|(_, result)| result);
+        }
+        let specs = crate::storage_inventory::tables();
+        let (schema, value) = Self::inspect_registered_node_image_with_audit_rows(
+            self.bytes(), self.digest(), self.bytes().len(), space, bounds,
+            |database, rows, _| {
+                // Historical registry order differs; preserve the exact existing
+                // lease inventory order, with no row/cell reinterpretation.
+                let mut ordered = Vec::with_capacity(rows.len());
+                for spec in &specs {
+                    ordered.extend(rows.iter().filter(|row| row.table() == spec.name).cloned());
+                }
+                if ordered.len() != rows.len() { return Err(JournalError::Invariant("portable historical row membership differs")); }
+                inspect(database, &ordered)
+            })?;
+        if schema != self.schema_version() { return Err(JournalError::Invariant("portable original source schema differs")); }
+        Ok(value)
+    }
+
     /// Inspect the actual validated immutable image and conservatively refuse
     /// any state family whose native identity cannot safely map to a new root.
     /// No rows, triggers, hashes or scopes are modified by this preflight.
@@ -254,7 +304,7 @@ impl JournalBackupImage {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
     ) -> Result<PortableNodeImageScope> {
-        self.with_audited_readonly(space, bounds, |database| {
+        self.with_portable_source_readonly(space, bounds, |database| {
             // Historical terminal rows have no pins after the complete audit.
             // An active empty-file lease still has an owner without any pins.
             let active: bool = database.query_row(
@@ -277,13 +327,7 @@ impl JournalBackupImage {
         bounds: NodeInspectionBounds,
         expected: &ContentId,
     ) -> Result<PortableNodeImageScope> {
-        Self::inspect_current_node_image_with_audit_rows(
-            self.bytes(),
-            self.digest(),
-            self.bytes().len(),
-            space,
-            bounds,
-            |database, rows, _| {
+        self.with_portable_source_rows(space, bounds, |database, rows| {
                 let hold = read_lease_hold(database, rows, space, bounds.max_entries)?;
                 if &hold.inventory_digest != expected {
                     return Err(JournalError::Invariant(
@@ -301,9 +345,7 @@ impl JournalBackupImage {
                     ));
                 }
                 client_identity(database, space)
-            },
-        )
-        .map(|(_, scope)| scope)
+            })
     }
 
     /// Inspect the preserved read lease clock and independent CAS pin owners.
@@ -313,14 +355,7 @@ impl JournalBackupImage {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
     ) -> Result<ArchivedReadLeaseHold> {
-        Self::inspect_current_node_image_with_audit_rows(
-            self.bytes(),
-            self.digest(),
-            self.bytes().len(),
-            space,
-            bounds,
-            |database, rows, _| read_lease_hold(database, rows, space, bounds.max_entries),
-        )
-        .map(|(_, hold)| hold)
+        self.with_portable_source_rows(space, bounds,
+            |database, rows| read_lease_hold(database, rows, space, bounds.max_entries))
     }
 }

@@ -75,6 +75,7 @@ const SQL_INPUTS: &[&str] = &[
     "migration-072.sql",
     "migration-073.sql",
     "migration-074.sql",
+    "migration-075.sql",
     "remote_replace_retirement_fences.sql",
     "schema.sql",
     "storage-pull-attempt-budget-schema.sql",

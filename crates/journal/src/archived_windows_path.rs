@@ -87,6 +87,24 @@ impl ArchivedWindowsPath {
         Ok(joined)
     }
 
+    pub(crate) fn ancestors(&self) -> Result<Vec<String>> {
+        if self.ancestor_count() > 256 {
+            return Err(invalid());
+        }
+        let mut length = self.root.len().checked_add(self.parts.len().saturating_sub(1))
+            .ok_or_else(invalid)?;
+        for part in &self.parts {
+            length = length.checked_add(part.len()).ok_or_else(invalid)?;
+        }
+        if length > 32_768 { return Err(invalid()); }
+        let mut paths = Vec::with_capacity(self.ancestor_count());
+        for count in (0..=self.parts.len()).rev() {
+            crate::backup_image::inspection_deadline::check()?;
+            paths.push(format!("{}{}", self.root, self.parts[..count].join("\\")));
+        }
+        Ok(paths)
+    }
+
     pub(crate) fn ancestor_count(&self) -> usize {
         self.parts.len() + 1
     }

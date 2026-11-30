@@ -26,6 +26,112 @@ pub(crate) mod terminal_schema;
 mod capacity_read;
 pub(crate) use capacity_read::read as capacity_charges;
 
+/// Complete inert source-family inspection. These reports are descriptions,
+/// never native admission, resource or current-delivery authority.
+pub(crate) struct ArchivedRetirementFamily<'connection> {
+    connection: &'connection Connection,
+    generation: ArchivedSqlGeneration,
+    pub(crate) admissions: Vec<StorageRetirementAdmission>,
+    pub(crate) owners: Vec<owner::StorageRetirementOwnerReceipt>,
+    pub(crate) disposals: Vec<disposal::StorageRetirementDisposalReport>,
+    pub(crate) terminals: Vec<terminal::StorageRetirementTerminalReport>,
+}
+
+impl ArchivedRetirementFamily<'_> {
+    pub(crate) fn verify(&self, connection: &Connection) -> Result<()> {
+        if !std::ptr::eq(self.connection, connection) {
+            return Err(invalid());
+        }
+        crate::archived_source_paths::with_readonly(connection, || {
+            if self.generation != ArchivedSqlGeneration::capture(connection)? {
+                return Err(invalid());
+            }
+            Ok(())
+        })
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+struct ArchivedSqlGeneration {
+    changes: u64,
+    data_version: u64,
+    schema_version: u64,
+    temp_schema_version: u64,
+    user_version: u64,
+    autocommit: bool,
+}
+impl ArchivedSqlGeneration {
+    fn capture(connection: &Connection) -> Result<Self> {
+        Ok(Self {
+            changes: connection.total_changes(),
+            data_version: connection
+                .pragma_query_value(Some("main"), "data_version", |row| crate::sql_u64(row, 0))?,
+            schema_version: connection.pragma_query_value(
+                Some("main"),
+                "schema_version",
+                |row| crate::sql_u64(row, 0),
+            )?,
+            temp_schema_version: connection.pragma_query_value(
+                Some("temp"),
+                "schema_version",
+                |row| crate::sql_u64(row, 0),
+            )?,
+            user_version: connection
+                .pragma_query_value(Some("main"), "user_version", |row| crate::sql_u64(row, 0))?,
+            autocommit: connection.is_autocommit(),
+        })
+    }
+}
+
+/// Audit the original Windows-produced retirement family in an existing
+/// bounded read-only transaction. No capacity read or native capability is returned.
+pub(crate) fn audit_archived_source<'connection>(
+    connection: &'connection Connection,
+    platform: sync_extend_core_model::deployment::DeploymentPlatform,
+) -> Result<ArchivedRetirementFamily<'connection>> {
+    crate::archived_source_paths::with_readonly(connection, || {
+        let generation = ArchivedSqlGeneration::capture(connection)?;
+        let _containing_source_platform = platform;
+        // This family was written by the Windows native producer, even when
+        // its containing archived projection is Unix.
+        let admissions = audit_source(
+            connection,
+            Some(sync_extend_core_model::deployment::DeploymentPlatform::Windows),
+        )?;
+        owner::preflight_family(connection)?;
+        let owners = owner::audit_core(connection, &admissions)?;
+        payload::preflight_family(connection)?;
+        let payloads = payload::audit_core(connection, &admissions, &owners)?;
+        disposal::preflight_family(connection)?;
+        let disposals = disposal::audit_core(connection, &admissions, &owners, &payloads)?;
+        terminal::preflight_family(connection)?;
+        let terminals = terminal::audit_core(
+            connection,
+            &admissions,
+            &owners,
+            &payloads,
+            &disposals,
+        )?;
+        terminal::validate_releases_core(
+            connection,
+            &admissions,
+            &owners,
+            &terminals,
+            &disposals,
+        )?;
+        let family = ArchivedRetirementFamily {
+            connection,
+            generation,
+            admissions,
+            owners,
+            disposals,
+            terminals,
+        };
+        family.verify(connection)?;
+        Ok(family)
+    })
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct StorageRetirementAdmission {
     pub request: StorageRetirementRequest,
@@ -80,7 +186,7 @@ pub(crate) fn retained_scope(
     object: RetainedScope<'_>,
 ) -> Result<()> {
     config.validate()?;
-    retained_scope_validated(connection, config, device, object, None)
+    retained_scope_validated(connection, config, device, object, None, None)
 }
 
 pub(crate) fn retained_scope_archived_unix(
@@ -89,7 +195,7 @@ pub(crate) fn retained_scope_archived_unix(
     device: &DeviceId,
     object: RetainedScope<'_>,
 ) -> Result<()> {
-    retained_scope_validated(connection, policy.config(), device, object, Some(policy))
+    retained_scope_validated(connection, policy.config(), device, object, Some(policy), None)
 }
 
 fn retained_scope_validated(
@@ -98,6 +204,7 @@ fn retained_scope_validated(
     device: &DeviceId,
     object: RetainedScope<'_>,
     archived: Option<&sync_extend_core_model::storage_node::ArchivedUnixStoragePolicy<'_>>,
+    source: Option<&sync_extend_core_model::storage_node::ArchivedSourceStoragePolicy<'_>>,
 ) -> Result<()> {
     let identity: Vec<(String, String)> = connection
         .prepare("SELECT key,value FROM main.local_state ORDER BY key")?
@@ -125,7 +232,10 @@ fn retained_scope_validated(
         return Err(invalid());
     }
     let (fingerprint, chunks) = if let Some(page) = page {
-        if let Some(policy) = archived {
+        if let Some(policy) = source {
+            page.audit_archived_source(policy, &page.retained.receiver)
+                .map_err(|_| invalid())?;
+        } else if let Some(policy) = archived {
             page.audit_archived_unix(policy, &page.retained.receiver)
                 .map_err(|_| invalid())?;
         } else {
@@ -156,7 +266,11 @@ fn retained_scope_validated(
         )
     } else {
         let snapshot = snapshot.ok_or_else(invalid)?;
-        if let Some(policy) = archived {
+        if let Some(policy) = source {
+            snapshot
+                .audit_archived_source(policy, &snapshot.retained.receiver)
+                .map_err(|_| invalid())?;
+        } else if let Some(policy) = archived {
             snapshot
                 .audit_archived_unix(policy, &snapshot.retained.receiver)
                 .map_err(|_| invalid())?;
@@ -203,7 +317,20 @@ fn values(
     device: &DeviceId,
     time: u64,
 ) -> Result<Vec<Value>> {
-    request.validate(config, device)?;
+    values_source(request, config, device, time, None)
+}
+
+fn values_source(
+    request: &StorageRetirementRequest,
+    config: &StorageNodeConfig,
+    device: &DeviceId,
+    time: u64,
+    policy: Option<&sync_extend_core_model::storage_node::ArchivedSourceStoragePolicy<'_>>,
+) -> Result<Vec<Value>> {
+    let fingerprint = match policy {
+        Some(policy) => request.fingerprint_archived_source(policy, device)?,
+        None => request.fingerprint(config, device)?,
+    };
     if time < request.grace_until_ms || time >= request.expires_at_ms {
         return Err(invalid());
     }
@@ -221,7 +348,7 @@ fn values(
         Value::Text(request.storage_policy.to_string()),
         Value::Text(request.content_id.to_string()),
         Value::Text(request.original_metadata_hash.to_string()),
-        Value::Text(request.fingerprint(config, device)?.to_string()),
+        Value::Text(fingerprint.to_string()),
         Value::Integer(crate::sql_integer(request.requested_at_ms)?),
         Value::Integer(crate::sql_integer(request.grace_until_ms)?),
         Value::Integer(crate::sql_integer(request.expires_at_ms)?),
@@ -232,6 +359,13 @@ fn values(
 }
 
 pub(crate) fn audit(connection: &Connection) -> Result<Vec<StorageRetirementAdmission>> {
+    audit_source(connection, None)
+}
+
+fn audit_source(
+    connection: &Connection,
+    platform: Option<sync_extend_core_model::deployment::DeploymentPlatform>,
+) -> Result<Vec<StorageRetirementAdmission>> {
     schema::validate(connection)?;
     preflight(
         connection,
@@ -271,12 +405,36 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<StorageRetirementAdmi
             return Err(invalid());
         };
         let time = u64::try_from(time).map_err(|_| invalid())?;
-        if values(&request, &config, &device, time)? != row
+        let policy = platform
+            .map(|platform| {
+                sync_extend_core_model::storage_node::ArchivedSourceStoragePolicy::validate(
+                    &config, platform,
+                )
+            })
+            .transpose()?;
+        if values_source(&request, &config, &device, time, policy.as_ref())? != row
             || clock.is_none_or(|clock| clock < time)
         {
             return Err(invalid());
         }
-        scope(connection, &request, &config, &device)?;
+        if let Some(policy) = &policy {
+            retained_scope_validated(
+                connection,
+                &config,
+                &device,
+                RetainedScope {
+                    storage_id: &request.storage_id,
+                    original_owner_id: &request.original_owner_id,
+                    content_id: &request.content_id,
+                    metadata_hash: &request.original_metadata_hash,
+                    length: request.length,
+                },
+                None,
+                Some(policy),
+            )?;
+        } else {
+            scope(connection, &request, &config, &device)?;
+        }
         let cancelled: Option<u64> = connection.query_row(
             "SELECT cancelled_at_ms FROM main.storage_retirement_cancellations WHERE request_id=?1",
             [request.request_id.as_str()], |r| crate::sql_u64(r, 0),
@@ -304,7 +462,10 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<StorageRetirementAdmi
             }
         }
         result.push(StorageRetirementAdmission {
-            request_fingerprint: request.fingerprint(&config, &device)?,
+            request_fingerprint: match &policy {
+                Some(policy) => request.fingerprint_archived_source(policy, &device)?,
+                None => request.fingerprint(&config, &device)?,
+            },
             request,
             admitted_at_ms: time,
             cancelled_at_ms: cancelled,

@@ -70,7 +70,7 @@ pub(super) fn validate_releases_in_phase(phase: &super::capacity_read::ReadPhase
     validate_releases_core(phase.connection()?, admissions, owners, restored, deleted)
 }
 
-fn validate_releases_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission],
+pub(super) fn validate_releases_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission],
     owners: &[super::owner::StorageRetirementOwnerReceipt], restored: &[StorageRetirementTerminalReport],
     deleted: &[super::disposal::StorageRetirementDisposalReport]) -> Result<()> {
     for owner in owners {
@@ -128,7 +128,7 @@ pub(super) fn audit_in_phase(phase: &super::capacity_read::ReadPhase<'_>,
     audit_core(connection, admissions, owners, payloads, disposals)
 }
 
-fn preflight_family(connection: &Connection) -> Result<()> {
+pub(super) fn preflight_family(connection: &Connection) -> Result<()> {
     terminal_schema::validate(connection)?;
     preflight(
         connection,
@@ -139,7 +139,7 @@ fn preflight_family(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-fn audit_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission],
+pub(super) fn audit_core(connection: &Connection, admissions: &[super::StorageRetirementAdmission],
     owners: &[super::owner::StorageRetirementOwnerReceipt], payloads: &[super::payload::StorageRetirementPayloadReport],
     disposals: &[super::disposal::StorageRetirementDisposalReport]) -> Result<Vec<StorageRetirementTerminalReport>> {
     let clock: Option<u64> = connection

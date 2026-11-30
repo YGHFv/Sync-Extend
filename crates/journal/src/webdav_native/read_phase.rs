@@ -227,6 +227,16 @@ impl<'connection> VerifiedDavReadChargePhase<'connection> {
         })
     }
 
+    /// An explicitly archived image has no live database pathname. The same
+    /// complete audit is reduced here to arithmetic only; native grants and
+    /// executable complete manifests never leave the archive audit module.
+    pub(crate) fn read_archived(connection: &'connection Connection) -> Result<Self> {
+        let generation = SqlGeneration::capture(connection)?;
+        let charges = super::manifest_audit::archived_charges(connection)?;
+        generation.verify(connection)?;
+        Ok(Self { connection, generation, charges })
+    }
+
     pub(crate) fn verify(&self, connection: &Connection) -> Result<()> {
         if !std::ptr::eq(self.connection, connection) {
             return Err(invalid());
@@ -348,7 +358,7 @@ impl Drop for DavReadScope<'_> {
     }
 }
 
-fn charges_from_audit(
+pub(super) fn charges_from_audit(
     descriptions: &[WebDavNativeAdmission],
     executions: &[super::execution::WebDavDurableExecution],
     manifests: &[super::manifest_audit::CompleteManifest],

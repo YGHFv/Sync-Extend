@@ -33,6 +33,26 @@ impl StorageNodeConfig {
         self.validate_with_absolute_path(self.data_dir.is_absolute())
     }
 
+    /// Pure historical source validation selected by an authenticated
+    /// migration binding. Ordinary native storage validation remains local.
+    pub fn validate_archived_source(
+        &self,
+        source: crate::deployment::DeploymentPlatform,
+    ) -> Result<()> {
+        crate::archived_path::ArchivedAbsolutePath::parse(source, &self.data_dir)?;
+        self.validate_with_absolute_path(true)
+    }
+
+    /// Fingerprint the untouched foreign policy after explicit source grammar
+    /// validation. No host path conversion or target admission occurs.
+    pub fn archived_source_fingerprint(
+        &self,
+        source: crate::deployment::DeploymentPlatform,
+    ) -> Result<ContentId> {
+        self.validate_archived_source(source)?;
+        self.validated_fingerprint()
+    }
+
     fn validate_with_absolute_path(&self, absolute: bool) -> Result<()> {
         if self.format_version != FORMAT_VERSION
             || !absolute
@@ -126,6 +146,34 @@ impl StorageNodeConfig {
 /// Only a versioned Unix archive family may select this path grammar.
 pub struct ArchivedUnixStoragePolicy<'a> {
     config: &'a StorageNodeConfig,
+}
+
+/// Explicit immutable source policy for migration audits. Its private fields
+/// cannot be used as a current delivery or filesystem permission.
+pub struct ArchivedSourceStoragePolicy<'a> {
+    config: &'a StorageNodeConfig,
+    platform: crate::deployment::DeploymentPlatform,
+}
+impl<'a> ArchivedSourceStoragePolicy<'a> {
+    pub fn validate(
+        config: &'a StorageNodeConfig,
+        platform: crate::deployment::DeploymentPlatform,
+    ) -> Result<Self> {
+        config.validate_archived_source(platform)?;
+        Ok(Self { config, platform })
+    }
+
+    pub fn config(&self) -> &'a StorageNodeConfig {
+        self.config
+    }
+
+    pub fn platform(&self) -> crate::deployment::DeploymentPlatform {
+        self.platform
+    }
+
+    pub fn fingerprint(&self) -> Result<ContentId> {
+        self.config.validated_fingerprint()
+    }
 }
 
 impl<'a> ArchivedUnixStoragePolicy<'a> {

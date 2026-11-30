@@ -60,6 +60,60 @@ impl super::JournalBackupImage {
         })
     }
 
+    /// Complete registered source inspection (69 through current), using the
+    /// existing same-platform typed validators. Bytes/schema/digest stay original;
+    /// this grants no target mapping, creator, writer or native authority.
+    pub fn from_registered_node_image(
+        bytes: Vec<u8>, expected_digest: &str, max_image_bytes: usize,
+        space: &SpaceId, bounds: NodeInspectionBounds,
+    ) -> Result<Self> {
+        let (version, ()) = Self::inspect_registered_node_image(
+            &bytes, expected_digest, max_image_bytes, space, bounds, |_| Ok(()))?;
+        Ok(Self { bytes, schema_version: version, digest: expected_digest.to_owned() })
+    }
+
+    pub fn inspect_registered_node_image<T>(
+        bytes: &[u8], expected_digest: &str, max_image_bytes: usize,
+        space: &SpaceId, bounds: NodeInspectionBounds,
+        inspect: impl FnOnce(&Connection) -> Result<T>,
+    ) -> Result<(u32, T)> {
+        Self::inspect_registered_node_image_with_audit_rows(bytes, expected_digest,
+            max_image_bytes, space, bounds, |database, _, _| inspect(database))
+    }
+
+    /// Catalog/integrity/typed rows/references and callback share the original
+    /// SELECT-only connection and aggregate recursive source meter. No proof is
+    /// issued and no synthetic root mapping is invented for an inspection.
+    pub fn inspect_registered_node_image_with_audit_rows<T>(
+        bytes: &[u8], expected_digest: &str, max_image_bytes: usize,
+        space: &SpaceId, bounds: NodeInspectionBounds,
+        inspect: impl FnOnce(&Connection, &[JournalStoredRow], &[crate::ReferenceReservation]) -> Result<T>,
+    ) -> Result<(u32, T)> {
+        bounds.validate()?;
+        super::limit(max_image_bytes)?;
+        let deadline = Instant::now().checked_add(bounds.max_query_time)
+            .ok_or(JournalError::Invariant("registered original deadline overflow"))?;
+        Self::with_original_inspection_deadline(deadline, || {
+            if bytes.len() < super::MIN_IMAGE_BYTES || bytes.len() > max_image_bytes
+                || expected_digest.len() != 64
+                || !expected_digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                || bytes.get(..16) != Some(b"SQLite format 3\0")
+                || bytes.get(18..20) != Some(&[1, 1])
+                || blake3::hash(bytes).to_hex().as_str() != expected_digest {
+                return Err(JournalError::Invariant("registered original image header or digest differs"));
+            }
+            super::inspection_deadline::check()?;
+            let output = super::native_history_source_audit::inspect(bytes.to_vec(), expected_digest,
+                max_image_bytes, space, bounds, |database, rows| {
+                    let view = JournalReadView { connection: database, dav_read_charge_cache: None };
+                    let references = view.reference_reservations(space, bounds.max_entries)?;
+                    inspect(database, rows, &references)
+                })?;
+            super::inspection_deadline::check()?;
+            Ok(output)
+        })
+    }
+
     /// Move already validated owned bytes without cloning the complete image.
     pub fn into_bytes(self) -> Vec<u8> {
         self.bytes
@@ -101,6 +155,7 @@ impl super::JournalBackupImage {
         ) -> Result<T>,
     ) -> Result<(u32, T)> {
         bounds.validate()?;
+        super::inspection_deadline::check()?;
         super::limit(max_image_bytes)?;
         if bytes.len() < super::MIN_IMAGE_BYTES || bytes.len() > max_image_bytes {
             return Err(JournalError::Invariant(
@@ -120,6 +175,7 @@ impl super::JournalBackupImage {
             ));
         }
         let mut database = Connection::open_in_memory()?;
+        super::inspection_deadline::install_memory(&mut database)?;
         database.deserialize_read_exact(MAIN_DB, std::io::Cursor::new(bytes), bytes.len(), true)?;
         configure_inspection(&mut database, bounds)?;
         let version = super::validate(&database)?;
@@ -129,16 +185,19 @@ impl super::JournalBackupImage {
             ));
         }
         let transaction = Transaction::new_unchecked(&database, TransactionBehavior::Deferred)?;
+        let phase = crate::webdav_native::VerifiedDavReadChargePhase::read_archived(&database)?;
         let view = JournalReadView {
             connection: &database,
-            dav_read_charge_cache: None,
+            dav_read_charge_cache: Some(phase.reader()),
         };
         // Original audits remain mandatory even if an archive-specific callback is empty.
         let snapshot =
             view.audit_original_provenance_capacity(space, bounds.max_entries, bounds.capacity)?;
         let references = view.reference_reservations(space, bounds.max_entries)?;
         let result = inspect(&database, &snapshot.rows, &references)?;
+        phase.verify(&database)?;
         transaction.rollback()?;
+        super::inspection_deadline::check()?;
         Ok((version, result))
     }
 
@@ -203,11 +262,9 @@ impl InspectionConnection for Connection {
         self.progress_handler(
             1_000,
             Some(move || {
-                if remaining < 1_000 || started.elapsed() >= bounds.max_query_time {
-                    return true;
-                }
-                remaining -= 1_000;
-                false
+                let scoped = super::inspection_deadline::progress();
+                let local = super::inspection_deadline::charge_local(&mut remaining);
+                scoped || local || started.elapsed() >= bounds.max_query_time
             }),
         )
     }
@@ -231,6 +288,7 @@ pub(super) fn configure_inspection(
     bounds: NodeInspectionBounds,
 ) -> Result<()> {
     bounds.validate()?;
+    super::inspection_deadline::check()?;
     // Apply limits before the first untrusted integrity/catalog/payload query.
     for (category, limit) in [
         (Limit::SQLITE_LIMIT_LENGTH, 32 * 1024 * 1024),
@@ -250,6 +308,7 @@ pub(super) fn configure_inspection(
     original.pragma_update(None, "trusted_schema", false)?;
     original.pragma_update(None, "temp_store", "MEMORY")?;
     original.pragma_update(None, "cache_size", -8_192i32)?;
+    super::inspection_deadline::check()?;
     Ok(())
 }
 

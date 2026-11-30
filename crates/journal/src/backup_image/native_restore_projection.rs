@@ -54,10 +54,16 @@ impl crate::ReadOnlyJournal {
             if super::validate(&tx)? != crate::SCHEMA_VERSION {
                 return Err(JournalError::Invariant("readonly prepared projection current catalog"));
             }
-            self.read_view().audit_original_provenance_capacity(space, bounds.max_entries, bounds.capacity)?;
+            let phase = crate::webdav_native::VerifiedDavReadChargePhase::read_archived(&self.connection)?;
+            let view = crate::JournalReadView {
+                connection: &self.connection,
+                dav_read_charge_cache: Some(phase.reader()),
+            };
+            view.audit_original_provenance_capacity(space, bounds.max_entries, bounds.capacity)?;
             let source = super::native_history_persistence::inspect_source(&tx, source_digest)?;
             if source.space() != space { return Err(JournalError::Invariant("readonly prepared projection source space")); }
             let owners = source.owners().len();
+            phase.verify(&self.connection)?;
             tx.rollback()?;
             self.verify_readonly_files()?;
             Ok(owners)
@@ -65,7 +71,7 @@ impl crate::ReadOnlyJournal {
         let cleared = self.connection.progress_handler(0, None::<fn() -> bool>);
         let owners = checked?;
         cleared?;
-        if started.elapsed() >= bounds.max_query_time {
+        if super::inspection_deadline::expired() || started.elapsed() >= bounds.max_query_time {
             return Err(JournalError::Invariant("readonly prepared projection completed after deadline"));
         }
         Ok(owners)
@@ -100,10 +106,11 @@ impl JournalBackupImage {
         let started = Instant::now();
         let duration = bounds.max_query_time;
         let check_deadline = || {
-            if started.elapsed() >= duration {
+            if super::inspection_deadline::expired() || started.elapsed() >= duration {
                 Err(JournalError::Invariant("prepared projection completed after deadline"))
             } else { Ok(()) }
         };
+        check_deadline()?;
         let original = normalized_root(original_worktree)?;
         let projected = normalized_root(projected_worktree)?;
         if original == projected { return Err(JournalError::Invariant("independent prepared projection root")); }
@@ -122,6 +129,7 @@ impl JournalBackupImage {
         let inert_owner_count = proof.owners().len();
         let source_digest = proof.source_digest().clone();
         let mut connection = rusqlite::Connection::open_in_memory()?;
+        super::inspection_deadline::install_memory(&mut connection)?;
         connection.execute_batch("PRAGMA temp_store=MEMORY;PRAGMA mmap_size=0;PRAGMA page_size=4096;")?;
         let maximum_pages = maximum_image_bytes / 4096;
         if maximum_pages == 0 { return Err(JournalError::Invariant("prepared projection page budget")); }
@@ -151,8 +159,9 @@ impl JournalBackupImage {
         }
         let mut remaining = bounds.max_vm_instructions;
         memory.connection.progress_handler(1000, Some(move || {
-            if remaining < 1000 || started.elapsed() >= duration { true }
-            else { remaining -= 1000; false }
+            let scoped = super::inspection_deadline::progress();
+            let local = super::inspection_deadline::charge_local(&mut remaining);
+            scoped || local || started.elapsed() >= duration
         }))?;
         let binding = memory.persist_native_history_source(proof)?;
         check_deadline()?;

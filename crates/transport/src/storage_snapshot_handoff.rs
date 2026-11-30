@@ -135,6 +135,15 @@ impl SnapshotStorageHandoffRecord {
         self.verify_policy(policy.config(), storage)
     }
 
+    /// Read-only immutable source policy audit; never issues current authority.
+    pub fn audit_archived_source(
+        &self,
+        policy: &sync_extend_core_model::storage_node::ArchivedSourceStoragePolicy<'_>,
+        storage: &PeerIdentity,
+    ) -> crate::Result<()> {
+        self.verify_policy(policy.config(), storage)
+    }
+
     fn verify_policy(
         &self,
         config: &StorageNodeConfig,

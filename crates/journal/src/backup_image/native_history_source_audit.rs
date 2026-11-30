@@ -230,6 +230,32 @@ fn integrity(connection: &Connection) -> Result<()> {
 }
 
 fn original_identity(rows: &[JournalStoredRow], space: &SpaceId) -> Result<()> {
+    original_identity_inner(rows, space, original_absolute_root)
+}
+
+fn original_identity_source(rows: &[JournalStoredRow], space: &SpaceId) -> Result<()> {
+    original_identity_inner(rows, space, |value, rows| {
+        // These header formats and recovered mappings have Windows producers.
+        // Presence selects grammar only; complete family audits remain mandatory
+        // before references, owners or the once-only callback can be published.
+        let mut windows_source = rows.iter().any(|row| matches!(row.table(),
+            "remote_rename_headers" | "remote_delete_headers" | "remote_replace_headers"
+                | "native_publication_headers"));
+        for row in rows.iter().filter(|row| row.table() == "local_state") {
+            if text(row, "key")?.starts_with(crate::recovered_retention::RETAIN) {
+                windows_source = true;
+            }
+        }
+        if windows_source {
+            crate::archived_source_paths::windows_absolute(value)
+        } else { original_absolute_root(value, rows) }
+    })
+}
+
+fn original_identity_inner(
+    rows: &[JournalStoredRow], space: &SpaceId,
+    validate_worktree: fn(&str, &[JournalStoredRow]) -> Result<()>,
+) -> Result<()> {
     if required_state(rows, "space_id")? != space.as_str() {
         return Err(invalid("native history original space differs"));
     }
@@ -242,14 +268,20 @@ fn original_identity(rows: &[JournalStoredRow], space: &SpaceId) -> Result<()> {
         }
     }
     match (state(rows, "worktree")?, state(rows, "storage_role")?) {
-        (Some(worktree), None) => original_absolute_root(worktree, rows)?,
+        (Some(worktree), None) => validate_worktree(worktree, rows)?,
         (None, Some("storage-v1")) => {
             let actual: Vec<_> = rows
                 .iter()
                 .filter(|row| row.table() == "local_state")
                 .map(|row| text(row, "key"))
                 .collect::<Result<_>>()?;
-            if actual != ["device_id", "space_id", "storage_role"] {
+            let mut expected = vec!["device_id", "space_id", "storage_role"];
+            if let Some(value) = state(rows, crate::STORAGE_DEPLOYMENT_GENERATION_KEY)? {
+                crate::StorageDeploymentGeneration::decode_original(value)?;
+                expected.push(crate::STORAGE_DEPLOYMENT_GENERATION_KEY);
+                expected.sort_unstable();
+            }
+            if actual != expected {
                 return Err(invalid(
                     "native history exact worktree-free storage identity",
                 ));
@@ -399,11 +431,61 @@ fn tree_preflight(connection: &Connection, max: usize) -> Result<()> {
     Ok(())
 }
 
+/// Complete inert storage descriptions for one registered readonly snapshot.
+/// The Windows family binds both the connection and its original SQL generation.
+struct ArchivedStorageSource<'connection> {
+    windows: crate::storage_retirement::ArchivedRetirementFamily<'connection>,
+    unix: Vec<crate::storage_retirement_unix::UnixStorageRetirementAdmission>,
+}
+impl<'connection> ArchivedStorageSource<'connection> {
+    fn read(connection: &'connection Connection) -> Result<Self> {
+        crate::archived_source_paths::with_readonly(connection, || {
+            let windows = crate::storage_retirement::audit_archived_source(
+                connection,
+                sync_extend_core_model::deployment::DeploymentPlatform::Windows,
+            )?;
+            let unix = crate::storage_retirement_unix::audit_archived_source(connection, &windows)?;
+            windows.verify(connection)?;
+            Ok(Self { windows, unix })
+        })
+    }
+
+    fn verify(&self, connection: &Connection) -> Result<()> {
+        self.windows.verify(connection)
+    }
+}
+
 fn typed_families(
     connection: &Connection,
     rows: &[JournalStoredRow],
     space: &SpaceId,
     bounds: NodeInspectionBounds,
+) -> Result<Vec<crate::OriginalLinuxNativeFinalDiagnostic>> {
+    typed_families_inner(connection, rows, space, bounds, false, None)
+}
+
+fn typed_families_source(
+    connection: &Connection,
+    rows: &[JournalStoredRow],
+    space: &SpaceId,
+    bounds: NodeInspectionBounds,
+    storage: &ArchivedStorageSource<'_>,
+) -> Result<Vec<crate::OriginalLinuxNativeFinalDiagnostic>> {
+    crate::archived_source_paths::with_readonly(connection, || {
+        storage.verify(connection)?;
+        let result = typed_families_inner(connection, rows, space, bounds, true, Some(storage))?;
+        storage.verify(connection)?;
+        Ok(result)
+    })
+}
+
+fn typed_families_inner(
+    connection: &Connection,
+    rows: &[JournalStoredRow],
+    space: &SpaceId,
+    bounds: NodeInspectionBounds,
+    archived_windows: bool,
+    storage_source: Option<&ArchivedStorageSource<'_>>,
 ) -> Result<Vec<crate::OriginalLinuxNativeFinalDiagnostic>> {
     let view = JournalReadView {
         connection,
@@ -425,10 +507,25 @@ fn typed_families(
     publication_anchors(&view, space, &publications)?;
     view.cleanup_plans(space)?;
     view.reference_reservations(space, bounds.max_entries)?;
-    view.audit_original_disposals(space, bounds.max_entries)?;
-    let marks = view.gc_marks(space)?;
+    if let Some(storage) = storage_source {
+        storage.verify(connection)?;
+        view.audit_original_disposals_source(space, bounds.max_entries, |content| {
+            view.require_cas_access_source(content, &storage.windows, &storage.unix)
+        })?;
+    } else {
+        view.audit_original_disposals(space, bounds.max_entries)?;
+    }
+    let marks = if archived_windows {
+        view.gc_marks_source(space)?
+    } else {
+        view.gc_marks(space)?
+    };
     let authorizations = view.gc_authorizations(space, &marks)?;
-    let executions = view.gc_executions(&authorizations)?;
+    let executions = if archived_windows {
+        view.gc_executions_source(&authorizations)?
+    } else {
+        view.gc_executions(&authorizations)?
+    };
     let quarantines = view.audit_gc_quarantines(&executions)?;
     view.audit_gc_disposals(&quarantines, &executions)?;
     view.audit_tree_restore_preparations(space, bounds.max_entries)?;
@@ -437,19 +534,38 @@ fn typed_families(
     crate::forwarded_page_inbox::audit(connection)?;
     crate::storage_page_handoff::audit(connection)?;
     crate::storage_snapshot_handoff::audit(connection)?;
-    crate::storage_retirement::audit(connection)?;
-    crate::storage_retirement::owner::audit(connection)?;
-    crate::storage_retirement::payload::audit(connection)?;
-    crate::storage_retirement::disposal::audit(connection)?;
-    crate::storage_retirement::terminal::audit(connection)?;
-    crate::storage_retirement_unix::audit_archived_unix(connection)?;
-    crate::storage_retirement_unix::native::audit_archived_unix(connection)?;
-    crate::remote_rename::obligations(rows, connection)?;
-    crate::remote_delete::obligations(rows, connection)?;
-    crate::remote_replace::obligations(rows, connection)?;
+    if let Some(storage) = storage_source {
+        storage.verify(connection)?;
+        crate::storage_retirement_unix::native::audit_archived_source(
+            connection,
+            &storage.windows,
+            &storage.unix,
+        )?;
+    } else {
+        crate::storage_retirement::audit(connection)?;
+        crate::storage_retirement::owner::audit(connection)?;
+        crate::storage_retirement::payload::audit(connection)?;
+        crate::storage_retirement::disposal::audit(connection)?;
+        crate::storage_retirement::terminal::audit(connection)?;
+        crate::storage_retirement_unix::audit_archived_unix(connection)?;
+        crate::storage_retirement_unix::native::audit_archived_unix(connection)?;
+    }
+    if archived_windows {
+        crate::remote_rename::obligations_source(rows, connection)?;
+        crate::remote_delete::obligations_source(rows, connection)?;
+        crate::remote_replace::obligations_source(rows, connection)?;
+    } else {
+        crate::remote_rename::obligations(rows, connection)?;
+        crate::remote_delete::obligations(rows, connection)?;
+        crate::remote_replace::obligations(rows, connection)?;
+    }
     crate::conflict_resolution::obligations(rows, connection)?;
     crate::native_publication::validate_schema(connection)?;
-    crate::native_publication::scope(rows, connection)?;
+    if archived_windows {
+        crate::native_publication::scope_source(rows, connection)?;
+    } else {
+        crate::native_publication::scope(rows, connection)?;
+    }
     crate::native_publication::obligations(rows, &publications)?;
     crate::read_lease::recovery_hold::validate_rows(rows)?;
     crate::history_reservation::validate_cancellation_rows(rows)?;
@@ -457,7 +573,11 @@ fn typed_families(
     crate::history_reservation::validate_native_phase_rows(rows)?;
     crate::history_reservation::audit_recovered_attempt_rows(rows, space, bounds.max_entries)?;
     crate::history_reservation::original_reserved_content(connection)?;
-    crate::recovered_retention::audit(connection)?;
+    if archived_windows {
+        crate::recovered_retention::audit_source(connection)?;
+    } else {
+        crate::recovered_retention::audit(connection)?;
+    }
     // This read adapter reuses the original Final/context/THAWED/progress
     // validators. Its public Journal wrapper retains its original behavior.
     crate::history_reservation::audit_source_native_terminals(connection, bounds.max_entries)
@@ -476,6 +596,14 @@ pub(crate) fn typed_local_state(
         let value = text(row, "value")?;
         match name {
             "space_id" | "device_id" | "worktree" | "storage_role" => (),
+            crate::STORAGE_DEPLOYMENT_GENERATION_KEY => {
+                crate::StorageDeploymentGeneration::decode_original(value)?;
+                if state(rows, "storage_role")? != Some("storage-v1")
+                    || state(rows, "worktree")?.is_some()
+                {
+                    return Err(invalid("stored storage generation requires storage-only identity"));
+                }
+            }
             "original_recovery_session" => {
                 let _: SpaceId = value.parse()?;
             }
@@ -604,7 +732,8 @@ fn local_anchor(
 ) -> Result<(NativeHistoryRowKey, &'static str)> {
     let name = text(row, "key")?;
     let (anchor_name, family) = match name {
-        "space_id" | "device_id" | "worktree" | "storage_role" => {
+        "space_id" | "device_id" | "worktree" | "storage_role"
+        | crate::STORAGE_DEPLOYMENT_GENERATION_KEY => {
             ("device_id".to_owned(), "local_history_identity")
         }
         "original_recovery_session" => (name.to_owned(), "local_history_identity"),
@@ -832,6 +961,48 @@ fn references(
     registry: NativeHistoryFamilyRegistry,
     max: usize,
 ) -> Result<BTreeMap<NativeHistoryRowKey, Vec<NativeHistoryCasReference>>> {
+    references_inner(
+        connection, rows, registry, max, crate::recovered_retention::audit, false,
+        crate::storage_retirement::audit,
+        crate::storage_retirement_unix::audit_archived_unix,
+    )
+}
+
+fn references_source(
+    connection: &Connection,
+    rows: &[JournalStoredRow],
+    registry: NativeHistoryFamilyRegistry,
+    max: usize,
+    storage: &ArchivedStorageSource<'_>,
+) -> Result<BTreeMap<NativeHistoryRowKey, Vec<NativeHistoryCasReference>>> {
+    crate::archived_source_paths::with_readonly(connection, || {
+        storage.verify(connection)?;
+        let result = references_inner(
+            connection, rows, registry, max, crate::recovered_retention::audit_source, true,
+            |connection| {
+                storage.verify(connection)?;
+                Ok(storage.windows.admissions.clone())
+            },
+            |connection| {
+                storage.verify(connection)?;
+                Ok(storage.unix.clone())
+            },
+        )?;
+        storage.verify(connection)?;
+        Ok(result)
+    })
+}
+
+fn references_inner(
+    connection: &Connection,
+    rows: &[JournalStoredRow],
+    registry: NativeHistoryFamilyRegistry,
+    max: usize,
+    audit_retention: fn(&Connection) -> Result<Vec<crate::recovered_retention::RecoveredRetentionAudit>>,
+    archived_gc: bool,
+    audit_storage: impl FnOnce(&Connection) -> Result<Vec<crate::storage_retirement::StorageRetirementAdmission>>,
+    audit_unix: impl FnOnce(&Connection) -> Result<Vec<crate::storage_retirement_unix::UnixStorageRetirementAdmission>>,
+) -> Result<BTreeMap<NativeHistoryRowKey, Vec<NativeHistoryCasReference>>> {
     let mut result: BTreeMap<_, Vec<_>> = BTreeMap::new();
     let mut lengths = BTreeMap::new();
     let mut whole_lengths = BTreeMap::new();
@@ -928,21 +1099,26 @@ fn references(
         connection,
         dav_read_charge_cache: None,
     };
-    for mark in view.gc_marks(&required_state(rows, "space_id")?.parse::<SpaceId>()?)? {
+    let marks = if archived_gc {
+        view.gc_marks_source(&required_state(rows, "space_id")?.parse::<SpaceId>()?)?
+    } else {
+        view.gc_marks(&required_state(rows, "space_id")?.parse::<SpaceId>()?)?
+    };
+    for mark in marks {
         insert_length(
             &mut lengths,
             mark.intent.content_id,
             u64::from(mark.intent.observation.length),
         )?;
     }
-    for admission in crate::storage_retirement::audit(connection)? {
+    for admission in audit_storage(connection)? {
         insert_length(
             &mut lengths,
             admission.request.content_id,
             u64::from(admission.request.length),
         )?;
     }
-    for admission in crate::storage_retirement_unix::audit_archived_unix(connection)? {
+    for admission in audit_unix(connection)? {
         insert_length(
             &mut lengths,
             admission.request.content_id,
@@ -995,7 +1171,7 @@ fn references(
     }
     // Existing recovered holds can list pins as IDs. Their original typed
     // decoder has already verified scope, lineage, release and exact bytes.
-    for record in crate::recovered_retention::audit(connection)? {
+    for record in audit_retention(connection)? {
         let source = NativeHistoryRowKey {
             table: "local_state",
             primary_key: vec![format!(
@@ -1307,25 +1483,7 @@ pub(super) fn audit(
     roots: &[NativeHistoryRootMapping],
     bounds: NodeInspectionBounds,
 ) -> Result<AuditedNativeHistorySource> {
-    bounds.validate()?;
-    let mut budget = NestedBudget {
-        sources: 0,
-        bytes: 0,
-        rows: 0,
-        logical_bytes: 0,
-        max_rows: bounds
-            .capacity
-            .max_rows
-            .min(bounds.capacity.inventory.max_rows as u64),
-        max_logical_bytes: bounds
-            .capacity
-            .max_logical_bytes
-            .min(bounds.capacity.inventory.max_logical_bytes),
-        deadline: std::time::Instant::now() + bounds.max_query_time,
-        vm_remaining: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-            bounds.max_vm_instructions,
-        )),
-    };
+    let mut budget = NestedBudget::new(bounds)?;
     budget.reserve(1, image.len())?;
     audit_inner(
         image,
@@ -1336,7 +1494,32 @@ pub(super) fn audit(
         bounds,
         1,
         &mut budget,
-    )
+        true,
+        &mut |_, _| Ok(()),
+    )?.ok_or(invalid("native history original proof absent"))
+}
+
+/// Read-only registered source inspection never synthesizes roots or issues a
+/// target/native projection proof. It shares the original complete source audit.
+pub(super) fn inspect<T>(
+    image: Vec<u8>, expected_digest: &str, max_image_bytes: usize,
+    space: &SpaceId, bounds: NodeInspectionBounds,
+    inspect: impl FnOnce(&Connection, &[JournalStoredRow]) -> Result<T>,
+) -> Result<(u32, T)> {
+    let mut budget = NestedBudget::new(bounds)?;
+    budget.reserve(1, image.len())?;
+    let mut callback = Some(inspect);
+    let mut output = None;
+    let proof = audit_inner(image, expected_digest, max_image_bytes, space,
+        &[], bounds, 1, &mut budget, false, &mut |database, rows| {
+            let inspect = callback.take().ok_or(invalid("registered source callback repeated"))?;
+            let version = database.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
+            output = Some((version, inspect(database, rows)?));
+            Ok(())
+        })?;
+    budget.check_time()?;
+    if proof.is_some() { return Err(invalid("registered source inspection issued a proof")); }
+    output.ok_or(invalid("registered source callback absent"))
 }
 
 struct NestedBudget {
@@ -1350,8 +1533,32 @@ struct NestedBudget {
     vm_remaining: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 impl NestedBudget {
+    fn new(bounds: NodeInspectionBounds) -> Result<Self> {
+        bounds.validate()?;
+        Ok(Self {
+            sources: 0,
+            bytes: 0,
+            rows: 0,
+            logical_bytes: 0,
+            max_rows: bounds
+                .capacity
+                .max_rows
+                .min(bounds.capacity.inventory.max_rows as u64),
+            max_logical_bytes: bounds
+                .capacity
+                .max_logical_bytes
+                .min(bounds.capacity.inventory.max_logical_bytes),
+            deadline: super::inspection_deadline::cap(
+                std::time::Instant::now().checked_add(bounds.max_query_time)
+                    .ok_or(invalid("original inspection absolute deadline overflow"))?,
+            ),
+            vm_remaining: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
+                bounds.max_vm_instructions,
+            )),
+        })
+    }
     fn check_time(&self) -> Result<()> {
-        if std::time::Instant::now() >= self.deadline {
+        if super::inspection_deadline::expired() || std::time::Instant::now() >= self.deadline {
             return Err(invalid("native history aggregate inspection deadline"));
         }
         Ok(())
@@ -1461,7 +1668,9 @@ fn nested_sources(
             stored.inspection_bounds(),
             depth + 1,
             budget,
-        )?;
+            true,
+            &mut |_, _| Ok(()),
+        )?.ok_or(invalid("nested original source proof absent"))?;
         if audited.parts.source_digest != *stored.source_digest()
             || audited.parts.catalog_digest != *stored.source_catalog_digest()
             || audited.parts.rows_digest != *stored.source_rows_digest()
@@ -1488,7 +1697,12 @@ fn audit_inner(
     bounds: NodeInspectionBounds,
     depth: usize,
     budget: &mut NestedBudget,
-) -> Result<AuditedNativeHistorySource> {
+    issue_proof: bool,
+    inspect: &mut dyn FnMut(&Connection, &[JournalStoredRow]) -> Result<()>,
+) -> Result<Option<AuditedNativeHistorySource>> {
+    if !issue_proof && !roots.is_empty() {
+        return Err(invalid("readonly source inspection refuses root mappings"));
+    }
     bounds.validate()?;
     budget.check_time()?;
     super::limit(max_image_bytes)?;
@@ -1510,6 +1724,7 @@ fn audit_inner(
         return Err(invalid("native history original image digest differs"));
     }
     let mut database = Connection::open_in_memory()?;
+    super::inspection_deadline::install_memory(&mut database)?;
     database.deserialize_read_exact(MAIN_DB, std::io::Cursor::new(&image), image.len(), true)?;
     configure_inspection(&mut database, bounds)?;
     // All recursive connections consume the outer caller's VM/deadline budget.
@@ -1518,22 +1733,16 @@ fn audit_inner(
     let global_vm = budget.vm_remaining.clone();
     let deadline = budget
         .deadline
-        .min(std::time::Instant::now() + bounds.max_query_time);
+        .min(std::time::Instant::now().checked_add(bounds.max_query_time)
+            .ok_or(invalid("original inspection deadline overflow"))?);
     let mut local_vm = bounds.max_vm_instructions;
     database.progress_handler(
         1_000,
         Some(move || {
-            if std::time::Instant::now() >= deadline || local_vm < 1_000 {
-                return true;
-            }
-            local_vm -= 1_000;
-            global_vm
-                .fetch_update(
-                    std::sync::atomic::Ordering::Relaxed,
-                    std::sync::atomic::Ordering::Relaxed,
-                    |remaining| remaining.checked_sub(1_000),
-                )
-                .is_err()
+            let scoped = super::inspection_deadline::progress();
+            let local = super::inspection_deadline::charge_local(&mut local_vm);
+            let shared = super::inspection_deadline::charge_shared(&global_vm);
+            scoped || local || shared || std::time::Instant::now() >= deadline
         }),
     )?;
     database.busy_timeout(std::time::Duration::ZERO)?;
@@ -1542,6 +1751,7 @@ fn audit_inner(
     let version: u32 = database.pragma_query_value(None, "user_version", |row| row.get(0))?;
     let registry = NativeHistoryFamilyRegistry::for_database(&database, version)?;
     registry.verify_complete()?;
+    reject_legacy_storage_generation(&database, version)?;
     let catalog_digest = catalog(&database, registry)?;
     let specs = registry.row_specs();
     column_layout(&database, &specs)?;
@@ -1591,39 +1801,68 @@ fn audit_inner(
             "native history complete original source capacity exceeded",
         ));
     }
-    original_identity(&rows, space)?;
-    let native_finals = typed_families(&database, &rows, space, bounds)?;
+    let storage_source = if issue_proof {
+        None
+    } else {
+        original_identity_source(&rows, space)?;
+        Some(ArchivedStorageSource::read(&database)?)
+    };
+    let native_finals = if issue_proof {
+        original_identity(&rows, space)?;
+        typed_families(&database, &rows, space, bounds)?
+    } else {
+        typed_families_source(
+            &database, &rows, space, bounds,
+            storage_source.as_ref().ok_or(invalid("registered storage source context missing"))?,
+        )?
+    };
     typed_local_state(&rows, &native_finals)?;
     // Validation is complete before a reference is attributed or a hold exists.
-    let references = references(&database, &rows, registry, bounds.max_entries)?;
+    let references = if issue_proof {
+        references(&database, &rows, registry, bounds.max_entries)?
+    } else {
+        references_source(
+            &database, &rows, registry, bounds.max_entries,
+            storage_source.as_ref().ok_or(invalid("registered storage source context missing"))?,
+        )?
+    };
     let owners = holds(&rows, references, registry, bounds)?;
-    let projection = projection(&rows, registry, roots, bounds)?;
-    let rows_digest = hash(&(
-        "sync-extend.native-history-all-original-rows.v1",
-        registry.source_schema(),
-        space,
-        &tables,
-        rows.iter()
-            .map(JournalStoredRow::fingerprint)
-            .collect::<Vec<_>>(),
-    ))?;
-    let registry_digest = registry.digest()?;
-    let source_digest = hash(&(
-        "sync-extend.immutable-native-history-source-proof.v1",
-        registry.source_schema(),
-        space,
-        &image_digest,
-        &catalog_digest,
-        &rows_digest,
-        &registry_digest,
-        &tables,
-        owners
-            .iter()
-            .map(NativeHistoryHoldSpec::digest)
-            .collect::<Vec<_>>(),
-        projection.digest(),
-        InspectionBudget(bounds),
-    ))?;
+    budget.check_time()?;
+    inspect(&database, &rows)?;
+    budget.check_time()?;
+    if let Some(storage) = &storage_source {
+        storage.verify(&database)?;
+    }
+    let proof = if issue_proof {
+        let projection = projection(&rows, registry, roots, bounds)?;
+        let rows_digest = hash(&(
+            "sync-extend.native-history-all-original-rows.v1",
+            registry.source_schema(),
+            space,
+            &tables,
+            rows.iter()
+                .map(JournalStoredRow::fingerprint)
+                .collect::<Vec<_>>(),
+        ))?;
+        let registry_digest = registry.digest()?;
+        let source_digest = hash(&(
+            "sync-extend.immutable-native-history-source-proof.v1",
+            registry.source_schema(),
+            space,
+            &image_digest,
+            &catalog_digest,
+            &rows_digest,
+            &registry_digest,
+            &tables,
+            owners
+                .iter()
+                .map(NativeHistoryHoldSpec::digest)
+                .collect::<Vec<_>>(),
+            projection.digest(),
+            InspectionBudget(bounds),
+        ))?;
+        Some((projection, rows_digest, registry_digest, source_digest))
+    } else { None };
     if database.total_changes() != before_changes
         || catalog(&database, registry)? != catalog_digest
         || database.pragma_query_value(None, "query_only", |row| row.get::<_, i64>(0))? != 1
@@ -1638,7 +1877,7 @@ fn audit_inner(
     database
         .close()
         .map_err(|(_, error)| JournalError::from(error))?;
-    Ok(AuditedNativeHistorySource {
+    Ok(proof.map(|(projection, rows_digest, registry_digest, source_digest)| AuditedNativeHistorySource {
         parts: NativeHistoryProofParts {
             registry,
             image,
@@ -1654,38 +1893,41 @@ fn audit_inner(
             projection,
             bounds,
         },
-    })
+    }))
 }
 
 /// Migration checks the unchanged schema-72 snapshot before allocating temporary
 /// copies. The caller holds its migration transaction, so any error rolls back.
 pub(super) fn migrate_schema73(database: &mut Connection) -> Result<()> {
+    super::inspection_deadline::check()?;
     use std::sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::AtomicU64,
     };
     const MAX_PEAK_BYTES: u64 = 1024 * 1024 * 1024;
     let original_main_limit: u64 =
         database.pragma_query_value(Some("main"), "max_page_count", |r| crate::sql_u64(r, 0))?;
     let original_temp_limit: u64 =
         database.pragma_query_value(Some("temp"), "max_page_count", |r| crate::sql_u64(r, 0))?;
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    super::inspection_deadline::check()?;
+    let deadline = super::inspection_deadline::cap(
+        std::time::Instant::now().checked_add(std::time::Duration::from_secs(60))
+            .ok_or(invalid("migration deadline overflow"))?,
+    );
     let vm = Arc::new(AtomicU64::new(100_000_000));
     let meter = vm.clone();
     database.progress_handler(
         1_000,
         Some(move || {
-            std::time::Instant::now() >= deadline
-                || meter
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        n.checked_sub(1_000)
-                    })
-                    .is_err()
+            let scoped = super::inspection_deadline::progress();
+            let shared = super::inspection_deadline::charge_shared(&meter);
+            scoped || shared || std::time::Instant::now() >= deadline
         }),
     )?;
     let result = (|| {
         let transaction = database.transaction_with_behavior(TransactionBehavior::Immediate)?;
         super::schema_catalog::validate_schema(&transaction, 72)?;
+        reject_legacy_storage_generation(&transaction, 72)?;
         integrity(&transaction)?;
         let counts = preflight(
             &transaction,
@@ -1903,9 +2145,55 @@ pub(super) fn audit_projected_target(
 /// No row rewriting: exact schema73/data audit, three trigger replacements and
 /// exact schema74/data comparison share a single rollback-capable transaction.
 pub(super) fn migrate_schema74(database: &mut Connection) -> Result<()> {
+    migrate_registered_catalog(database, 73, 74, journal_sql!("migration-074.sql"), None)
+}
+
+/// Preserve every original typed row and nested source in the same bounded,
+/// rollback-capable transaction that installs the exact schema75 catalog.
+pub(super) fn migrate_schema75(database: &mut Connection) -> Result<()> {
+    migrate_registered_catalog(database, 74, 75, journal_sql!("migration-075.sql"), None)
+}
+
+/// An independent memory-copy caller may reduce the migration budget only.
+/// The outer scope and original canonical source bounds remain unchanged.
+pub(super) fn migrate_schema75_before(
+    database: &mut Connection,
+    deadline: std::time::Instant,
+    max_vm_instructions: u64,
+) -> Result<()> {
+    if max_vm_instructions < 1_000 || std::time::Instant::now() >= deadline {
+        return Err(invalid("portable migration original budget exhausted"));
+    }
+    migrate_registered_catalog(
+        database, 74, 75, journal_sql!("migration-075.sql"),
+        Some((deadline, max_vm_instructions)),
+    )
+}
+
+fn reject_legacy_storage_generation(database: &Connection, version: u32) -> Result<()> {
+    if version < 75 {
+        let generation: bool = database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.local_state WHERE key=?1)",
+            [crate::STORAGE_DEPLOYMENT_GENERATION_KEY], |row| row.get(0),
+        )?;
+        if generation {
+            return Err(invalid("legacy source cannot contain current storage generation"));
+        }
+    }
+    Ok(())
+}
+
+fn migrate_registered_catalog(
+    database: &mut Connection,
+    from: u32,
+    to: u32,
+    script: &str,
+    caller: Option<(std::time::Instant, u64)>,
+) -> Result<()> {
+    super::inspection_deadline::check()?;
     use std::sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::AtomicU64,
     };
     let bounds = NodeInspectionBounds {
         max_entries: 100_000,
@@ -1935,18 +2223,24 @@ pub(super) fn migrate_schema74(database: &mut Connection) -> Result<()> {
         database.pragma_query_value(Some("main"), "max_page_count", |r| crate::sql_u64(r, 0))?;
     let original_temp: u64 =
         database.pragma_query_value(Some("temp"), "max_page_count", |r| crate::sql_u64(r, 0))?;
-    let deadline = std::time::Instant::now() + bounds.max_query_time;
-    let vm = Arc::new(AtomicU64::new(bounds.max_vm_instructions));
+    super::inspection_deadline::check()?;
+    let default_deadline = super::inspection_deadline::cap(
+        std::time::Instant::now().checked_add(bounds.max_query_time)
+            .ok_or(invalid("migration deadline overflow"))?,
+    );
+    let deadline = caller.map_or(default_deadline, |(deadline, _)| deadline.min(default_deadline));
+    let max_vm = caller.map_or(bounds.max_vm_instructions, |(_, vm)| vm.min(bounds.max_vm_instructions));
+    if std::time::Instant::now() >= deadline {
+        return Err(invalid("migration original deadline elapsed"));
+    }
+    let vm = Arc::new(AtomicU64::new(max_vm));
     let meter = vm.clone();
     database.progress_handler(
         1_000,
         Some(move || {
-            std::time::Instant::now() >= deadline
-                || meter
-                    .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
-                        n.checked_sub(1_000)
-                    })
-                    .is_err()
+            let scoped = super::inspection_deadline::progress();
+            let shared = super::inspection_deadline::charge_shared(&meter);
+            scoped || shared || std::time::Instant::now() >= deadline
         }),
     )?;
     let result = (|| {
@@ -1963,8 +2257,9 @@ pub(super) fn migrate_schema74(database: &mut Connection) -> Result<()> {
             tx.pragma_query_value(Some("main"), "page_size", |r| crate::sql_u64(r, 0))?;
         let temp_size: u64 =
             tx.pragma_query_value(Some("temp"), "page_size", |r| crate::sql_u64(r, 0))?;
-        let registry = NativeHistoryFamilyRegistry::for_database(&tx, 73)?;
+        let registry = NativeHistoryFamilyRegistry::for_database(&tx, from)?;
         catalog(&tx, registry)?;
+        reject_legacy_storage_generation(&tx, from)?;
         integrity(&tx)?;
         let before = read_complete_rows(&tx, registry, bounds)?;
         let mut budget = NestedBudget {
@@ -2063,10 +2358,11 @@ pub(super) fn migrate_schema74(database: &mut Connection) -> Result<()> {
                 }
             }
         }
-        tx.execute_batch(journal_sql!("migration-074.sql"))?;
-        catalog(&tx, NativeHistoryFamilyRegistry::for_schema(74)?)?;
+        tx.execute_batch(script)?;
+        let after_registry = NativeHistoryFamilyRegistry::for_database(&tx, to)?;
+        catalog(&tx, after_registry)?;
         integrity(&tx)?;
-        let after = read_complete_rows(&tx, NativeHistoryFamilyRegistry::for_schema(74)?, bounds)?;
+        let after = read_complete_rows(&tx, after_registry, bounds)?;
         if before.len() != after.len()
             || before
                 .iter()
@@ -2076,6 +2372,7 @@ pub(super) fn migrate_schema74(database: &mut Connection) -> Result<()> {
             return Err(invalid("retention migration original typed rows changed"));
         }
         crate::deletion_retention::validate_schema(&tx)?;
+        crate::storage_retirement_unix::schema::validate(&tx)?;
         if let Some(space) = &space {
             crate::deletion_retention::audit(&tx, space, bounds.max_entries)?;
         }

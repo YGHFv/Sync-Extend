@@ -327,6 +327,20 @@ impl Journal {
 
 impl crate::JournalReadView<'_> {
     pub(crate) fn gc_marks(&self, space: &SpaceId) -> Result<Vec<GcMarkAudit>> {
+        self.gc_marks_inner(space, |id| self.gc_protected(id))
+    }
+
+    pub(crate) fn gc_marks_source(&self, space: &SpaceId) -> Result<Vec<GcMarkAudit>> {
+        crate::archived_source_paths::with_readonly(self.connection, || {
+            self.gc_marks_inner(space, |id| self.gc_protected_source(id))
+        })
+    }
+
+    fn gc_marks_inner(
+        &self,
+        space: &SpaceId,
+        protected: impl Fn(&ContentId) -> Result<bool>,
+    ) -> Result<Vec<GcMarkAudit>> {
         if self.state("space_id")?.as_deref() != Some(space.as_str()) {
             return Err(JournalError::Invariant("GC space mismatch"));
         }
@@ -411,7 +425,7 @@ impl crate::JournalReadView<'_> {
             };
             if state == GcState::Marked
                 && (!live.insert(intent.content_id.clone())
-                    || self.gc_protected(&intent.content_id)?)
+                    || protected(&intent.content_id)?)
             {
                 return Err(JournalError::Invariant(
                     "live GC mark has duplicate or protected content",
@@ -427,8 +441,22 @@ impl crate::JournalReadView<'_> {
     }
 
     pub(crate) fn gc_protected(&self, id: &ContentId) -> Result<bool> {
+        self.gc_protected_inner(id, crate::recovered_retention::active_pins)
+    }
+
+    pub(crate) fn gc_protected_source(&self, id: &ContentId) -> Result<bool> {
+        crate::archived_source_paths::with_readonly(self.connection, || {
+            self.gc_protected_inner(id, crate::recovered_retention::active_pins_source)
+        })
+    }
+
+    fn gc_protected_inner(
+        &self,
+        id: &ContentId,
+        recovered_pins: fn(&rusqlite::Connection) -> Result<std::collections::BTreeSet<ContentId>>,
+    ) -> Result<bool> {
         // Immutable image preflight and the live writer share every pin family.
-        if crate::recovered_retention::active_pins(self.connection)?.contains(id)
+        if recovered_pins(self.connection)?.contains(id)
             || crate::history_reservation::original_reserved_content(self.connection)?.contains(id)
             || crate::backup_image::native_history_persistence::holds_content(self.connection, id)?
         {

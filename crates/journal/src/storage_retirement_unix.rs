@@ -140,6 +140,27 @@ pub(crate) fn audit_archived_unix(
     audit_with_policy(connection, true)
 }
 
+/// Registered readonly source route; the complete Windows family was audited
+/// on this same connection and unchanged SQL generation before Unix collisions.
+pub(crate) fn audit_archived_source(
+    connection: &Connection,
+    windows: &crate::storage_retirement::ArchivedRetirementFamily<'_>,
+) -> Result<Vec<UnixStorageRetirementAdmission>> {
+    crate::archived_source_paths::with_readonly(connection, || {
+        windows.verify(connection)?;
+        schema::validate(connection)?;
+        preflight(
+            connection,
+            schema::TABLES,
+            crate::limits::MAX_ENTRIES,
+            crate::limits::MAX_ENTRIES as u64 * 1024,
+        )?;
+        let result = audit_with_windows(connection, true, &windows.admissions)?;
+        windows.verify(connection)?;
+        Ok(result)
+    })
+}
+
 fn audit_with_policy(
     connection: &Connection,
     archived_unix: bool,
@@ -153,6 +174,14 @@ fn audit_with_policy(
     )?;
     // A malformed older family must not be interpreted as an absent fence.
     let windows = crate::storage_retirement::audit(connection)?;
+    audit_with_windows(connection, archived_unix, &windows)
+}
+
+fn audit_with_windows(
+    connection: &Connection,
+    archived_unix: bool,
+    windows: &[crate::storage_retirement::StorageRetirementAdmission],
+) -> Result<Vec<UnixStorageRetirementAdmission>> {
     let clock: Option<u64> = connection
         .query_row(
             "SELECT observed_at_ms FROM main.unix_storage_retirement_v1_clock WHERE singleton=1",

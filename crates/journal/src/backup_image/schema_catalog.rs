@@ -38,7 +38,7 @@ pub(super) fn select_lineage(database: &Connection, version: u32) -> Result<Cata
     if matches_definitions(database, compiled_definitions(version)?)? {
         return Ok(CatalogLineage::Canonical);
     }
-    if matches!(version, 73 | 74)
+    if matches!(version, 73 | 74 | 75)
         && matches_definitions(
             database,
             definitions_for(version, CatalogLineage::HistoricalCrlf)?,
@@ -86,9 +86,11 @@ pub(super) fn definitions_for(
     }
     static V73: OnceLock<Vec<Definition>> = OnceLock::new();
     static V74: OnceLock<Vec<Definition>> = OnceLock::new();
+    static V75: OnceLock<Vec<Definition>> = OnceLock::new();
     let cached = match version {
         73 => &V73,
         74 => &V74,
+        75 => &V75,
         _ => {
             return Err(JournalError::Invariant(
                 "unregistered historical SQL lineage",
@@ -96,7 +98,9 @@ pub(super) fn definitions_for(
         }
     };
     if cached.get().is_none() {
-        let _ = cached.set(build_definitions(version, Some(version))?);
+        // Schema75 replaces its own trigger with canonical SQL while retaining
+        // the exact historical CRLF retention component inherited from74.
+        let _ = cached.set(build_definitions(version, Some(version.min(74)))?);
     }
     cached
         .get()
@@ -241,4 +245,5 @@ const SCHEMA_SCRIPTS: &[&str] = &[
     journal_sql!("migration-072.sql"),
     journal_sql!("migration-073.sql"),
     journal_sql!("migration-074.sql"),
+    journal_sql!("migration-075.sql"),
 ];

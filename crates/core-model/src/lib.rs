@@ -1,3 +1,4 @@
+mod archived_path;
 pub mod causal;
 pub mod config;
 pub mod conflict_native_layout;
@@ -53,6 +54,7 @@ pub mod webdav_native;
 pub mod webdav_native_execution;
 pub mod webdav_partial_response;
 
+pub use archived_path::ArchivedAbsolutePath;
 pub use ids::*;
 pub use operation::*;
 pub use path::PortablePath;

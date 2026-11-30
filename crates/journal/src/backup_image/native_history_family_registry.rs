@@ -94,7 +94,7 @@ impl NativeHistoryFamilyRegistry {
     }
     pub fn for_schema(version: u32) -> Result<Self> {
         match version {
-            69 | 70 | 71 | 72 | 73 | 74 => Ok(Self {
+            69 | 70 | 71 | 72 | 73 | 74 | 75 => Ok(Self {
                 version,
                 lineage: super::schema_catalog::CatalogLineage::Canonical,
             }),
@@ -130,7 +130,7 @@ impl NativeHistoryFamilyRegistry {
     ) -> Result<Self> {
         let canonical = Self::for_schema(version)?;
         let mut candidates = vec![canonical];
-        if matches!(version, 73 | 74) {
+        if matches!(version, 73 | 74 | 75) {
             candidates.push(Self {
                 version,
                 lineage: super::schema_catalog::CatalogLineage::HistoricalCrlf,

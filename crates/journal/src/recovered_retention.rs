@@ -73,13 +73,17 @@ impl RecoveredRetentionMapping {
     pub fn pins_digest(&self) -> Result<ContentId> {
         Ok(ContentId::hash(&serde_json::to_vec(&self.pins)?))
     }
-    pub(crate) fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> { self.validate_paths(false) }
+
+    fn validate_source(&self) -> Result<()> { self.validate_paths(true) }
+
+    fn validate_paths(&self, archived_paths: bool) -> Result<()> {
         keys(&self.native_keys)?;
         if self.version != 1
             || self.generation >= 64
             || self.pins.len() > MAX_RECOVERED_PINS
-            || !std::path::Path::new(&self.original_worktree).is_absolute()
-            || !std::path::Path::new(&self.mapped_worktree).is_absolute()
+            || (!archived_paths && !std::path::Path::new(&self.original_worktree).is_absolute())
+            || (!archived_paths && !std::path::Path::new(&self.mapped_worktree).is_absolute())
             || self.original_worktree.len() > 32768
             || self.mapped_worktree.len() > 32768
             || self.pins.is_empty()
@@ -88,6 +92,10 @@ impl RecoveredRetentionMapping {
             return Err(JournalError::Invariant(
                 "recovered retention bounded original mapping",
             ));
+        }
+        if archived_paths {
+            crate::archived_windows_path::ArchivedWindowsPath::parse(&self.original_worktree)?;
+            crate::archived_windows_path::ArchivedWindowsPath::parse(&self.mapped_worktree)?;
         }
         Ok(())
     }
@@ -129,6 +137,19 @@ pub(crate) fn original_pins(connection: &Connection) -> Result<BTreeSet<ContentI
 }
 
 pub(crate) fn audit(connection: &Connection) -> Result<Vec<RecoveredRetentionAudit>> {
+    audit_inner(connection, RecoveredRetentionMapping::validate)
+}
+
+pub(crate) fn audit_source(connection: &Connection) -> Result<Vec<RecoveredRetentionAudit>> {
+    crate::archived_source_paths::with_readonly(connection, || {
+        audit_inner(connection, RecoveredRetentionMapping::validate_source)
+    })
+}
+
+fn audit_inner(
+    connection: &Connection,
+    validate_mapping: fn(&RecoveredRetentionMapping) -> Result<()>,
+) -> Result<Vec<RecoveredRetentionAudit>> {
     let mut rows = connection.prepare(
         "SELECT key,CASE WHEN length(CAST(value AS BLOB))<=65536 THEN value ELSE '' END
          FROM main.local_state WHERE instr(key,'recovered_history_')=1 ORDER BY key",
@@ -148,7 +169,7 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<RecoveredRetentionAud
         }
         if let Some(id) = key.strip_prefix(RETAIN) {
             let mapping: RecoveredRetentionMapping = serde_json::from_str(&value)?;
-            mapping.validate()?;
+            validate_mapping(&mapping)?;
             if id != mapping.retention_id.as_str()
                 || serde_json::to_string(&mapping)? != value
                 || mappings
@@ -223,8 +244,21 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<RecoveredRetentionAud
 }
 
 pub(crate) fn active_pins(connection: &Connection) -> Result<BTreeSet<ContentId>> {
+    active_pins_inner(connection, audit)
+}
+
+pub(crate) fn active_pins_source(connection: &Connection) -> Result<BTreeSet<ContentId>> {
+    crate::archived_source_paths::with_readonly(connection, || {
+        active_pins_inner(connection, audit_source)
+    })
+}
+
+fn active_pins_inner(
+    connection: &Connection,
+    audit_records: fn(&Connection) -> Result<Vec<RecoveredRetentionAudit>>,
+) -> Result<BTreeSet<ContentId>> {
     let mut pins = BTreeSet::new();
-    for record in audit(connection)? {
+    for record in audit_records(connection)? {
         if record.release.is_none() {
             pins.extend(record.mapping.pins);
         }

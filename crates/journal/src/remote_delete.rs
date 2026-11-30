@@ -184,7 +184,11 @@ fn reserve(header: &Header) -> Result<TreeStorageCharge> {
     Ok(charge)
 }
 impl Header {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self) -> Result<()> { self.validate_paths(false) }
+
+    fn validate_source(&self) -> Result<()> { self.validate_paths(true) }
+
+    fn validate_paths(&self, archived_paths: bool) -> Result<()> {
         let (manifest, source) = target(&self.baseline, &self.proof)?;
         self.source_key.validate()?;
         self.root.key.validate()?;
@@ -195,7 +199,7 @@ impl Header {
             || source != self.source
             || self.reserved != reserve(self)?
             || self.history_reserved != history_reserve(self)?
-            || !std::path::Path::new(&self.root.path).is_absolute()
+            || (!archived_paths && !std::path::Path::new(&self.root.path).is_absolute())
         {
             return Err(invalid("remote Delete exact original header"));
         }
@@ -214,23 +218,40 @@ impl Header {
             }
         }
         for (chain, path) in [(&self.source_chain, &self.source.path)] {
-            let parent = path
-                .parent()
-                .map_or(std::path::PathBuf::from(&self.root.path), |p| {
-                    std::path::Path::new(&self.root.path).join(p.as_str())
-                });
-            let paths: Vec<_> = parent.ancestors().collect();
-            if chain.is_empty()
-                || chain.len() > 256
-                || paths.len() != chain.len()
-                || !chain.iter().any(|a| a == &self.root)
-            {
-                return Err(invalid("remote Delete ancestor scope"));
-            }
-            for (a, p) in chain.iter().zip(paths) {
-                a.key.validate()?;
-                if p.to_str() != Some(&a.path) || a.key.volume != self.source_key.volume {
-                    return Err(invalid("remote Delete parent fullkey or volume"));
+            if archived_paths {
+                let paths = crate::archived_source_paths::parent_ancestors(&self.root.path, path)?;
+                if chain.is_empty()
+                    || chain.len() > 256
+                    || paths.len() != chain.len()
+                    || !chain.iter().any(|a| a == &self.root)
+                {
+                    return Err(invalid("remote Delete ancestor scope"));
+                }
+                for (a, p) in chain.iter().zip(paths) {
+                    a.key.validate()?;
+                    if p != a.path || a.key.volume != self.source_key.volume {
+                        return Err(invalid("remote Delete parent fullkey or volume"));
+                    }
+                }
+            } else {
+                let parent = path
+                    .parent()
+                    .map_or(std::path::PathBuf::from(&self.root.path), |p| {
+                        std::path::Path::new(&self.root.path).join(p.as_str())
+                    });
+                let paths: Vec<_> = parent.ancestors().collect();
+                if chain.is_empty()
+                    || chain.len() > 256
+                    || paths.len() != chain.len()
+                    || !chain.iter().any(|a| a == &self.root)
+                {
+                    return Err(invalid("remote Delete ancestor scope"));
+                }
+                for (a, p) in chain.iter().zip(paths) {
+                    a.key.validate()?;
+                    if p.to_str() != Some(&a.path) || a.key.volume != self.source_key.volume {
+                        return Err(invalid("remote Delete parent fullkey or volume"));
+                    }
                 }
             }
         }
@@ -330,6 +351,23 @@ pub(crate) fn obligations(
     rows: &[JournalStoredRow],
     connection: &Connection,
 ) -> Result<Vec<JournalCapacityObligation>> {
+    obligations_inner(rows, connection, Header::validate)
+}
+
+pub(crate) fn obligations_source(
+    rows: &[JournalStoredRow],
+    connection: &Connection,
+) -> Result<Vec<JournalCapacityObligation>> {
+    crate::archived_source_paths::with_readonly(connection, || {
+        obligations_inner(rows, connection, Header::validate_source)
+    })
+}
+
+fn obligations_inner(
+    rows: &[JournalStoredRow],
+    connection: &Connection,
+    validate_header: fn(&Header) -> Result<()>,
+) -> Result<Vec<JournalCapacityObligation>> {
     validate_schema(connection)?;
     let mut owners = BTreeSet::new();
     let mut obligations = Vec::new();
@@ -337,7 +375,7 @@ pub(crate) fn obligations(
     for row in rows.iter().filter(|r| r.table() == "remote_delete_headers") {
         let json = field(row, "header")?;
         let header: Header = serde_json::from_str(json)?;
-        header.validate()?;
+        validate_header(&header)?;
         let id = header.transaction_id.as_str();
         if json != serde_json::to_string(&header)?
             || field(row, "transaction_id")? != id
