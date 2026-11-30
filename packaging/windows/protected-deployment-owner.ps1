@@ -242,7 +242,25 @@ function Complete-SyncExtendProtectedOwner($Owner) {
     Assert-SyncExtendProtectedOwnerObject $Owner
     if ($Owner.Terminal) { return $Owner.ExitReceipt }
     $original = $Owner.Native.Original
+    if (!$Owner.TerminalErrors) { $Owner.TerminalErrors = [Collections.Generic.List[string]]::new() }
+    $faulted = $false
+    # Observe each original task before the process-exit gate. One failed pipe
+    # must not conceal a second failure or authorize a terminal receipt.
+    foreach ($entry in @(@('stdout frame', $Owner.FrameTask), @('stdout drain', $Owner.DrainTask),
+            @('failed-start stdout', $Owner.Native.FailedStartStdout), @('stderr drain', $Owner.Native.Stderr),
+            @('stdin write', $Owner.WriteTask))) {
+        $task = $entry[1]
+        if (!$task -or !$task.IsCompleted) { continue }
+        if ($task.IsFaulted -or $task.IsCanceled) {
+            $faulted = $true; $Owner.ProtocolFailure = $true
+            $message = 'Original ' + $entry[0] + ' task failed.'
+            if (!$Owner.TerminalErrors.Contains($message)) { $Owner.TerminalErrors.Add($message) }
+            try { $null = $task.GetAwaiter().GetResult() }
+            catch { if (!$Owner.FirstTerminalFailure) { $Owner.FirstTerminalFailure = $_ } }
+        }
+    }
     if (!$original.WaitForExit(0)) { return }
+    if ($faulted) { return }
     if (!$Owner.Native.Stdout -or !$Owner.Native.Stderr) { return }
     if ($Owner.DrainTask) {
         if (!$Owner.DrainTask.IsCompleted) { return }
