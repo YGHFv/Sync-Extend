@@ -98,73 +98,77 @@ fn configure_trusted_schema(context: AuthContext<'_>) -> Authorization {
 }
 
 fn set_trusted_schema(journal: &mut Journal, enabled: bool) -> Result<()> {
-    journal
-        .connection
-        .authorizer(Some(configure_trusted_schema))?;
-    journal
-        .connection
-        .pragma_update(None, "trusted_schema", enabled)?;
-    let observed: bool = journal
-        .connection
-        .pragma_query_value(None, "trusted_schema", |row| row.get(0))?;
-    if observed != enabled {
-        return Err(JournalError::Invariant(
-            "original Unix trusted schema mode differs",
-        ));
-    }
-    Ok(())
+    let authorizer = journal.connection.authorizer(Some(configure_trusted_schema));
+    let update = journal.connection.pragma_update(None, "trusted_schema", enabled);
+    let observed = match journal.connection.pragma_query_value(None, "trusted_schema", |row| row.get::<_, bool>(0)) {
+        Ok(actual) if actual == enabled => Ok(()),
+        Ok(_) => Err(JournalError::Invariant("original Unix trusted schema mode differs")),
+        Err(error) => Err(error.into()),
+    };
+    finish_journal_result(authorizer.map_err(JournalError::from), [update.map_err(JournalError::from), observed])
 }
 
 struct LocalCall<'a> {
     journal: &'a mut Journal,
     scope: Option<crate::original_observation_budget::OriginalObservationScope>,
-    restored: bool,
+    finished: bool,
 }
 impl<'a> LocalCall<'a> {
     fn begin(journal: &'a mut Journal, bounds: NodeInspectionBounds) -> Result<Self> {
         let budget = crate::original_observation_budget::OriginalObservationBudget::new(bounds);
         let scope = budget.begin()?;
-        journal
-            .connection
-            .progress_handler(1_000, Some(move || budget.interrupt()))?;
-        let call = Self {
-            journal,
-            scope: Some(scope),
-            restored: false,
-        };
-        // The complete catalog was just matched to trusted build bytes. Only
-        // this fixed ordinary SQL scope may execute its known trigger bodies;
-        // no SQL/Connection callback or platform native issuer is exposed.
-        set_trusted_schema(call.journal, true)?;
-        call.journal.connection.authorizer(Some(local_sql))?;
+        let mut call = Self { journal, scope: Some(scope), finished: false };
+        let setup = (|| -> Result<()> {
+            call.journal.connection.progress_handler(1_000, Some(move || budget.interrupt()))?;
+            // Only this fixed ordinary SQL scope may execute the exact audited
+            // build-time trigger bodies; no public SQL/native callback escapes.
+            set_trusted_schema(call.journal, true)?;
+            call.journal.connection.authorizer(Some(local_sql))?;
+            Ok(())
+        })();
+        if let Err(error) = setup {
+            return match call.finish::<()>(Err(error)) {
+                Err(error) => Err(error),
+                Ok(()) => unreachable!("failed local setup cannot become success"),
+            };
+        }
         Ok(call)
     }
-    fn finish(mut self, result: Result<SnapshotId>) -> Result<SnapshotId> {
+
+    fn restore(&mut self) -> Vec<Result<()>> {
+        // A failed transaction Drop may leave the actual connection in a
+        // transaction. Attempt its real rollback before independent cleanup.
+        let rollback = if self.journal.connection.is_autocommit() { Ok(()) } else {
+            self.journal.connection.execute_batch("ROLLBACK").map_err(JournalError::from)
+        };
         let schema = set_trusted_schema(self.journal, false);
-        let restricted = self.journal.connection.authorizer(Some(restricted));
-        let cleared = self
-            .journal
-            .connection
-            .progress_handler(0, None::<fn() -> bool>);
-        self.restored = schema.is_ok() && restricted.is_ok() && cleared.is_ok();
-        let bounded = self.scope.take().expect("same bounded local call").finish();
-        let root = result?;
-        schema?;
-        restricted?;
-        cleared?;
-        bounded?;
-        Ok(root)
+        let authorizer = self.journal.connection.authorizer(Some(restricted)).map_err(JournalError::from);
+        let progress = self.journal.connection.progress_handler(0, None::<fn() -> bool>).map_err(JournalError::from);
+        let bounded = match self.scope.take() {
+            Some(scope) => scope.finish(),
+            None => Err(JournalError::Invariant("original Unix local bounded scope already consumed")),
+        };
+        vec![rollback, schema, authorizer, progress, bounded]
+    }
+
+    fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+        // An explicit terminal attempt is one-shot even when cleanup fails.
+        // Its complete typed result must not be replayed/discarded by Drop.
+        self.finished = true;
+        let cleanup = self.restore();
+        finish_journal_result(result, cleanup)
     }
 }
 impl Drop for LocalCall<'_> {
     fn drop(&mut self) {
-        if !self.restored {
-            let _ = set_trusted_schema(self.journal, false);
-            let _ = self.journal.connection.authorizer(Some(restricted));
-            let _ = self
-                .journal
-                .connection
-                .progress_handler(0, None::<fn() -> bool>);
+        if !self.finished {
+            self.finished = true;
+            // The caller poisons the original before constructing this scope.
+            // Cancellation cannot issue success; preserve all typed diagnostics.
+            let cleanup = self.restore();
+            if let Err(error) = finish_journal_result::<()>(
+                Err(JournalError::Invariant("original Unix local call ended without explicit finish")), cleanup,
+            ) { let _ = Box::leak(Box::new(error)); }
         }
     }
 }
@@ -181,6 +185,8 @@ impl OriginalUnixRestoredJournal<'_> {
     ) -> Result<PreparedOriginalUnixLocalCommit> {
         let started = Instant::now();
         self.verify()?;
+        self.poisoned = true;
+        let result = (|| -> Result<PreparedOriginalUnixLocalCommit> {
         crate::sql_integer(timestamp)?;
         manifest.validate()?;
         if self.next_local_turn >= 4096
@@ -241,6 +247,9 @@ impl OriginalUnixRestoredJournal<'_> {
             ));
         }
         Ok(prepared)
+        })();
+        if result.is_ok() { self.poisoned = false; }
+        result
     }
 
     /// Consumes the prepared input only after the complete same-parent intent
@@ -252,6 +261,9 @@ impl OriginalUnixRestoredJournal<'_> {
         intent: &SealedUnixNativeFile<'_>,
     ) -> Result<SnapshotId> {
         self.verify()?;
+        // Every binding/setup/mutation/audit/cleanup failure keeps this gate.
+        // Only the full successful terminal below clears it.
+        self.poisoned = true;
         let loan = self
             .io
             .as_ref()
@@ -264,7 +276,6 @@ impl OriginalUnixRestoredJournal<'_> {
                 "original Unix local baseline changed",
             ));
         }
-        self.poisoned = true;
         let call = LocalCall::begin(
             self.journal
                 .as_mut()

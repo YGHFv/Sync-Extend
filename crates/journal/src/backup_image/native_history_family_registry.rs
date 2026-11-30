@@ -94,7 +94,7 @@ impl NativeHistoryFamilyRegistry {
     }
     pub fn for_schema(version: u32) -> Result<Self> {
         match version {
-            69 | 70 | 71 | 72 | 73 | 74 | 75 => Ok(Self {
+            69 | 70 | 71 | 72 | 73 | 74 | 75 | 76 => Ok(Self {
                 version,
                 lineage: super::schema_catalog::CatalogLineage::Canonical,
             }),

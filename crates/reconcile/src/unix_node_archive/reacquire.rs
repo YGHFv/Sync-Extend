@@ -4,6 +4,7 @@ use super::{
     VerifiedNodeStateArchive,
 };
 use crate::{ReconcileError, Result};
+use super::restore::{append_terminal, closed_error_prefix, keep_closed_prefix, keep_close_error, share_native_error, share_native_io};
 use std::{collections::BTreeMap, path::Path};
 use sync_extend_core_model::{ContentId, Manifest};
 use sync_extend_journal::{
@@ -54,9 +55,20 @@ impl std::fmt::Debug for UnixGenerationReacquireFailure<'_, '_> {
             .finish()
     }
 }
-impl UnixGenerationReacquireFailure<'_, '_> {
+impl<'archive, 'namespace> UnixGenerationReacquireFailure<'archive, 'namespace> {
+    pub fn actual_closed_descriptors(&self) -> usize {
+        closed_error_prefix(&self.error)
+            + self.original_close.as_ref().map_or(0, |c| c.actual_closed_descriptors)
+            + self.original.as_ref().map_or(0, ReacquiredOriginalUnixNode::nested_closed_descriptors)
+    }
+    pub fn journal_failures(&self) -> &[OriginalUnixRestoredJournalFailure<'namespace>] {
+        self.original.as_ref().map_or(&[], |node| node.journal_failures.as_slice())
+    }
+    pub fn io_failures(&self) -> &[FreshUnixNativeSqliteIoFailure<'namespace>] {
+        self.original.as_ref().map_or(&[], |node| node.io_failures.as_slice())
+    }
     pub fn has_retained_originals(&self) -> bool {
-        self.original.is_some()
+        self.original.as_ref().is_some_and(ReacquiredOriginalUnixNode::has_retained_originals)
             || self
                 .original_close
                 .as_ref()
@@ -65,22 +77,18 @@ impl UnixGenerationReacquireFailure<'_, '_> {
     pub fn close_remaining(mut self) -> Self {
         if let Some(mut node) = self.original.take() {
             let mut close = UnixOriginalCloseAttempt::new();
-            if let Some(old) = self.original_close.take() {
-                close.append_result(Err(old));
-            }
             node.close_resources(&mut close);
-            self.original_close = close.finish().err();
-            if node
-                .journal_failures
-                .iter()
-                .any(OriginalUnixRestoredJournalFailure::has_retained_originals)
-                || node
-                    .io_failures
-                    .iter()
-                    .any(FreshUnixNativeSqliteIoFailure::has_retained_originals)
-            {
-                self.original = Some(node);
+            match close.finish() {
+                Ok(closed) => keep_closed_prefix(&mut self.error, closed),
+                Err(failure) => {
+                    let failure = keep_close_error(&mut self.error, failure);
+                    let mut combined = UnixOriginalCloseAttempt::new();
+                    if let Some(previous) = self.original_close.take() { combined.append_result(Err(previous)); }
+                    combined.append_result(Err(failure));
+                    self.original_close = combined.finish().err();
+                }
             }
+            self.original = Some(node);
         }
         if let Some(close) = self.original_close.take() {
             self.original_close = Some(close.close_remaining());
@@ -98,6 +106,8 @@ impl Drop for UnixGenerationReacquireFailure<'_, '_> {
         }
     }
 }
+// Kept for untouched close/writes/polling children; those display consumers
+// remain explicit L3/L4 gaps. This root's consumers use typed sharing above.
 fn io(error: impl std::fmt::Display) -> ReconcileError {
     ReconcileError::Io(std::io::Error::other(error.to_string()))
 }
@@ -191,11 +201,12 @@ impl VerifiedNodeStateArchive {
                 if let Some(data) = early_data.take() {
                     close.append_result(data.close_retaining());
                 }
-                return Err(UnixGenerationReacquireFailure {
-                    error,
-                    original: None,
-                    original_close: close.finish().err(),
-                });
+                let mut error = error;
+                let original_close = match close.finish() {
+                    Ok(closed) => { keep_closed_prefix(&mut error, closed); None },
+                    Err(failure) => Some(keep_close_error(&mut error, failure)),
+                };
+                return Err(UnixGenerationReacquireFailure { error, original: None, original_close });
             }
         };
         let data = early_data.take().expect("actual early root");
@@ -255,7 +266,7 @@ impl VerifiedNodeStateArchive {
                         .acquire_existing_child(slot.name())
                 };
                 let directory = created.map_err(|mut f| {
-                    let error = io(&f.error);
+                    let error = share_native_io(&mut f.error);
                     if let Some(d) = f.acquired.take() {
                         node.directories.insert(slot.clone(), d);
                     }
@@ -285,7 +296,7 @@ impl VerifiedNodeStateArchive {
                 let slot = slot(&object)?;
                 let acquired = node.acquire_writable(&slot, object.original.described(), 4096)?;
                 let locked = acquired.lock_exclusive().map_err(|mut f| {
-                    let e = io(&f.error);
+                    let e = share_native_io(&mut f.error);
                     if let Some(v) = f.original.take() {
                         node.pending.push(v);
                     }
@@ -366,7 +377,7 @@ impl VerifiedNodeStateArchive {
                 4096,
             )?;
             let cas = cas.lock_exclusive().map_err(|mut f| {
-                let e = io(&f.error);
+                let e = share_native_io(&mut f.error);
                 if let Some(v) = f.original.take() {
                     node.pending.push(v);
                 }
@@ -408,9 +419,9 @@ impl VerifiedNodeStateArchive {
                 node.locks.pop().expect("actual CAS lock"),
             )
             .map_err(|f| {
-                let error = io(&f.error);
+                let (error, f) = f.into_error_pair();
                 node.io_failures.push(f);
-                error
+                ReconcileError::Io(error)
             })?;
             let journal = OriginalUnixRestoredJournal::reopen_original(
                 native_io,
@@ -420,9 +431,9 @@ impl VerifiedNodeStateArchive {
                 inspection,
             )
             .map_err(|f| {
-                let error = io(&f.error);
+                let (error, f) = f.into_error_pair();
                 node.journal_failures.push(f);
-                error
+                ReconcileError::Journal(error)
             })?;
             node.journal = Some(journal);
             if let Some(source) = &node.record.source {
@@ -526,7 +537,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 .reacquire_sqlite_file(slot.name(), key, maximum)
         };
         result.map_err(|mut f| {
-            let error = io(&f.error);
+            let error = share_native_io(&mut f.error);
             if let Some(file) = f.original.take() {
                 self.pending.push(file);
             }
@@ -569,29 +580,49 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             .verify()?;
         Ok(())
     }
+    fn has_retained_originals(&self) -> bool {
+        self.data.is_some() || self.worktree.is_some() || self.journal.is_some() || self.record_file.is_some() || self.frame.is_some()
+            || !self.directories.is_empty() || !self.observed.is_empty() || !self.locks.is_empty() || !self.pending.is_empty()
+            || !self.created.is_empty() || !self.creations.is_empty()
+            || self.journal_failures.iter().any(OriginalUnixRestoredJournalFailure::has_retained_originals)
+            || self.io_failures.iter().any(FreshUnixNativeSqliteIoFailure::has_retained_originals)
+            || self.close_failures.iter().any(|c| c.retained_parent_scopes() != 0)
+            || self.create_failures.iter().any(|f| f.original.is_some() || f.failed_create.is_some())
+            || self.directory_failures.iter().any(|f| f.acquired.is_some() || f.original_close.as_ref().is_some_and(|c| c.retained_parent_scopes() != 0))
+    }
+
+    fn nested_closed_descriptors(&self) -> usize {
+        self.journal_failures.iter().map(OriginalUnixRestoredJournalFailure::actual_closed_descriptors).sum::<usize>()
+            + self.io_failures.iter().map(FreshUnixNativeSqliteIoFailure::actual_closed_descriptors).sum::<usize>()
+            + self.close_failures.iter().map(|c| c.actual_closed_descriptors).sum::<usize>()
+            + self.directory_failures.iter().filter_map(|f| f.original_close.as_ref()).map(|c| c.actual_closed_descriptors).sum::<usize>()
+    }
+
     fn close_resources(&mut self, close: &mut UnixOriginalCloseAttempt) {
+        let previous_journal = std::mem::take(&mut self.journal_failures);
+        let previous_io = std::mem::take(&mut self.io_failures);
         for failure in std::mem::take(&mut self.close_failures) {
             close.append_result(Err(failure));
         }
-        if let Some(j) = self.journal.take() {
-            match j.close_retaining() {
-                Ok(v) => close.append_result(Ok(v)),
-                Err(f) => self.journal_failures.push(f),
+        if let Some(journal) = self.journal.take() {
+            match journal.close_retaining() {
+                Ok(closed) => close.append_result(Ok(closed)),
+                Err(failure) => {
+                    let (error, failure) = failure.into_error_pair();
+                    close.note_error(std::io::Error::other(error));
+                    self.journal_failures.push(failure);
+                }
             }
         }
-        self.journal_failures = std::mem::take(&mut self.journal_failures)
-            .into_iter()
-            .map(|f| f.close_remaining())
-            .collect();
-        self.io_failures = std::mem::take(&mut self.io_failures)
-            .into_iter()
-            .map(|f| f.close_remaining())
-            .collect();
-        for f in &self.journal_failures {
-            close.note_error(std::io::Error::other(f.error.to_string()));
+        for failure in previous_journal {
+            let (error, failure) = failure.close_remaining().into_error_pair();
+            close.note_error(std::io::Error::other(error));
+            self.journal_failures.push(failure);
         }
-        for f in &self.io_failures {
-            close.note_error(std::io::Error::other(f.error.to_string()));
+        for failure in previous_io {
+            let (error, failure) = failure.close_remaining().into_error_pair();
+            close.note_error(error);
+            self.io_failures.push(failure);
         }
         if self
             .journal_failures
@@ -614,6 +645,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             close.append_result(file.close_retaining());
         }
         for mut f in std::mem::take(&mut self.create_failures) {
+            close.note_error(share_native_error(&mut f.error));
             if let Some(file) = f.original.take() {
                 close.append_result(file.close_retaining());
             }
@@ -622,6 +654,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             }
         }
         for mut f in std::mem::take(&mut self.directory_failures) {
+            close.note_error(share_native_error(&mut f.error));
             if let Some(directory) = f.acquired.take() {
                 close.append_result(directory.close_retaining());
             }
@@ -659,12 +692,19 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         let mut close = UnixOriginalCloseAttempt::new();
         self.close_resources(&mut close);
         match close.finish() {
-            Ok(v) if first.is_none() => Ok(v),
-            r => Err(UnixGenerationReacquireFailure {
-                error: first.unwrap_or(ReconcileError::Invariant("reacquired Unix close failed")),
-                original: Some(self),
-                original_close: r.err(),
-            }),
+            Ok(resources) => match first {
+                None => Ok(resources),
+                Some(mut error) => {
+                    keep_closed_prefix(&mut error, resources);
+                    Err(UnixGenerationReacquireFailure { error, original: Some(self), original_close: None })
+                }
+            },
+            Err(failure) => {
+                let (error, failure) = failure.into_error_pair();
+                let terminal = ReconcileError::Io(error);
+                let error = match first { Some(first) => append_terminal(first, terminal), None => terminal };
+                Err(UnixGenerationReacquireFailure { error, original: Some(self), original_close: Some(failure) })
+            }
         }
     }
 }

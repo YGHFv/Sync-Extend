@@ -21,7 +21,8 @@ mod resource_close;
 #[path = "fresh_unix_native/mod.rs"]
 pub mod fresh_native;
 pub use resource_close::{
-    ClosedUnixOriginalResources, UnixOriginalCloseAttempt, UnixOriginalResourceCloseFailure,
+    share_io_error, ClosedUnixOriginalResources, UnixIoErrorChain, UnixOriginalCloseAttempt,
+    UnixOriginalResourceCloseFailure, UnixSharedIoError,
 };
 
 const MAX_COMPONENTS: usize = 128;

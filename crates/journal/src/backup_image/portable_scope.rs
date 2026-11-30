@@ -246,11 +246,11 @@ fn read_lease_hold(
 }
 
 impl JournalBackupImage {
-    /// Only74/current has the exact row-identical portable copy contract.
+    /// Only74/75/current has the exact row-identical portable copy contract.
     /// Other registered sources remain readonly inspection inputs only.
     pub(super) fn require_portable_source_schema(&self) -> Result<()> {
-        if self.schema_version() != 74 && self.schema_version() != crate::SCHEMA_VERSION {
-            return Err(JournalError::Invariant("portable source requires schema74 or current"));
+        if !matches!(self.schema_version(), 74 | 75) && self.schema_version() != crate::SCHEMA_VERSION {
+            return Err(JournalError::Invariant("portable source requires schema74/75 or current"));
         }
         Ok(())
     }

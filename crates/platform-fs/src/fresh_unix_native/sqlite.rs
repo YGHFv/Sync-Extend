@@ -2,6 +2,7 @@
 use super::super::{
     refuse, ClosedUnixOriginalResources, UnixOriginalCloseAttempt, UnixOriginalResourceCloseFailure,
 };
+use super::super::resource_close::{share_io_error, UnixIoErrorChain};
 use super::sqlite_resources::{SqliteCoordination, SqliteOriginalFile};
 use super::{
     FreshUnixNativeFile, OriginalUnixCasSentinel, ReacquiredUnixSqliteFile,
@@ -72,17 +73,35 @@ impl State<'_> {
             .try_borrow_mut()
             .map_err(|_| refuse("original Unix SQLite mapping is borrowed"))?;
         let mut first = None;
+        let mut later = Vec::new();
         maps.retain(|_, map| {
             // SAFETY: these are exact owned mmap addresses/lengths. A successful
             // unmap removes that entry once; failed mappings remain retained.
             if unsafe { libc::munmap(map.address, map.bytes) } == 0 {
                 false
             } else {
-                first.get_or_insert_with(io::Error::last_os_error);
+                let error = io::Error::last_os_error();
+                if first.is_none() {
+                    first = Some(error);
+                } else {
+                    later.push(error);
+                }
                 true
             }
         });
-        first.map_or(Ok(()), Err)
+        match first {
+            Some(first) => Err(io::Error::new(
+                first.kind(),
+                UnixIoErrorChain {
+                    first,
+                    later,
+                    actual_closed_descriptors: 0,
+                    uncertain_close_attempts: 0,
+                    retained_parent_scopes: 0,
+                },
+            )),
+            None => Ok(()),
+        }
     }
 }
 
@@ -202,6 +221,8 @@ impl OriginalUnixSqliteSessionLoan<'_, '_> {
 
 pub struct FreshUnixNativeSqliteIoFailure<'namespace> {
     pub error: io::Error,
+    pub later_errors: Vec<io::Error>,
+    pub actual_closed_descriptors: usize,
     original: Option<FreshUnixNativeSqliteIo<'namespace>>,
     pub original_close: Option<UnixOriginalResourceCloseFailure>,
 }
@@ -210,6 +231,8 @@ impl std::fmt::Debug for FreshUnixNativeSqliteIoFailure<'_> {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.debug_struct("FreshUnixNativeSqliteIoFailure")
             .field("error", &self.error)
+            .field("later_errors", &self.later_errors.len())
+            .field("actual_closed_descriptors", &self.actual_closed_descriptors)
             .field("original_owner_retained", &self.original.is_some())
             .field("original_close_uncertain", &self.original_close.is_some())
             .finish()
@@ -227,22 +250,59 @@ impl FreshUnixNativeSqliteIoFailure<'_> {
                 .as_ref()
                 .is_some_and(|failure| failure.retained_parent_scopes() != 0)
     }
+    pub fn actual_closed_descriptors(&self) -> usize {
+        self.actual_closed_descriptors
+            + self
+                .original_close
+                .as_ref()
+                .map_or(0, |failure| failure.actual_closed_descriptors)
+    }
+
+    pub fn into_error_pair(mut self) -> (io::Error, Self) {
+        let later = std::mem::take(&mut self.later_errors);
+        let error = if later.is_empty() { self.error } else {
+            io::Error::new(self.error.kind(), UnixIoErrorChain {
+                first: self.error, later,
+                // Bare IO prefix only; the retained original_close owns its
+                // separate prefix. The failure getter is the canonical total.
+                actual_closed_descriptors: self.actual_closed_descriptors,
+                uncertain_close_attempts: 0,
+                retained_parent_scopes: 0,
+            })
+        };
+        let (reported, retained) = share_io_error(error);
+        self.error = retained;
+        (reported, self)
+    }
+
     pub fn close_remaining(mut self) -> Self {
         if let Some(original) = self.original.take() {
-            if let Err(mut later) = original.close_retaining() {
-                self.original = later.original.take();
-                if let Some(later) = later.original_close.take() {
-                    let mut close = UnixOriginalCloseAttempt::new();
-                    if let Some(previous) = self.original_close.take() {
-                        close.append_result(Err(previous));
+            match original.close_retaining() {
+                Ok(closed) => {
+                    self.actual_closed_descriptors += closed.actual_closed_descriptors();
+                }
+                Err(mut later) => {
+                    self.actual_closed_descriptors += later.actual_closed_descriptors;
+                    self.original = later.original.take();
+                    self.later_errors.push(later.error);
+                    self.later_errors.append(&mut later.later_errors);
+                    if let Some(later) = later.original_close.take() {
+                        let mut close = UnixOriginalCloseAttempt::new();
+                        if let Some(previous) = self.original_close.take() {
+                            close.append_result(Err(previous));
+                        }
+                        close.append_result(Err(later));
+                        self.original_close = close.finish().err();
                     }
-                    close.append_result(Err(later));
-                    self.original_close = close.finish().err();
                 }
             }
         }
         if let Some(original) = self.original_close.take() {
-            self.original_close = Some(original.close_remaining());
+            let mut original = original.close_remaining();
+            // The earlier first is already shared with this IO failure. Move
+            // only newly encountered parent-close errors into its ordered tail.
+            self.later_errors.append(&mut original.later_errors);
+            self.original_close = Some(original);
         }
         self
     }
@@ -296,10 +356,19 @@ impl<'namespace> FreshUnixNativeSqliteIo<'namespace> {
                     close.append_result(file.close_retaining());
                 }
                 close.append_result(coordination.close_retaining());
+                let (actual_closed_descriptors, original_close, later_errors) = match close.finish() {
+                    Ok(closed) => (closed.actual_closed_descriptors(), None, Vec::new()),
+                    Err(failure) => {
+                        let (reported, failure) = failure.into_error_pair();
+                        (0, Some(failure), vec![reported])
+                    },
+                };
                 return Err(FreshUnixNativeSqliteIoFailure {
                     error,
+                    later_errors,
+                    actual_closed_descriptors,
                     original: None,
-                    original_close: close.finish().err(),
+                    original_close,
                 });
             }
         };
@@ -412,6 +481,8 @@ impl<'namespace> FreshUnixNativeSqliteIo<'namespace> {
             Ok(()) => Ok(owner),
             Err(error) => Err(FreshUnixNativeSqliteIoFailure {
                 error,
+                later_errors: Vec::new(),
+                actual_closed_descriptors: 0,
                 original: Some(owner),
                 original_close: None,
             }),
@@ -468,10 +539,8 @@ impl<'namespace> FreshUnixNativeSqliteIo<'namespace> {
     pub fn close_retaining(
         mut self,
     ) -> Result<ClosedUnixOriginalResources, FreshUnixNativeSqliteIoFailure<'namespace>> {
-        let mut first = self
-            .registration
-            .as_ref()
-            .and_then(|reg| reg.state.verify().err());
+        let mut first = None;
+        let mut later_errors = Vec::new();
         let reg = self
             .registration
             .as_mut()
@@ -479,12 +548,25 @@ impl<'namespace> FreshUnixNativeSqliteIo<'namespace> {
         // Every IO callback must end before its owner can close the originals.
         // A recorded callback failure never becomes a successful witness.
         if let Err(error) = reg.state.verify() {
-            first.get_or_insert(error);
+            if first.is_none() {
+                first = Some(error);
+            } else {
+                later_errors.push(error);
+            }
         }
-        if reg.state.active_files.get() != 0 || !reg.state.mappings.borrow().is_empty() {
+        let active = reg.state.active_files.get() != 0;
+        let mapped = !reg.state.mappings.borrow().is_empty();
+        for error in [
+            active.then(|| refuse("original Unix SQLite IO remains live")),
+            mapped.then(|| refuse("original Unix SQLite mapping remains live")),
+        ].into_iter().flatten() {
+            if first.is_none() { first = Some(error); } else { later_errors.push(error); }
+        }
+        if active || mapped {
             return Err(FreshUnixNativeSqliteIoFailure {
-                error: first
-                    .unwrap_or_else(|| refuse("original Unix SQLite IO/mapping remains live")),
+                error: first.take().expect("live original IO/mapping failure recorded"),
+                later_errors,
+                actual_closed_descriptors: 0,
                 original: Some(self),
                 original_close: None,
             });
@@ -493,9 +575,16 @@ impl<'namespace> FreshUnixNativeSqliteIo<'namespace> {
             // SAFETY: the same connection is closed and no callback context or
             // mapping remains. Unregister precedes every descriptor terminal.
             if unsafe { ffi::sqlite3_vfs_unregister(&mut *reg.table) } != ffi::SQLITE_OK {
+                let error = refuse("original Unix SQLite VFS unregister failed");
+                if first.is_none() {
+                    first = Some(error);
+                } else {
+                    later_errors.push(error);
+                }
                 return Err(FreshUnixNativeSqliteIoFailure {
-                    error: first
-                        .unwrap_or_else(|| refuse("original Unix SQLite VFS unregister failed")),
+                    error: first.take().expect("VFS unregister failure recorded"),
+                    later_errors,
+                    actual_closed_descriptors: 0,
                     original: Some(self),
                     original_close: None,
                 });
@@ -533,17 +622,31 @@ impl<'namespace> FreshUnixNativeSqliteIo<'namespace> {
         }
         close.append_result(coordination.close_retaining());
         match close.finish() {
-            Ok(closed) if first.is_none() => Ok(closed),
-            Ok(_) => Err(FreshUnixNativeSqliteIoFailure {
+            Ok(closed) if first.is_none() && later_errors.is_empty() => Ok(closed),
+            Ok(closed) => Err(FreshUnixNativeSqliteIoFailure {
                 error: first.take().expect("earlier original failure"),
+                later_errors,
+                actual_closed_descriptors: closed.actual_closed_descriptors(),
                 original: None,
                 original_close: None,
             }),
-            Err(failure) => Err(FreshUnixNativeSqliteIoFailure {
-                error: first.unwrap_or_else(|| io::Error::other(failure.error.to_string())),
-                original: None,
-                original_close: Some(failure),
-            }),
+            Err(failure) => {
+                let (close_error, failure) = failure.into_error_pair();
+                let error = match first.take() {
+                    Some(first) => {
+                        later_errors.push(close_error);
+                        first
+                    }
+                    None => close_error,
+                };
+                Err(FreshUnixNativeSqliteIoFailure {
+                    error,
+                    later_errors,
+                    actual_closed_descriptors: 0,
+                    original: None,
+                    original_close: Some(failure),
+                })
+            }
         }
     }
 }

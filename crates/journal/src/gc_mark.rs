@@ -457,6 +457,7 @@ impl crate::JournalReadView<'_> {
     ) -> Result<bool> {
         // Immutable image preflight and the live writer share every pin family.
         if recovered_pins(self.connection)?.contains(id)
+            || crate::unix_recovered_retention::active_pins(self.connection)?.contains(id)
             || crate::history_reservation::original_reserved_content(self.connection)?.contains(id)
             || crate::backup_image::native_history_persistence::holds_content(self.connection, id)?
         {

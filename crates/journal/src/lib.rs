@@ -7,7 +7,7 @@ use sync_extend_core_model::*;
 
 const MAX_OPERATION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_OPS: u64 = 10_000;
-const SCHEMA_VERSION: u32 = 75;
+const SCHEMA_VERSION: u32 = 76;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -24,6 +24,15 @@ pub enum JournalError {
         first: Box<JournalError>,
         terminal: Box<JournalError>,
     },
+    #[error("journal terminal failure: {first}; later failures: {later:?}")]
+    Terminal {
+        #[source]
+        first: Box<JournalError>,
+        later: Vec<JournalError>,
+    },
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    SharedOriginal(#[source] std::sync::Arc<JournalError>),
     #[error("journal filesystem error: {0}")]
     Io(#[from] std::io::Error),
     #[error("journal database error: {0}")]
@@ -58,6 +67,8 @@ pub enum JournalError {
 }
 
 pub type Result<T> = std::result::Result<T, JournalError>;
+
+mod unix_recovered_retention;
 
 #[cfg(any(windows, target_os = "linux"))]
 #[allow(unsafe_code)]
@@ -1159,6 +1170,11 @@ impl Journal {
             backup_image::native_history_persistence::migrate_schema75(&mut connection)?;
             backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
         }
+        if matches!(opening_version, 72 | 73 | 74 | 75) {
+            connection.pragma_update(None, "foreign_keys", true)?;
+            backup_image::native_history_persistence::migrate_schema76(&mut connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+        }
         if opening_version == SCHEMA_VERSION {
             backup_image::validate_current_catalog(&connection)?;
         }
@@ -1554,6 +1570,10 @@ impl Journal {
         }
         if version < 75 {
             backup_image::native_history_persistence::migrate_schema75(&mut connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+        }
+        if version < 76 {
+            backup_image::native_history_persistence::migrate_schema76(&mut connection)?;
             backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
         }
         backup_image::native_history_persistence::schema::validate(&connection)?;
@@ -2371,7 +2391,8 @@ impl Journal {
                 LEFT JOIN main.webdav_native_cancellations c USING(transaction_id)
                 WHERE c.transaction_id IS NULL
              UNION SELECT content_id FROM tree_restore_objects
-             UNION SELECT content_id FROM tree_restore_original_objects ORDER BY content_id",
+             UNION SELECT content_id FROM tree_restore_original_objects
+             UNION SELECT content_id FROM native_history_hold_objects WHERE kind='cas_chunk' ORDER BY content_id",
         )?;
         let ids: Vec<String> = statement
             .query_map([], |r| r.get(0))?
@@ -2384,6 +2405,7 @@ impl Journal {
             &self.connection,
         )?);
         protected.extend(recovered_retention::active_pins(&self.connection)?);
+        protected.extend(unix_recovered_retention::active_pins(&self.connection)?);
         Ok(protected.into_iter().collect())
     }
 

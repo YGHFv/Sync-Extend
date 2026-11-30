@@ -17,11 +17,55 @@ use sync_extend_platform_fs::{
 mod local_commit;
 pub use local_commit::PreparedOriginalUnixLocalCommit;
 
+fn push_journal_error(
+    first: &mut Option<JournalError>,
+    later: &mut Vec<JournalError>,
+    error: JournalError,
+) {
+    if first.is_none() {
+        *first = Some(error);
+    } else {
+        later.push(error);
+    }
+}
+
+fn terminal_journal_error(
+    first: Option<JournalError>,
+    later: Vec<JournalError>,
+) -> Option<JournalError> {
+    first.map(|first| {
+        if later.is_empty() {
+            first
+        } else {
+            JournalError::Terminal {
+                first: Box::new(first),
+                later,
+            }
+        }
+    })
+}
+
+fn finish_journal_result<T>(result: Result<T>, cleanups: impl IntoIterator<Item = Result<()>>) -> Result<T> {
+    let (mut value, mut first) = match result {
+        Ok(value) => (Some(value), None),
+        Err(error) => (None, Some(error)),
+    };
+    let mut later = Vec::new();
+    for cleanup in cleanups {
+        if let Err(error) = cleanup { push_journal_error(&mut first, &mut later, error); }
+    }
+    match terminal_journal_error(first, later) {
+        Some(error) => Err(error),
+        None => Ok(value.take().expect("successful original Journal value retained")),
+    }
+}
+
 struct OriginalInspectionCall<'a> {
     connection: &'a mut crate::journal_connection_owner::JournalConnectionOwner,
     started: Instant,
     duration: std::time::Duration,
     cleared: bool,
+    finished: bool,
 }
 impl<'a> OriginalInspectionCall<'a> {
     fn begin(
@@ -31,7 +75,8 @@ impl<'a> OriginalInspectionCall<'a> {
         let started = Instant::now();
         let duration = bounds.max_query_time;
         let mut remaining = bounds.max_vm_instructions;
-        connection.progress_handler(
+        let mut call = Self { connection, started, duration, cleared: false, finished: false };
+        let setup = call.connection.progress_handler(
             1000,
             Some(move || {
                 if remaining < 1000 || started.elapsed() >= duration {
@@ -41,36 +86,32 @@ impl<'a> OriginalInspectionCall<'a> {
                     false
                 }
             }),
-        )?;
-        Ok(Self {
-            connection,
-            started,
-            duration,
-            cleared: false,
-        })
+        );
+        match setup {
+            Ok(()) => Ok(call),
+            Err(error) => match call.finish::<()>(Err(error.into())) {
+                Err(error) => Err(error),
+                Ok(()) => unreachable!("failed inspection setup cannot become success"),
+            },
+        }
     }
     fn finish<T>(mut self, result: Result<T>) -> Result<T> {
-        let elapsed = self.started.elapsed();
+        self.finished = true;
         let clear = self.connection.progress_handler(0, None::<fn() -> bool>);
         self.cleared = clear.is_ok();
-        match result {
-            Err(error) => Err(error),
-            Ok(value) => {
-                clear?;
-                if elapsed >= self.duration {
-                    return Err(JournalError::Invariant(
-                        "original Unix inspection deadline completed late",
-                    ));
-                }
-                Ok(value)
-            }
-        }
+        let deadline = if self.started.elapsed() >= self.duration {
+            Err(JournalError::Invariant("original Unix inspection deadline completed late"))
+        } else { Ok(()) };
+        finish_journal_result(result, [clear.map_err(JournalError::from), deadline])
     }
 }
 impl Drop for OriginalInspectionCall<'_> {
     fn drop(&mut self) {
-        if !self.cleared {
-            let _ = self.connection.progress_handler(0, None::<fn() -> bool>);
+        if !self.finished && !self.cleared {
+            self.finished = true;
+            if let Err(error) = self.connection.progress_handler(0, None::<fn() -> bool>) {
+                let _ = Box::leak(Box::new(JournalError::from(error)));
+            }
         }
     }
 }
@@ -98,37 +139,102 @@ pub struct OriginalUnixJournalObservation {
 
 pub struct OriginalUnixRestoredJournalFailure<'namespace> {
     pub error: JournalError,
+    pub later_errors: Vec<JournalError>,
+    pub actual_closed_descriptors: usize,
     original: Option<OriginalUnixRestoredJournal<'namespace>>,
     pub original_io: Option<FreshUnixNativeSqliteIoFailure<'namespace>>,
+    pub later_original_io: Vec<FreshUnixNativeSqliteIoFailure<'namespace>>,
 }
 
 impl std::fmt::Debug for OriginalUnixRestoredJournalFailure<'_> {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.debug_struct("OriginalUnixRestoredJournalFailure")
             .field("error", &self.error)
+            .field("later_errors", &self.later_errors.len())
+            .field("actual_closed_descriptors", &self.actual_closed_descriptors())
             .field("original_retained", &self.original.is_some())
             .field("original_io_retained", &self.original_io.is_some())
+            .field("later_original_io", &self.later_original_io.len())
             .finish()
     }
 }
 
 impl OriginalUnixRestoredJournalFailure<'_> {
+    /// Public terminal consumers and the retained owner share the same actual
+    /// typed JournalError rather than manufacturing a stringified replacement.
+    pub fn into_error_pair(mut self) -> (JournalError, Self) {
+        // IO retries append new typed errors after their already shared first.
+        // Keep that encounter order when publishing this Journal terminal view.
+        if let Some(io) = self.original_io.as_mut() {
+            self.later_errors.extend(std::mem::take(&mut io.later_errors).into_iter().map(JournalError::Io));
+        }
+        for io in &mut self.later_original_io {
+            self.later_errors.extend(std::mem::take(&mut io.later_errors).into_iter().map(JournalError::Io));
+        }
+        let later = std::mem::take(&mut self.later_errors);
+        let error = if later.is_empty() { self.error } else {
+            JournalError::Terminal { first: Box::new(self.error), later }
+        };
+        let original = std::sync::Arc::new(error);
+        self.error = JournalError::SharedOriginal(std::sync::Arc::clone(&original));
+        (JournalError::SharedOriginal(original), self)
+    }
+
+    pub fn later_errors(&self) -> &[JournalError] {
+        &self.later_errors
+    }
+
+    pub fn actual_closed_descriptors(&self) -> usize {
+        self.actual_closed_descriptors
+            + self
+                .original_io
+                .as_ref()
+                .map_or(0, FreshUnixNativeSqliteIoFailure::actual_closed_descriptors)
+            + self
+                .later_original_io
+                .iter()
+                .map(FreshUnixNativeSqliteIoFailure::actual_closed_descriptors)
+                .sum::<usize>()
+    }
+
     pub fn has_retained_originals(&self) -> bool {
         self.original.is_some()
             || self
                 .original_io
                 .as_ref()
                 .is_some_and(FreshUnixNativeSqliteIoFailure::has_retained_originals)
+            || self
+                .later_original_io
+                .iter()
+                .any(FreshUnixNativeSqliteIoFailure::has_retained_originals)
     }
     pub fn close_remaining(mut self) -> Self {
         if let Some(original) = self.original.take() {
-            if let Err(mut later) = original.close_retaining() {
-                self.original = later.original.take();
-                self.original_io = later.original_io.take();
+            match original.close_retaining() {
+                Ok(closed) => {
+                    self.actual_closed_descriptors += closed.actual_closed_descriptors();
+                }
+                Err(mut later) => {
+                    self.actual_closed_descriptors += later.actual_closed_descriptors;
+                    self.later_errors.push(later.error);
+                    self.later_errors.append(&mut later.later_errors);
+                    self.original = later.original.take();
+                    if let Some(io) = later.original_io.take() {
+                        if self.original_io.is_none() {
+                            self.original_io = Some(io);
+                        } else {
+                            self.later_original_io.push(io);
+                        }
+                    }
+                    self.later_original_io.append(&mut later.later_original_io);
+                }
             }
         }
         if let Some(original) = self.original_io.take() {
             self.original_io = Some(original.close_remaining());
+        }
+        for original in std::mem::take(&mut self.later_original_io) {
+            self.later_original_io.push(original.close_remaining());
         }
         self
     }
@@ -302,31 +408,24 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             // operation; it never opens or initializes another database.
             let budget = crate::original_observation_budget::OriginalObservationBudget::new(bounds);
             let scope = budget.begin()?;
-            connection.progress_handler(1_000, Some(move || budget.interrupt()))?;
-            let connection = original
-                .unprepared
-                .take()
-                .expect("same actual opened connection");
-            match Journal::from_original_planning_connection_owner_retaining(
-                connection,
-                path,
-                bounds.max_entries,
-            ) {
-                Ok(journal) => original.journal = Some(journal),
-                Err((connection, error)) => {
-                    original.unprepared = Some(connection);
-                    return Err(error);
+            let progress = connection.progress_handler(1_000, Some(move || budget.interrupt()));
+            let prepared = match progress {
+                Err(error) => Err(error.into()),
+                Ok(()) => {
+                    let connection = original.unprepared.take().expect("same actual opened connection");
+                    match Journal::from_original_planning_connection_owner_retaining(connection, path, bounds.max_entries) {
+                        Ok(journal) => { original.journal = Some(journal); Ok(()) },
+                        Err((connection, error)) => { original.unprepared = Some(connection); Err(error) },
+                    }
                 }
-            }
-            let connection = &mut original
-                .journal
-                .as_mut()
-                .expect("same original Journal")
-                .connection;
+            };
             let bounded = scope.finish();
+            let connection = match original.journal.as_mut() {
+                Some(journal) => &mut journal.connection,
+                None => original.unprepared.as_mut().expect("failed preparation retains actual connection"),
+            };
             let cleared = connection.progress_handler(0, None::<fn() -> bool>);
-            bounded?;
-            cleared?;
+            finish_journal_result(prepared, [bounded, cleared.map_err(JournalError::from)])?;
             connection.authorizer(Some(restricted))?;
             if let Some((expected_rows, expected_root)) = closed {
                 let actual = original.audit_rows()?;
@@ -346,11 +445,17 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         })();
         match checked {
             Ok(()) => Ok(original),
-            Err(error) => Err(OriginalUnixRestoredJournalFailure {
-                error,
-                original: Some(original),
-                original_io: None,
-            }),
+            Err(error) => {
+                original.poisoned = true;
+                Err(OriginalUnixRestoredJournalFailure {
+                    error,
+                    later_errors: Vec::new(),
+                    actual_closed_descriptors: 0,
+                    original: Some(original),
+                    original_io: None,
+                    later_original_io: Vec::new(),
+                })
+            },
         }
     }
 
@@ -360,13 +465,26 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 "original Unix Journal failed mutation retained",
             ));
         }
-        let actual = self.audit_rows()?;
+        self.verify_rows()
+    }
+
+    // Internal post-audits run while the enclosing public operation is gated.
+    // They never clear poison or admit another preparation/inspection/mutation.
+    fn verify_rows(&mut self) -> Result<()> {
+        let actual = match self.audit_rows() {
+            Ok(actual) => actual,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
         if actual.len() != self.expected.len()
             || actual
                 .iter()
                 .zip(&self.expected)
                 .any(|(a, b)| a.fingerprint() != b.fingerprint())
         {
+            self.poisoned = true;
             return Err(JournalError::Invariant(
                 "actual original Unix Journal mapped rows differ",
             ));
@@ -376,6 +494,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
 
     pub fn observe_original_session(&mut self) -> Result<OriginalUnixJournalObservation> {
         self.verify()?;
+        self.poisoned = true;
+        let result = (|| -> Result<OriginalUnixJournalObservation> {
         let connection = &mut self
             .journal
             .as_mut()
@@ -387,26 +507,55 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             dav_read_charge_cache: None,
         }
         .current(&self.space);
-        let current = call.finish(current)?.ok_or(JournalError::Invariant(
-            "original Unix generation requires a current manifest",
-        ))?;
-        self.verify()?;
-        let keys = self
+        let current = match call.finish(current) {
+            Ok(Some(current)) => current,
+            Ok(None) => {
+                self.poisoned = true;
+                return Err(JournalError::Invariant(
+                    "original Unix generation requires a current manifest",
+                ));
+            }
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
+        self.verify_rows()?;
+        let keys = match self
             .io
             .as_ref()
             .expect("verified original IO")
-            .session_loan()?
-            .observed_keys()?;
+            .session_loan()
+            .and_then(|loan| loan.observed_keys())
+        {
+            Ok(keys) => keys,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error.into());
+            }
+        };
+        let root = match current.root() {
+            Ok(root) => root,
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error.into());
+            }
+        };
         Ok(OriginalUnixJournalObservation {
             keys,
-            root: current.root()?,
+            root,
             rows: local_commit::rows_digest(&self.expected),
             local_turns: self.next_local_turn,
         })
+        })();
+        if result.is_ok() { self.poisoned = false; }
+        result
     }
 
     pub fn current_original_manifest(&mut self) -> Result<sync_extend_core_model::Manifest> {
         self.verify()?;
+        self.poisoned = true;
+        let result = (|| -> Result<sync_extend_core_model::Manifest> {
         let call = OriginalInspectionCall::begin(
             &mut self
                 .journal
@@ -420,11 +569,24 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             dav_read_charge_cache: None,
         }
         .current(&self.space);
-        let manifest = call.finish(current)?.ok_or(JournalError::Invariant(
-            "actual Unix current manifest absent",
-        ))?;
-        self.verify()?;
+        let manifest = match call.finish(current) {
+            Ok(Some(manifest)) => manifest,
+            Ok(None) => {
+                self.poisoned = true;
+                return Err(JournalError::Invariant(
+                    "actual Unix current manifest absent",
+                ));
+            }
+            Err(error) => {
+                self.poisoned = true;
+                return Err(error);
+            }
+        };
+        self.verify_rows()?;
         Ok(manifest)
+        })();
+        if result.is_ok() { self.poisoned = false; }
+        result
     }
 
     pub fn verify_original_archive_source(
@@ -433,6 +595,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         image: &sync_extend_core_model::ContentId,
     ) -> Result<()> {
         self.verify()?;
+        self.poisoned = true;
+        let result = (|| -> Result<()> {
         let call = OriginalInspectionCall::begin(
             &mut self
                 .journal
@@ -453,53 +617,69 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             }
             Ok(())
         });
-        call.finish(inspected)?;
-        self.verify()
+        if let Err(error) = call.finish(inspected) {
+            self.poisoned = true;
+            return Err(error);
+        }
+        self.verify_rows()
+        })();
+        if result.is_ok() { self.poisoned = false; }
+        result
     }
 
     fn audit_rows(&mut self) -> Result<Vec<JournalStoredRow>> {
-        self.bounds.validate()?;
-        let io = self
-            .io
-            .as_ref()
-            .ok_or(JournalError::Invariant("original Unix Journal IO closed"))?;
-        io.verify_connection_opened()?;
-        let connection = &mut self
-            .journal
-            .as_mut()
-            .ok_or(JournalError::Invariant(
-                "original Unix Journal connection closed",
-            ))?
-            .connection;
-        if !connection.is_autocommit() {
-            return Err(JournalError::Invariant(
-                "original Unix Journal caller transaction present",
-            ));
-        }
-        let call = OriginalInspectionCall::begin(connection, self.bounds)?;
-        let checked = (|| -> Result<Vec<JournalStoredRow>> {
-            let connection = &*call.connection;
-            if crate::backup_image::validate(connection)? != crate::SCHEMA_VERSION {
+        let result = (|| -> Result<Vec<JournalStoredRow>> {
+            self.bounds.validate()?;
+            let io = self
+                .io
+                .as_ref()
+                .ok_or(JournalError::Invariant("original Unix Journal IO closed"))?;
+            io.verify_connection_opened()?;
+            let connection = &mut self
+                .journal
+                .as_mut()
+                .ok_or(JournalError::Invariant(
+                    "original Unix Journal connection closed",
+                ))?
+                .connection;
+            if !connection.is_autocommit() {
                 return Err(JournalError::Invariant(
-                    "original Unix Journal actual catalog version differs",
+                    "original Unix Journal caller transaction present",
                 ));
             }
-            let transaction =
-                Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
-            let view = JournalReadView {
-                connection,
-                dav_read_charge_cache: None,
-            };
-            let actual = view.audit_original_provenance_capacity(
-                &self.space,
-                self.bounds.max_entries,
-                self.bounds.capacity,
-            )?;
-            transaction.rollback()?;
-            io.verify()?;
-            Ok(actual.rows)
+            let call = OriginalInspectionCall::begin(connection, self.bounds)?;
+            let checked = (|| -> Result<Vec<JournalStoredRow>> {
+                let connection = &*call.connection;
+                if crate::backup_image::validate(connection)? != crate::SCHEMA_VERSION {
+                    return Err(JournalError::Invariant(
+                        "original Unix Journal actual catalog version differs",
+                    ));
+                }
+                let transaction =
+                    Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
+                let view = JournalReadView {
+                    connection,
+                    dav_read_charge_cache: None,
+                };
+                let actual = view.audit_original_provenance_capacity(
+                    &self.space,
+                    self.bounds.max_entries,
+                    self.bounds.capacity,
+                ).map(|actual| actual.rows);
+                // Rollback is independent cleanup even when the audit failed.
+                let rollback = transaction.rollback().map_err(JournalError::from);
+                finish_journal_result(actual, [rollback])
+            })();
+            // Physical verification and progress/deadline cleanup also run on
+            // catalog/query/rollback failure, retaining their typed order.
+            let verified = io.verify().map_err(JournalError::from);
+            let checked = finish_journal_result(checked, [verified]);
+            call.finish(checked)
         })();
-        call.finish(checked)
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
     }
 
     pub fn close_retaining(
@@ -508,33 +688,46 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         ClosedUnixOriginalResources,
         OriginalUnixRestoredJournalFailure<'namespace>,
     > {
-        let first = self.verify().err();
+        let mut first = self.verify().err();
+        let mut later_errors = Vec::new();
         if let Some(journal) = self.journal.as_mut() {
             if let Err(error) = journal.connection.close_original_in_place() {
+                push_journal_error(&mut first, &mut later_errors, error.into());
                 return Err(OriginalUnixRestoredJournalFailure {
-                    error: first.unwrap_or(error.into()),
+                    error: first.take().expect("journal close failure recorded"),
+                    later_errors,
+                    actual_closed_descriptors: 0,
                     original: Some(self),
                     original_io: None,
+                    later_original_io: Vec::new(),
                 });
             }
+            self.journal = None;
         }
-        self.journal = None;
         if let Some(connection) = self.unprepared.take() {
             if let Err((connection, error)) = connection.close() {
                 self.unprepared = Some(connection);
+                push_journal_error(&mut first, &mut later_errors, error.into());
                 return Err(OriginalUnixRestoredJournalFailure {
-                    error: first.unwrap_or(error.into()),
+                    error: first.take().expect("unprepared close failure recorded"),
+                    later_errors,
+                    actual_closed_descriptors: 0,
                     original: Some(self),
                     original_io: None,
+                    later_original_io: Vec::new(),
                 });
             }
         }
         if let Some(opening) = self.opening.as_mut() {
             if let Err(error) = opening.close_original() {
+                push_journal_error(&mut first, &mut later_errors, error.into());
                 return Err(OriginalUnixRestoredJournalFailure {
-                    error: first.unwrap_or(error.into()),
+                    error: first.take().expect("opening close failure recorded"),
+                    later_errors,
+                    actual_closed_descriptors: 0,
                     original: Some(self),
                     original_io: None,
+                    later_original_io: Vec::new(),
                 });
             }
         }
@@ -544,19 +737,31 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             .take()
             .expect("original IO retained until connection terminal");
         match io.close_retaining() {
-            Ok(closed) if first.is_none() => Ok(closed),
-            Ok(_) => Err(OriginalUnixRestoredJournalFailure {
-                error: first.expect("earlier original failure"),
+            Ok(closed) if first.is_none() && later_errors.is_empty() => Ok(closed),
+            Ok(closed) => Err(OriginalUnixRestoredJournalFailure {
+                error: first.take().expect("earlier original failure"),
+                later_errors,
+                actual_closed_descriptors: closed.actual_closed_descriptors(),
                 original: None,
                 original_io: None,
+                later_original_io: Vec::new(),
             }),
-            Err(original_io) => Err(OriginalUnixRestoredJournalFailure {
-                error: first.unwrap_or_else(|| {
-                    JournalError::Io(std::io::Error::other(original_io.error.to_string()))
-                }),
-                original: None,
-                original_io: Some(original_io),
-            }),
+            Err(original_io) => {
+                let (reported, original_io) = original_io.into_error_pair();
+                push_journal_error(
+                    &mut first,
+                    &mut later_errors,
+                    JournalError::Io(reported),
+                );
+                Err(OriginalUnixRestoredJournalFailure {
+                    error: first.take().expect("original IO close failure recorded"),
+                    later_errors,
+                    actual_closed_descriptors: 0,
+                    original: None,
+                    original_io: Some(original_io),
+                    later_original_io: Vec::new(),
+                })
+            }
         }
     }
 }

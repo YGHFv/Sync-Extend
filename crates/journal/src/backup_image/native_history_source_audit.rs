@@ -611,8 +611,10 @@ fn typed_families_inner(
     crate::history_reservation::original_reserved_content(connection)?;
     if archived_windows {
         crate::recovered_retention::audit_source(connection)?;
+        crate::unix_recovered_retention::audit_source(connection)?;
     } else {
         crate::recovered_retention::audit(connection)?;
+        crate::unix_recovered_retention::audit(connection)?;
     }
     // This read adapter reuses the original Final/context/THAWED/progress
     // validators. Its public Journal wrapper retains its original behavior.
@@ -649,7 +651,9 @@ pub(crate) fn typed_local_state(
                 || name.starts_with("original.native-create.cursor.v1.")
                 || name.starts_with("original.native-create.phase.v1.")
                 || name.starts_with(crate::recovered_retention::RETAIN)
-                || name.starts_with(crate::recovered_retention::RELEASE) => {}
+                || name.starts_with(crate::recovered_retention::RELEASE)
+                || name.starts_with(crate::unix_recovered_retention::RETAIN)
+                || name.starts_with(crate::unix_recovered_retention::RELEASE) => {}
             _ if name.starts_with("original.linux-native.") => {
                 let expected = [
                     ("original.linux-native.final.v1.", false),
@@ -816,6 +820,18 @@ fn local_anchor(
                 .ok_or(invalid("native history recovered release owner prefix"))?;
             (
                 format!("{}{owner}", crate::recovered_retention::RETAIN),
+                "reference_reservation",
+            )
+        }
+        _ if name.starts_with(crate::unix_recovered_retention::RETAIN) => {
+            (name.to_owned(), "reference_reservation")
+        }
+        _ if name.starts_with(crate::unix_recovered_retention::RELEASE) => {
+            let owner = name
+                .strip_prefix(crate::unix_recovered_retention::RELEASE)
+                .ok_or(invalid("native history Unix recovered release owner prefix"))?;
+            (
+                format!("{}{owner}", crate::unix_recovered_retention::RETAIN),
                 "reference_reservation",
             )
         }
@@ -1160,6 +1176,34 @@ fn references_inner(
             admission.request.content_id,
             u64::from(admission.request.binding.length),
         )?;
+    }
+    // Unix mappings carry original observed chunk lengths explicitly. Decode
+    // them before direct references so they can supply an otherwise absent
+    // typed length, and preserve released historical references as inert holds.
+    let unix_retention = if archived_gc {
+        crate::unix_recovered_retention::audit_source(connection)?
+    } else {
+        crate::unix_recovered_retention::audit(connection)?
+    };
+    for record in unix_retention {
+        let source = NativeHistoryRowKey {
+            table: "local_state",
+            primary_key: vec![format!(
+                "{}{}", crate::unix_recovered_retention::RETAIN, record.mapping.retention_id,
+            )],
+        };
+        for (id, length) in record.mapping.pins {
+            remaining = remaining.checked_sub(1)
+                .ok_or(invalid("native history Unix retained reference count bound"))?;
+            insert_length(&mut lengths, id.clone(), u64::from(length))?;
+            result.entry(source.clone()).or_default().push(NativeHistoryCasReference {
+                kind: NativeHistoryReferenceKind::CasChunk,
+                source: source.clone(),
+                source_column: format!("value/pins/{id}"),
+                content_id: id,
+                length: u64::from(length),
+            });
+        }
     }
     for row in rows {
         let rule = registry.table(row.table())?;
@@ -2411,6 +2455,12 @@ pub(super) fn migrate_schema75(database: &mut Connection) -> Result<()> {
     migrate_registered_catalog(database, 74, 75, journal_sql!("migration-075.sql"), None)
 }
 
+/// Rebuild only the registered catalog; all source rows, holds and original
+/// cells retain the existing bounded atomic before/after comparison.
+pub(super) fn migrate_schema76(database: &mut Connection) -> Result<()> {
+    migrate_registered_catalog(database, 75, 76, journal_sql!("migration-076.sql"), None)
+}
+
 /// An independent memory-copy caller may reduce the migration budget only.
 /// The outer scope and original canonical source bounds remain unchanged.
 pub(super) fn migrate_schema75_before(
@@ -2423,6 +2473,21 @@ pub(super) fn migrate_schema75_before(
     }
     migrate_registered_catalog(
         database, 74, 75, journal_sql!("migration-075.sql"),
+        Some((deadline, max_vm_instructions)),
+    )
+}
+
+/// Preserve the caller's smaller deadline/instruction budget for 75 -> 76.
+pub(super) fn migrate_schema76_before(
+    database: &mut Connection,
+    deadline: std::time::Instant,
+    max_vm_instructions: u64,
+) -> Result<()> {
+    if max_vm_instructions < 1_000 || std::time::Instant::now() >= deadline {
+        return Err(invalid("portable migration original budget exhausted"));
+    }
+    migrate_registered_catalog(
+        database, 75, 76, journal_sql!("migration-076.sql"),
         Some((deadline, max_vm_instructions)),
     )
 }

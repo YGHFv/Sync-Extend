@@ -113,7 +113,14 @@ impl OriginalObservationScope {
                 }
             });
         let restored = self.restore();
-        result.and(restored)
+        match (result, restored) {
+            (Err(first), Err(next)) => Err(JournalError::Terminal {
+                first: Box::new(first),
+                later: vec![next],
+            }),
+            (Err(error), Ok(())) | (Ok(()), Err(error)) => Err(error),
+            (Ok(()), Ok(())) => Ok(()),
+        }
     }
 
     fn restore(&mut self) -> Result<()> {

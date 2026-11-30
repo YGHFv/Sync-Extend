@@ -267,6 +267,7 @@ pub(super) fn audit_descriptions(connection: &Connection) -> Result<Vec<WebDavNa
 }
 
 pub(crate) fn audit(connection: &Connection) -> Result<Vec<WebDavNativeAdmission>> {
+    crate::unix_recovered_retention::audit(connection)?;
     let descriptions = audit_descriptions(connection)?;
     let executions = execution::audit(connection)?;
     manifest_audit::audit(connection, &descriptions, &executions)?;

@@ -329,6 +329,12 @@ impl FramedNodeArchive {
                     files.add(&file)?;
                     protected.extend(file.chunks.into_iter().map(|chunk| chunk.content_id));
                 }
+                for (id, length) in JournalBackupImage::recovered_unix_source_chunk_lengths(
+                    audited_rows, inspection.capacity.inventory.max_rows as usize,
+                )? {
+                    files.add_chunk(id.clone(), length)?;
+                    protected.insert(id);
+                }
                 files.verify(&self, &protected)?;
                 audited_image_rows = Some(audited_rows.to_vec());
                 Ok(())

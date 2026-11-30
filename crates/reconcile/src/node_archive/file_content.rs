@@ -73,6 +73,29 @@ impl FileClosure {
         Ok(())
     }
 
+    /// A typed retained CAS chunk need not invent a whole-file manifest.
+    /// Ordered file descriptions still undergo their original complete hash.
+    pub(super) fn add_chunk(&mut self, id: ContentId, length: u32) -> Result<()> {
+        self.visits = self.visits.checked_add(1)
+            .filter(|count| *count <= self.max_visits)
+            .ok_or(JournalError::Invariant("node typed chunk reference visit bound"))?;
+        if !(1..=4 * 1024 * 1024).contains(&length) {
+            return Err(JournalError::Invariant("node typed chunk length bound"));
+        }
+        match self.chunks.insert(id, length) {
+            Some(old) if old != length => {
+                return Err(JournalError::Invariant("node typed chunk length conflicts"));
+            }
+            None => {
+                self.hash_bytes = self.hash_bytes.checked_add(u64::from(length))
+                    .filter(|count| *count <= self.max_hash_bytes)
+                    .ok_or(JournalError::Invariant("node typed chunk hash byte bound"))?;
+            }
+            Some(_) => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn verify(
         self,
         archive: &FramedNodeArchive,

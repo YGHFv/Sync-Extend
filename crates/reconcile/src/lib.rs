@@ -187,6 +187,21 @@ use sync_extend_journal::{Journal, ReadOnlyJournal};
 pub enum ReconcileError {
     #[error("local filesystem error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("reconcile terminal failure: {first}; later failures: {later:?}")]
+    Terminal {
+        #[source]
+        first: Box<ReconcileError>,
+        later: Vec<ReconcileError>,
+    },
+    /// A real successful resource prefix retained alongside an earlier error.
+    /// This is not a successful node, namespace, or generation terminal.
+    #[cfg(target_os = "linux")]
+    #[error("{first}; actual Unix closed prefix: {closed:?}")]
+    UnixClosedPrefix {
+        #[source]
+        first: Box<ReconcileError>,
+        closed: sync_extend_platform_fs::ClosedUnixOriginalResources,
+    },
     #[error("model error: {0}")]
     Model(#[from] ModelError),
     #[error("content storage error: {0}")]

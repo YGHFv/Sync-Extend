@@ -72,9 +72,20 @@ impl ClosedOriginalUnixRestore {
     }
 }
 
-impl OriginalUnixRestoreFailure<'_, '_> {
+impl<'archive, 'namespace> OriginalUnixRestoreFailure<'archive, 'namespace> {
+    pub fn actual_closed_descriptors(&self) -> usize {
+        closed_error_prefix(&self.error)
+            + self.original_close.as_ref().map_or(0, |c| c.actual_closed_descriptors)
+            + self.original.as_ref().map_or(0, OriginalUnixRestoredNode::nested_closed_descriptors)
+    }
+    pub fn journal_failures(&self) -> &[OriginalUnixRestoredJournalFailure<'namespace>] {
+        self.original.as_ref().map_or(&[], |node| node.journal_failures.as_slice())
+    }
+    pub fn io_failures(&self) -> &[FreshUnixNativeSqliteIoFailure<'namespace>] {
+        self.original.as_ref().map_or(&[], |node| node.io_failures.as_slice())
+    }
     pub fn has_retained_originals(&self) -> bool {
-        self.original.is_some()
+        self.original.as_ref().is_some_and(OriginalUnixRestoredNode::has_retained_originals)
             || self
                 .original_close
                 .as_ref()
@@ -83,22 +94,20 @@ impl OriginalUnixRestoreFailure<'_, '_> {
     pub fn close_remaining(mut self) -> Self {
         if let Some(mut original) = self.original.take() {
             let mut close = UnixOriginalCloseAttempt::new();
-            if let Some(previous) = self.original_close.take() {
-                close.append_result(Err(previous));
-            }
             original.close_resources(&mut close);
-            self.original_close = close.finish().err();
-            if original
-                .journal_failures
-                .iter()
-                .any(OriginalUnixRestoredJournalFailure::has_retained_originals)
-                || original
-                    .io_failures
-                    .iter()
-                    .any(FreshUnixNativeSqliteIoFailure::has_retained_originals)
-            {
-                self.original = Some(original);
+            match close.finish() {
+                Ok(closed) => keep_closed_prefix(&mut self.error, closed),
+                Err(failure) => {
+                    let failure = keep_close_error(&mut self.error, failure);
+                    let mut combined = UnixOriginalCloseAttempt::new();
+                    if let Some(previous) = self.original_close.take() { combined.append_result(Err(previous)); }
+                    combined.append_result(Err(failure));
+                    self.original_close = combined.finish().err();
+                }
             }
+            // Ownerless failure shells still carry typed diagnostics and bare
+            // prefixes; the getter below checks actual owners, not this Option.
+            self.original = Some(original);
         }
         if let Some(original) = self.original_close.take() {
             self.original_close = Some(original.close_remaining());
@@ -117,6 +126,50 @@ impl Drop for OriginalUnixRestoreFailure<'_, '_> {
     }
 }
 
+pub(super) fn share_native_error(error: &mut std::io::Error) -> std::io::Error {
+    let original = std::mem::replace(error, std::io::Error::other("consumed native diagnostic slot"));
+    let (reported, retained) = UnixOriginalCloseAttempt::share_error(original);
+    *error = retained;
+    reported
+}
+
+pub(super) fn share_native_io(error: &mut std::io::Error) -> ReconcileError {
+    ReconcileError::Io(share_native_error(error))
+}
+
+pub(super) fn append_terminal(first: ReconcileError, next: ReconcileError) -> ReconcileError {
+    match first {
+        ReconcileError::Terminal { first, mut later } => {
+            later.push(next);
+            ReconcileError::Terminal { first, later }
+        },
+        first => ReconcileError::Terminal { first: Box::new(first), later: vec![next] },
+    }
+}
+
+pub(super) fn closed_error_prefix(error: &ReconcileError) -> usize {
+    match error {
+        ReconcileError::UnixClosedPrefix { first, closed } => closed.actual_closed_descriptors() + closed_error_prefix(first),
+        ReconcileError::Terminal { first, later } => closed_error_prefix(first) + later.iter().map(closed_error_prefix).sum::<usize>(),
+        _ => 0,
+    }
+}
+
+pub(super) fn keep_closed_prefix(error: &mut ReconcileError, closed: ClosedUnixOriginalResources) {
+    if closed.actual_closed_descriptors() == 0 { return; }
+    let first = std::mem::replace(error, ReconcileError::Invariant("consumed terminal diagnostic slot"));
+    *error = ReconcileError::UnixClosedPrefix { first: Box::new(first), closed };
+}
+
+pub(super) fn keep_close_error(error: &mut ReconcileError, failure: UnixOriginalResourceCloseFailure) -> UnixOriginalResourceCloseFailure {
+    let (reported, failure) = failure.into_error_pair();
+    let first = std::mem::replace(error, ReconcileError::Invariant("consumed terminal diagnostic slot"));
+    *error = append_terminal(first, ReconcileError::Io(reported));
+    failure
+}
+
+// Legacy display adapter is used only by the unchanged generation wrapper.
+// Its callers are an explicit L3/L4 gap, outside this selected root closure.
 fn io_error(error: &impl std::fmt::Display) -> ReconcileError {
     ReconcileError::Io(std::io::Error::other(error.to_string()))
 }
@@ -186,8 +239,8 @@ impl<'archive> PreparedUnixNodeRestore<'archive> {
             }
             match data.create_writer_lock() {
                 Ok(lock) => original.locks.push(lock),
-                Err(failure) => {
-                    let error = io_error(&failure.error);
+                Err(mut failure) => {
+                    let error = share_native_io(&mut failure.error);
                     original.file_failures.push(failure);
                     return Err(error);
                 }
@@ -203,8 +256,8 @@ impl<'archive> PreparedUnixNodeRestore<'archive> {
             let file = original.pending.pop().expect("actual intent creator");
             match file.seal_projected_metadata(&[&original.intent_bytes], None) {
                 Ok(file) => original.intent = Some(file),
-                Err(failure) => {
-                    let error = io_error(&failure.error);
+                Err(mut failure) => {
+                    let error = share_native_io(&mut failure.error);
                     original.seal_failures.push(failure);
                     return Err(error);
                 }
@@ -218,8 +271,8 @@ impl<'archive> PreparedUnixNodeRestore<'archive> {
                 .expect("acquired marker directory");
             match marker.create_writer_lock() {
                 Ok(lock) => original.locks.push(lock),
-                Err(failure) => {
-                    let error = io_error(&failure.error);
+                Err(mut failure) => {
+                    let error = share_native_io(&mut failure.error);
                     original.file_failures.push(failure);
                     return Err(error);
                 }
@@ -244,8 +297,8 @@ impl<'archive> PreparedUnixNodeRestore<'archive> {
                 let file = original.pending.pop().expect("original file creator");
                 let sealed = match file.seal_projected_metadata(&chunks, metadata.as_ref()) {
                     Ok(file) => file,
-                    Err(failure) => {
-                        let error = io_error(&failure.error);
+                    Err(mut failure) => {
+                        let error = share_native_io(&mut failure.error);
                         original.seal_failures.push(failure);
                         return Err(error);
                     }
@@ -274,8 +327,8 @@ impl<'archive> PreparedUnixNodeRestore<'archive> {
                 .create_cas_sentinel()
             {
                 Ok(cas) => original.cas = Some(cas),
-                Err(failure) => {
-                    let error = io_error(&failure.error);
+                Err(mut failure) => {
+                    let error = share_native_io(&mut failure.error);
                     original.file_failures.push(failure);
                     return Err(error);
                 }
@@ -290,9 +343,9 @@ impl<'archive> PreparedUnixNodeRestore<'archive> {
             ) {
                 Ok(io) => io,
                 Err(failure) => {
-                    let error = io_error(&failure.error);
+                    let (error, failure) = failure.into_error_pair();
                     original.io_failures.push(failure);
-                    return Err(error);
+                    return Err(ReconcileError::Io(error));
                 }
             };
             match OriginalUnixRestoredJournal::open_original(
@@ -303,9 +356,9 @@ impl<'archive> PreparedUnixNodeRestore<'archive> {
             ) {
                 Ok(journal) => original.journal = Some(journal),
                 Err(failure) => {
-                    let error = io_error(&failure.error);
+                    let (error, failure) = failure.into_error_pair();
                     original.journal_failures.push(failure);
-                    return Err(error);
+                    return Err(ReconcileError::Journal(error));
                 }
             }
             crate::fault::checkpoint("unix_restore_original_journal_opened");
@@ -345,8 +398,8 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
                 .expect("planned acquired parent")
                 .create_file(slot.name(), maximum)
         };
-        created.map_err(|failure| {
-            let error = io_error(&failure.error);
+        created.map_err(|mut failure| {
+            let error = share_native_io(&mut failure.error);
             self.file_failures.push(failure);
             error
         })
@@ -372,8 +425,8 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
                 self.directories.insert(slot, directory);
                 Ok(())
             }
-            Err(failure) => {
-                let error = io_error(&failure.error);
+            Err(mut failure) => {
+                let error = share_native_io(&mut failure.error);
                 self.directory_failures.push(failure);
                 Err(error)
             }
@@ -436,29 +489,47 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
             .verify()?;
         Ok(())
     }
+    fn has_retained_originals(&self) -> bool {
+        self.data.is_some() || self.worktree.is_some() || self.journal.is_some()
+            || self.cas.is_some() || self.intent.is_some() || self.generation_frames.is_some()
+            || !self.directories.is_empty() || !self.files.is_empty() || !self.pending.is_empty() || !self.locks.is_empty()
+            || self.journal_failures.iter().any(OriginalUnixRestoredJournalFailure::has_retained_originals)
+            || self.io_failures.iter().any(FreshUnixNativeSqliteIoFailure::has_retained_originals)
+            || self.file_failures.iter().any(|f| f.original.is_some() || f.failed_create.is_some())
+            || self.seal_failures.iter().any(|f| f.original.is_some())
+            || self.directory_failures.iter().any(|f| f.acquired.is_some() || f.original_close.as_ref().is_some_and(|c| c.retained_parent_scopes() != 0))
+    }
+
+    fn nested_closed_descriptors(&self) -> usize {
+        self.journal_failures.iter().map(OriginalUnixRestoredJournalFailure::actual_closed_descriptors).sum::<usize>()
+            + self.io_failures.iter().map(FreshUnixNativeSqliteIoFailure::actual_closed_descriptors).sum::<usize>()
+            + self.directory_failures.iter().filter_map(|f| f.original_close.as_ref()).map(|c| c.actual_closed_descriptors).sum::<usize>()
+    }
+
     fn close_resources(&mut self, close: &mut UnixOriginalCloseAttempt) {
+        let previous_journal = std::mem::take(&mut self.journal_failures);
+        let previous_io = std::mem::take(&mut self.io_failures);
         if let Some(journal) = self.journal.take() {
             match journal.close_retaining() {
                 Ok(closed) => close.append_result(Ok(closed)),
                 Err(failure) => {
-                    close.note_error(std::io::Error::other(failure.error.to_string()));
+                    let (error, failure) = failure.into_error_pair();
+                    close.note_error(std::io::Error::other(error));
                     self.journal_failures.push(failure);
                 }
             }
         }
-        self.journal_failures = std::mem::take(&mut self.journal_failures)
-            .into_iter()
-            .map(|failure| failure.close_remaining())
-            .collect();
-        self.io_failures = std::mem::take(&mut self.io_failures)
-            .into_iter()
-            .map(|failure| failure.close_remaining())
-            .collect();
-        for failure in &self.journal_failures {
-            close.note_error(std::io::Error::other(failure.error.to_string()));
+        // A newly failed terminal is retained, not immediately replayed. Only
+        // failures from an earlier explicit attempt enter close_remaining.
+        for failure in previous_journal {
+            let (error, failure) = failure.close_remaining().into_error_pair();
+            close.note_error(std::io::Error::other(error));
+            self.journal_failures.push(failure);
         }
-        for failure in &self.io_failures {
-            close.note_error(std::io::Error::other(failure.error.to_string()));
+        for failure in previous_io {
+            let (error, failure) = failure.close_remaining().into_error_pair();
+            close.note_error(error);
+            self.io_failures.push(failure);
         }
         if self
             .journal_failures
@@ -483,11 +554,13 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
             close.append_result(file.close_retaining());
         }
         for mut failure in std::mem::take(&mut self.seal_failures) {
+            close.note_error(share_native_error(&mut failure.error));
             if let Some(file) = failure.original.take() {
                 close.append_result(file.close_retaining());
             }
         }
         for mut failure in std::mem::take(&mut self.file_failures) {
+            close.note_error(share_native_error(&mut failure.error));
             if let Some(file) = failure.original.take() {
                 close.append_result(file.close_retaining());
             }
@@ -505,6 +578,7 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
             close.append_result(cas.close_retaining());
         }
         for mut failure in std::mem::take(&mut self.directory_failures) {
+            close.note_error(share_native_error(&mut failure.error));
             if let Some(directory) = failure.acquired.take() {
                 close.append_result(directory.close_retaining());
             }
@@ -538,18 +612,23 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
         let mut close = UnixOriginalCloseAttempt::new();
         self.close_resources(&mut close);
         match close.finish() {
-            Ok(resources) if first.is_none() => Ok(ClosedOriginalUnixRestore {
-                resources,
-                archive_digest: self.plan.archive.digest().clone(),
-                generation: None,
-            }),
-            result => Err(OriginalUnixRestoreFailure {
-                error: first.unwrap_or(ReconcileError::Invariant(
-                    "actual Unix restore resource close failed",
-                )),
-                original: Some(self),
-                original_close: result.err(),
-            }),
+            Ok(resources) => match first {
+                None => Ok(ClosedOriginalUnixRestore {
+                    resources,
+                    archive_digest: self.plan.archive.digest().clone(),
+                    generation: None,
+                }),
+                Some(mut error) => {
+                    keep_closed_prefix(&mut error, resources);
+                    Err(OriginalUnixRestoreFailure { error, original: Some(self), original_close: None })
+                }
+            },
+            Err(failure) => {
+                let (error, failure) = failure.into_error_pair();
+                let terminal = ReconcileError::Io(error);
+                let error = match first { Some(first) => append_terminal(first, terminal), None => terminal };
+                Err(OriginalUnixRestoreFailure { error, original: Some(self), original_close: Some(failure) })
+            }
         }
     }
 }

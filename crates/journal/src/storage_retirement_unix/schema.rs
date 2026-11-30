@@ -93,15 +93,20 @@ pub(crate) fn validate(connection: &Connection) -> Result<()> {
     }
     static EXPECTED: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
     static CURRENT: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
+    static V76: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if !(68..=crate::SCHEMA_VERSION).contains(&version) {
         return Err(JournalError::Invariant(
             "registered Unix retirement schema version required",
         ));
     }
-    let expected_catalog = if version == 75 { &CURRENT } else { &EXPECTED };
+    let expected_catalog = match version {
+        75 => &CURRENT,
+        76 => &V76,
+        _ => &EXPECTED,
+    };
     if expected_catalog.get().is_none() {
-        if version == 75 {
+        if matches!(version, 75 | 76) {
             let _ = expected_catalog.set(crate::backup_image::unix_retirement_catalog(version)?);
         } else {
             let expected = Connection::open_in_memory()?;

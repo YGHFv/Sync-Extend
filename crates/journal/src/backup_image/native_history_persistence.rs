@@ -43,6 +43,10 @@ pub(crate) fn migrate_schema75(connection: &mut Connection) -> Result<()> {
     super::native_history_source_audit::migrate_schema75(connection)
 }
 
+pub(crate) fn migrate_schema76(connection: &mut Connection) -> Result<()> {
+    super::native_history_source_audit::migrate_schema76(connection)
+}
+
 /// The complete native-history persistence inventory. Storage-role capacity
 /// audits may accept these rows only when the exact fresh-writer/source
 /// contract below owns every one of them.

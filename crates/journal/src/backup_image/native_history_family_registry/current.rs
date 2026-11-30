@@ -276,6 +276,7 @@ pub(super) fn catalog(version: u32) -> Result<&'static [CatalogDefinition]> {
     static V73: OnceLock<Vec<CatalogDefinition>> = OnceLock::new();
     static V74: OnceLock<Vec<CatalogDefinition>> = OnceLock::new();
     static V75: OnceLock<Vec<CatalogDefinition>> = OnceLock::new();
+    static V76: OnceLock<Vec<CatalogDefinition>> = OnceLock::new();
     let cell = match version {
         70 => &V70,
         71 => &V71,
@@ -283,6 +284,7 @@ pub(super) fn catalog(version: u32) -> Result<&'static [CatalogDefinition]> {
         73 => &V73,
         74 => &V74,
         75 => &V75,
+        76 => &V76,
         _ => {
             return Err(JournalError::Invariant(
                 "native history current catalog version",
