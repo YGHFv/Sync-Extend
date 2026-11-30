@@ -171,17 +171,14 @@ pub(crate) fn preflight(
     let mut tables = Vec::new();
     for table in specs {
         let remaining = max_rows as u64 - total_rows;
-        let count: i64 = connection
-            .prepare_cached(&format!(
-                "SELECT count(*) FROM (SELECT 1 FROM main.{} LIMIT ?1)",
-                table.name
-            ))?
-            .query_row([remaining as i64 + 1], |r| r.get(0))?;
-        let count = u64::try_from(count).map_err(|_| invalid("storage inventory row count"))?;
-        total_rows = add(total_rows, count)?;
-        if total_rows > max_rows as u64 {
-            return Err(invalid("storage inventory row limit"));
-        }
+        // Count and validate in the SAME bounded scalar scan. The previous
+        // count query traversed every table again before this identical scan,
+        // multiplying native VFS callbacks in each complete nested audit.
+        // At most remaining+1 rows are evaluated; crossing the original row
+        // ceiling fails before any JSON/blob value is copied into Rust.
+        let scan_limit = i64::try_from(remaining)
+            .ok().and_then(|value| value.checked_add(1))
+            .ok_or(invalid("storage inventory row count"))?;
         let expressions: Vec<String> = table
             .columns
             .iter()
@@ -202,14 +199,19 @@ pub(crate) fn preflight(
             })
             .collect();
         let mut statement = connection.prepare_cached(&format!(
-            "SELECT {} FROM main.{}",
+            "SELECT {} FROM main.{} LIMIT ?1",
             expressions.join(","),
             table.name
         ))?;
-        let mut rows = statement.query([])?;
+        let mut rows = statement.query([scan_limit])?;
         let mut actual_rows = 0;
         let mut bytes = 0;
         while let Some(row) = rows.next()? {
+            actual_rows = add(actual_rows, 1)?;
+            total_rows = add(total_rows, 1)?;
+            if total_rows > max_rows as u64 {
+                return Err(invalid("storage inventory row limit"));
+            }
             for index in 0..table.columns.len() {
                 let size = u64::try_from(row.get::<_, i64>(index)?)
                     .map_err(|_| invalid("storage inventory physical value type or bounds"))?;
@@ -219,15 +221,11 @@ pub(crate) fn preflight(
                     return Err(invalid("storage inventory byte limit"));
                 }
             }
-            actual_rows += 1;
-        }
-        if actual_rows != count {
-            return Err(invalid("storage inventory row count changed"));
         }
         tables.push(JournalStoredTable {
             table: table.name,
             columns: table.columns.len(),
-            rows: count,
+            rows: actual_rows,
             logical_bytes: bytes,
         });
     }

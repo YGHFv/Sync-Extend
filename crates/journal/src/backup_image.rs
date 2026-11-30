@@ -226,6 +226,7 @@ mod map_worktree;
 mod native_restore_projection;
 #[cfg(target_os = "linux")]
 pub use native_restore_projection::{NativeHistoryPreparedProjectionEvidence, PreparedNativeHistoryProjectionImage};
+mod portable_original_download;
 mod portable_scope;
 pub use portable_scope::{ArchivedReadLeaseHold, PortableNodeImageScope};
 

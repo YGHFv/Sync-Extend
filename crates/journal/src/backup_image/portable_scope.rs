@@ -58,6 +58,10 @@ fn other_owner_tables(
     // Root mapping must not rewrite its old root/epoch/file identities: fresh
     // scans reject that scope and establish their own observations instead.
     crate::rename_observation::audit_observation(database, space, max_entries)?;
+    // Only exact received, individually signed original Put reservations are
+    // root independent. Complete existing pins/intent/provenance are preserved;
+    // plain, foreign and terminal/handoff reference owners still refuse.
+    super::portable_original_download::audit(database, space, max_entries)?;
     // A mark's original physical observation is inert only after its immutable
     // cancellation or invalidation. Reuse the complete typed mark/clock audit;
     // never infer a terminal state from a table name or a descriptive phase.
@@ -99,6 +103,8 @@ fn other_owner_tables(
         "original_page_inbox",
         "forwarded_page_inbox",
         "rename_observations",
+        "reference_reservations",
+        "reference_reservation_objects",
     ];
     let mut other = Vec::new();
     for name in names {
