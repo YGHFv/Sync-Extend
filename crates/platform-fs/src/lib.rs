@@ -82,7 +82,7 @@ pub use publication_epoch::{
 #[allow(unsafe_code)]
 mod linux_write_lease;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 mod protected_artifact_unix;
 #[cfg(target_os = "linux")]
@@ -93,7 +93,7 @@ mod windows;
 
 #[cfg(any(windows, target_os = "linux"))]
 mod original_sqlite_dispatch;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "android"))]
 pub use protected_artifact_unix::{
     ClosedUnixOriginalResources, UnixOriginalCloseAttempt, UnixOriginalResourceCloseFailure,
     SealedUnixProtectedArtifact, UnixFailedArtifactCreation, UnixProtectedArtifactCreateFailure,

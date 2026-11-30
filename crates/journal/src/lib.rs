@@ -11,6 +11,13 @@ const SCHEMA_VERSION: u32 = 75;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
+    #[cfg(unix)]
+    #[error("{first}; original Unix open exclusion verification also failed: {terminal}")]
+    UnixOpenExclusion {
+        #[source]
+        first: Box<JournalError>,
+        terminal: Box<JournalError>,
+    },
     #[error("retirement capacity read failed: {first}; terminal observation failed: {terminal}")]
     RetirementCapacityRead {
         #[source]
@@ -55,6 +62,9 @@ pub type Result<T> = std::result::Result<T, JournalError>;
 #[cfg(any(windows, target_os = "linux"))]
 #[allow(unsafe_code)]
 mod raw_open;
+
+#[cfg(unix)]
+mod unix_schema076_exclusion;
 
 #[cfg(target_os = "linux")]
 pub use backup_image::{NativeHistoryPreparedProjectionEvidence, PreparedNativeHistoryProjectionImage};
@@ -575,7 +585,35 @@ impl Journal {
 
     /// Configures converted writers before opening or migrating the database.
     pub fn open_with_storage_limit(path: &Path, max_storage_entries: usize) -> Result<Self> {
-        Self::open_with_identity_check(path, max_storage_entries, true, |_| Ok(()))
+        Self::open_with_identity_check(
+            path,
+            max_storage_entries,
+            true,
+            #[cfg(unix)]
+            None,
+            #[cfg(unix)]
+            None,
+            |_| Ok(()),
+        )
+    }
+
+    /// Borrow the caller's same original Unix data writer. A known worktree
+    /// adds its actual optional original File; its path alone grants no owner.
+    #[cfg(unix)]
+    pub fn open_with_storage_limit_under_unix_owners(
+        path: &Path,
+        max_storage_entries: usize,
+        writer: &std::fs::File,
+        worktree: Option<(&Path, Option<&std::fs::File>)>,
+    ) -> Result<Self> {
+        Self::open_with_identity_check(
+            path,
+            max_storage_entries,
+            true,
+            Some(writer),
+            worktree,
+            |_| Ok(()),
+        )
     }
 
     /// Consume the actual original object witness and retain it for the whole
@@ -653,26 +691,50 @@ impl Journal {
         path: &Path,
         max_storage_entries: usize,
         allow_create: bool,
+        #[cfg(unix)] unix_writer: Option<&std::fs::File>,
+        #[cfg(unix)] unix_worktree: Option<(&Path, Option<&std::fs::File>)>,
         inspect: impl FnOnce(&Connection) -> Result<()>,
     ) -> Result<Self> {
         storage_policy::validate(max_storage_entries)?;
         guard_journal_open_path(path)?;
+        #[cfg(unix)]
+        let mut exclusion = if path == Path::new(":memory:") {
+            if unix_writer.is_some() || unix_worktree.is_some() {
+                return Err(JournalError::Invariant("memory Journal has no Unix pathname owners"));
+            }
+            None
+        } else {
+            Some(unix_schema076_exclusion::Schema076Exclusion::pre_open(
+                path, unix_writer, unix_worktree,
+            )?)
+        };
         let mut flags =
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
         if allow_create {
             flags |= rusqlite::OpenFlags::SQLITE_OPEN_CREATE;
         }
-        let connection = Connection::open_with_flags(path, flags)?;
-        // Original main identity is checked before any SQLite configuration,
-        // migration or schema/issuance installation can change the database.
-        inspect(&connection)?;
-        Self::initialize_connection(
-            path,
-            max_storage_entries,
-            connection,
-            #[cfg(target_os = "linux")]
-            None,
-        )
+        let result = (|| {
+            let connection = Connection::open_with_flags(path, flags)?;
+            // The preopen owner exclusions already exist. Stored worktree is
+            // unknown to a raw opener until SQL; do not hide that boundary.
+            inspect(&connection)?;
+            #[cfg(unix)]
+            if let Some(guard) = &mut exclusion {
+                guard.complete_after_open(&connection)?;
+            }
+            Self::initialize_connection(
+                path,
+                max_storage_entries,
+                connection,
+                #[cfg(target_os = "linux")]
+                None,
+            )
+        })();
+        #[cfg(unix)]
+        if let Some(guard) = &exclusion {
+            return guard.finish(result);
+        }
+        result
     }
 
     /// Open through the physically reserved original-descriptor file layer.
@@ -682,33 +744,76 @@ impl Journal {
         budget: &sync_extend_platform_fs::LinuxMetadataBudget,
         max_storage_entries: usize,
     ) -> Result<Self> {
+        Self::open_with_linux_metadata_budget_and_owners(budget, max_storage_entries, None, None, None)
+    }
+
+    /// The actual Unix Files accompany this held metadata opener as well as
+    /// ordinary opens. No pathname reopening of main or sidecars is performed.
+    #[cfg(target_os = "linux")]
+    pub fn open_with_linux_metadata_budget_under_unix_owners(
+        budget: &sync_extend_platform_fs::LinuxMetadataBudget,
+        max_storage_entries: usize,
+        writer: &std::fs::File,
+        worktree: Option<(&Path, Option<&std::fs::File>)>,
+    ) -> Result<Self> {
+        Self::open_with_linux_metadata_budget_and_owners(
+            budget, max_storage_entries, Some(writer), worktree, None,
+        )
+    }
+
+    #[cfg(target_os = "linux")]
+    fn open_with_linux_metadata_budget_and_owners(
+        budget: &sync_extend_platform_fs::LinuxMetadataBudget,
+        max_storage_entries: usize,
+        unix_writer: Option<&std::fs::File>,
+        unix_worktree: Option<(&Path, Option<&std::fs::File>)>,
+        original_cas: Option<sync_extend_platform_fs::LinuxStorageCasCoordinationLoan>,
+    ) -> Result<Self> {
         storage_policy::validate(max_storage_entries)?;
         budget.verify()?;
-        let vfs = budget.register_vfs()?;
-        let connection = Connection::open_with_flags_and_vfs(
-            budget.database_path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-                | rusqlite::OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-            vfs.name(),
+        // Exclude original owners before VFS registration, SQLite open, and
+        // every configuring PRAGMA. The VFS retains its actual original IO.
+        let mut exclusion = unix_schema076_exclusion::Schema076Exclusion::pre_open(
+            budget.database_path(), unix_writer, unix_worktree,
         )?;
-        connection.pragma_update(None, "temp_store", "MEMORY")?;
-        connection.pragma_update(None, "mmap_size", 0)?;
-        connection.pragma_update(None, "cache_size", -4096)?;
-        if budget.is_storage_only() {
-            // Without dirty-page spilling, each initialized page contributes
-            // at most one WAL frame per committed migration/identity transaction.
-            // Other existing Linux metadata roles keep their original options.
-            connection.pragma_update(None, "cache_spill", false)?;
-            connection.pragma_update(None, "auto_vacuum", 0)?;
-        }
-        vfs.verify()?;
-        Self::initialize_connection(
-            budget.database_path(),
-            max_storage_entries,
-            connection,
-            Some(vfs),
-        )
+        let result = (|| {
+            let vfs = budget.register_vfs()?;
+            let connection = Connection::open_with_flags_and_vfs(
+                budget.database_path(),
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                    | rusqlite::OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+                vfs.name(),
+            )?;
+            exclusion.complete_after_open(&connection)?;
+            connection.pragma_update(None, "temp_store", "MEMORY")?;
+            connection.pragma_update(None, "mmap_size", 0)?;
+            connection.pragma_update(None, "cache_size", -4096)?;
+            if budget.is_storage_only() {
+                // Without dirty-page spilling, each initialized page contributes
+                // at most one WAL frame per committed migration/identity transaction.
+                // Other existing Linux metadata roles keep their original options.
+                connection.pragma_update(None, "cache_spill", false)?;
+                connection.pragma_update(None, "auto_vacuum", 0)?;
+            }
+            vfs.verify()?;
+            let mut journal = Self::initialize_connection(
+                budget.database_path(),
+                max_storage_entries,
+                connection,
+                Some(vfs),
+            )?;
+            if let Some(original) = original_cas {
+                journal.original_linux_cas_coordination = Some(original);
+                journal
+                    .linux_storage_cas_coordination_key()?
+                    .ok_or(JournalError::Invariant(
+                        "original Linux CAS coordination binding absent",
+                    ))?;
+            }
+            Ok(journal)
+        })();
+        exclusion.finish(result)
     }
 
     /// Explicit storage v2 only: the actual original outside sentinel/root
@@ -735,14 +840,9 @@ impl Journal {
                 "original Linux CAS sentinel/root and actual metadata owner differ",
             ));
         }
-        let mut journal = Self::open_with_linux_metadata_budget(budget, max_storage_entries)?;
-        journal.original_linux_cas_coordination = Some(original);
-        journal
-            .linux_storage_cas_coordination_key()?
-            .ok_or(JournalError::Invariant(
-                "original Linux CAS coordination binding absent",
-            ))?;
-        Ok(journal)
+        Self::open_with_linux_metadata_budget_and_owners(
+            budget, max_storage_entries, None, None, Some(original),
+        )
     }
 
     /// Audit the acquired original binding. This copyable key supplies no

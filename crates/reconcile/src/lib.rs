@@ -208,8 +208,31 @@ pub enum ReconcileError {
 pub type Result<T> = std::result::Result<T, ReconcileError>;
 
 fn managed_cas(data_dir: &Path) -> Result<Cas> {
-    let access_journal = Journal::open(&data_dir.join("journal.sqlite"))?;
-    let session_journal = Journal::open(&data_dir.join("journal.sqlite"))?;
+    managed_cas_with_owners(
+        data_dir,
+        #[cfg(unix)]
+        None,
+    )
+}
+
+fn managed_cas_with_owners(
+    data_dir: &Path,
+    #[cfg(unix)] owners: Option<(&File, &Path, &File)>,
+) -> Result<Cas> {
+    #[cfg(unix)]
+    let open = || match owners {
+        Some((writer, root, worktree_writer)) => Journal::open_with_storage_limit_under_unix_owners(
+            &data_dir.join("journal.sqlite"),
+            limits::MAX_ENTRIES,
+            writer,
+            Some((root, Some(worktree_writer))),
+        ),
+        None => Journal::open(&data_dir.join("journal.sqlite")),
+    };
+    #[cfg(not(unix))]
+    let open = || Journal::open(&data_dir.join("journal.sqlite"));
+    let access_journal = open()?;
+    let session_journal = open()?;
     Ok(Cas::open_session_coordinated(
         &data_dir.join("cas"),
         move |id| {
@@ -258,8 +281,24 @@ fn managed_cas_with_linux_metadata(
     budget: &sync_extend_platform_fs::LinuxMetadataBudget,
     max_storage_entries: usize,
 ) -> Result<Cas> {
-    let access_journal = Journal::open_with_linux_metadata_budget(budget, max_storage_entries)?;
-    let session_journal = Journal::open_with_linux_metadata_budget(budget, max_storage_entries)?;
+    managed_cas_with_linux_metadata_and_owners(data_dir, budget, max_storage_entries, None)
+}
+
+#[cfg(target_os = "linux")]
+fn managed_cas_with_linux_metadata_and_owners(
+    data_dir: &Path,
+    budget: &sync_extend_platform_fs::LinuxMetadataBudget,
+    max_storage_entries: usize,
+    owners: Option<(&File, &Path, &File)>,
+) -> Result<Cas> {
+    let open = || match owners {
+        Some((writer, root, worktree_writer)) => Journal::open_with_linux_metadata_budget_under_unix_owners(
+            budget, max_storage_entries, writer, Some((root, Some(worktree_writer))),
+        ),
+        None => Journal::open_with_linux_metadata_budget(budget, max_storage_entries),
+    };
+    let access_journal = open()?;
+    let session_journal = open()?;
     Ok(Cas::open_session_coordinated(
         &data_dir.join("cas"),
         move |id| {
@@ -475,16 +514,38 @@ impl LocalSpace {
         let data_dir = fs::canonicalize(data_dir)?;
         validate_roots(&data_dir, &worktree)?;
         let lock = acquire_lock(&data_dir)?;
+        let marker_directory = worktree.join(".sync-extend");
+        let marker = marker_directory.join("space-id");
+        #[cfg(unix)]
+        let mut original_worktree_lock = if marker.try_exists()? {
+            // Inspect the existing reserved marker before acquiring its actual
+            // optional owner. Never create a marker or lock for this precheck.
+            read_marker(&marker)?;
+            acquire_existing_worktree_lock(&marker_directory)?
+        } else {
+            if marker_directory.try_exists()? {
+                return Err(ReconcileError::Invariant("reserved worktree directory already exists"));
+            }
+            None
+        };
         #[cfg(target_os = "linux")]
         let mut journal = if let Some(budget) = &linux_metadata {
-            Journal::open_with_linux_metadata_budget(budget, limits.max_storage_entries)?
+            Journal::open_with_linux_metadata_budget_under_unix_owners(
+                budget, limits.max_storage_entries, &lock,
+                Some((&worktree, original_worktree_lock.as_ref())),
+            )?
         } else {
-            Journal::open_with_storage_limit(
-                &data_dir.join("journal.sqlite"),
-                limits.max_storage_entries,
+            Journal::open_with_storage_limit_under_unix_owners(
+                &data_dir.join("journal.sqlite"), limits.max_storage_entries, &lock,
+                Some((&worktree, original_worktree_lock.as_ref())),
             )?
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let mut journal = Journal::open_with_storage_limit_under_unix_owners(
+            &data_dir.join("journal.sqlite"), limits.max_storage_entries, &lock,
+            Some((&worktree, original_worktree_lock.as_ref())),
+        )?;
+        #[cfg(not(unix))]
         let mut journal = Journal::open_with_storage_limit(
             &data_dir.join("journal.sqlite"),
             limits.max_storage_entries,
@@ -495,8 +556,6 @@ impl LocalSpace {
             ));
         }
         let device_id = identity::load_or_create(&data_dir.join("device.secret"), true)?;
-        let marker_directory = worktree.join(".sync-extend");
-        let marker = marker_directory.join("space-id");
         let space_id: SpaceId = if marker.try_exists()? {
             read_marker(&marker)?
         } else {
@@ -506,6 +565,14 @@ impl LocalSpace {
                 ));
             }
             let space = SpaceId::random()?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                // This is the original creation point, after initialized-space
+                // refusal. Do not chmod or accept an existing unsafe marker.
+                fs::DirBuilder::new().mode(0o700).create(&marker_directory)?;
+            }
+            #[cfg(not(unix))]
             fs::create_dir(&marker_directory)?;
             let mut file = OpenOptions::new()
                 .write(true)
@@ -517,6 +584,11 @@ impl LocalSpace {
             sync_directory(&worktree)?;
             space
         };
+        #[cfg(unix)]
+        let worktree_lock = match original_worktree_lock.take() {
+            Some(file) => file,
+            None => acquire_lock(&marker_directory)?,
+        };
         journal.initialize(
             &space_id,
             &device_id,
@@ -526,12 +598,18 @@ impl LocalSpace {
         )?;
         #[cfg(target_os = "linux")]
         let cas = if let Some(budget) = &linux_metadata {
-            managed_cas_with_linux_metadata(&data_dir, budget, limits.max_storage_entries)?
+            managed_cas_with_linux_metadata_and_owners(
+                &data_dir, budget, limits.max_storage_entries,
+                Some((&lock, &worktree, &worktree_lock)),
+            )?
         } else {
-            managed_cas(&data_dir)?
+            managed_cas_with_owners(&data_dir, Some((&lock, &worktree, &worktree_lock)))?
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let cas = managed_cas_with_owners(&data_dir, Some((&lock, &worktree, &worktree_lock)))?;
+        #[cfg(not(unix))]
         let cas = managed_cas(&data_dir)?;
+        #[cfg(not(unix))]
         let worktree_lock = acquire_lock(&marker_directory)?;
         let root_identity = filesystem::PathIdentity::capture(&worktree)?;
         Ok(Self {
@@ -605,14 +683,19 @@ impl LocalSpace {
         }
         #[cfg(target_os = "linux")]
         let journal = if let Some(budget) = &linux_metadata {
-            Journal::open_with_linux_metadata_budget(budget, limits.max_storage_entries)?
+            Journal::open_with_linux_metadata_budget_under_unix_owners(
+                budget, limits.max_storage_entries, &lock, None,
+            )?
         } else {
-            Journal::open_with_storage_limit(
-                &data_dir.join("journal.sqlite"),
-                limits.max_storage_entries,
+            Journal::open_with_storage_limit_under_unix_owners(
+                &data_dir.join("journal.sqlite"), limits.max_storage_entries, &lock, None,
             )?
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let journal = Journal::open_with_storage_limit_under_unix_owners(
+            &data_dir.join("journal.sqlite"), limits.max_storage_entries, &lock, None,
+        )?;
+        #[cfg(not(unix))]
         let journal = Journal::open_with_storage_limit(
             &data_dir.join("journal.sqlite"),
             limits.max_storage_entries,
@@ -626,14 +709,27 @@ impl LocalSpace {
             })?;
             owner.volume().directory(relative)?.verify()?;
         }
+        #[cfg(unix)]
+        let worktree_lock = {
+            if read_marker(&worktree.join(".sync-extend/space-id"))? != space_id {
+                return Err(ReconcileError::Invariant("worktree marker disagrees with journal"));
+            }
+            acquire_lock(&worktree.join(".sync-extend"))?
+        };
         #[cfg(target_os = "linux")]
         let cas = if let Some(budget) = &linux_metadata {
-            managed_cas_with_linux_metadata(&data_dir, budget, limits.max_storage_entries)?
+            managed_cas_with_linux_metadata_and_owners(
+                &data_dir, budget, limits.max_storage_entries,
+                Some((&lock, &worktree, &worktree_lock)),
+            )?
         } else {
-            managed_cas(&data_dir)?
+            managed_cas_with_owners(&data_dir, Some((&lock, &worktree, &worktree_lock)))?
         };
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(all(unix, not(target_os = "linux")))]
+        let cas = managed_cas_with_owners(&data_dir, Some((&lock, &worktree, &worktree_lock)))?;
+        #[cfg(not(unix))]
         let cas = managed_cas(&data_dir)?;
+        #[cfg(not(unix))]
         let worktree_lock = acquire_lock(&worktree.join(".sync-extend"))?;
         let root_identity = filesystem::PathIdentity::capture(&worktree)?;
         let local = Self {
@@ -1565,6 +1661,62 @@ fn read_marker(path: &Path) -> Result<SpaceId> {
 #[cfg(windows)]
 fn acquire_lock(data: &Path) -> Result<sync_extend_platform_fs::WriterOwner> {
     Ok(sync_extend_platform_fs::WriterOwner::acquire(data)?)
+}
+
+/// Acquire only an already-present worktree owner. The same returned File is
+/// borrowed by primary/auxiliary Journal opens, then moved into LocalSpace.
+#[cfg(unix)]
+fn acquire_existing_worktree_lock(directory: &Path) -> Result<Option<File>> {
+    use std::os::unix::fs::MetadataExt;
+    let path = directory.join("writer.lock");
+    check_ancestors(&path)?;
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
+        Ok(_) => return Err(ReconcileError::Invariant("invalid existing worktree writer")),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    }
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let parent = sync_extend_platform_fs::UnixProtectedArtifactParent::open_private(directory)?;
+    let verify = |file: &File| -> Result<()> {
+        check_ancestors(&path)?;
+        let held = file.metadata()?;
+        let named = fs::symlink_metadata(&path)?;
+        if !held.is_file() || !named.is_file() || named.file_type().is_symlink()
+            || held.len() != 0 || named.len() != 0 || held.nlink() != 1 || named.nlink() != 1
+            || (held.dev(), held.ino(), held.uid()) != (named.dev(), named.ino(), named.uid())
+        {
+            return Err(ReconcileError::Invariant("existing worktree writer identity changed"));
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            parent.verify_original()?;
+            let uid = parent.key()?.uid;
+            let mode_ok = |value: &fs::Metadata| {
+                let mode = value.mode() & 0o7777;
+                mode & 0o7000 == 0 && (mode & 0o077 == 0 || mode == 0o644)
+            };
+            if fs::symlink_metadata(parent.path())?.mode() & 0o7777 != 0o700
+                || held.uid() != uid || named.uid() != uid
+                || !mode_ok(&held) || !mode_ok(&named)
+            {
+                return Err(ReconcileError::Invariant("private original worktree writer required"));
+            }
+            parent.verify_original()?;
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        if held.mode() & 0o077 != 0 {
+            return Err(ReconcileError::Invariant("private original worktree writer required"));
+        }
+        Ok(())
+    };
+    // No CREATE, truncation, chmod, replacement, or acquisition through a copy.
+    let file = File::open(&path)?;
+    verify(&file)?;
+    fs2::FileExt::try_lock_exclusive(&file)
+        .map_err(|_| ReconcileError::Invariant("another local writer is running"))?;
+    verify(&file)?;
+    Ok(Some(file))
 }
 
 fn create_private_directory(path: &Path) -> Result<()> {

@@ -17,6 +17,7 @@ use std::{
 mod directory_entries;
 mod mount_identity;
 mod resource_close;
+#[cfg(target_os = "linux")]
 #[path = "fresh_unix_native/mod.rs"]
 pub mod fresh_native;
 pub use resource_close::{
