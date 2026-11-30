@@ -36,6 +36,14 @@ impl AuditedNativeHistorySource {
     }
 }
 
+// Source comparison may rebuild historical digests, never seal native authority.
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum AuditPurpose {
+    NativeProof,
+    ReadonlyRoot,
+    ReadonlyNested,
+}
+
 fn invalid(message: &'static str) -> JournalError {
     JournalError::Invariant(message)
 }
@@ -252,9 +260,24 @@ fn original_identity_source(rows: &[JournalStoredRow], space: &SpaceId) -> Resul
     })
 }
 
+fn original_identity_source_platform(
+    rows: &[JournalStoredRow], space: &SpaceId,
+    source_platform: Option<sync_extend_core_model::deployment::DeploymentPlatform>,
+) -> Result<()> {
+    match source_platform {
+        None => original_identity_source(rows, space),
+        Some(platform) => original_identity_inner(rows, space, |value, _| {
+            sync_extend_core_model::ArchivedAbsolutePath::parse(
+                platform, Path::new(value),
+            )?;
+            Ok(())
+        }),
+    }
+}
+
 fn original_identity_inner(
     rows: &[JournalStoredRow], space: &SpaceId,
-    validate_worktree: fn(&str, &[JournalStoredRow]) -> Result<()>,
+    validate_worktree: impl FnOnce(&str, &[JournalStoredRow]) -> Result<()>,
 ) -> Result<()> {
     if required_state(rows, "space_id")? != space.as_str() {
         return Err(invalid("native history original space differs"));
@@ -309,6 +332,19 @@ fn absolute_root(value: &str) -> Result<()> {
             "native history explicit absolute root mapping required",
         ));
     }
+    Ok(())
+}
+
+/// Each archived root describes its own producer grammar, not the host or the
+/// enclosing archive. Parsing never normalizes/replaces the original bytes.
+fn archived_absolute_root(value: &str) -> Result<()> {
+    use sync_extend_core_model::deployment::DeploymentPlatform;
+    let platform = if value.starts_with('/') {
+        DeploymentPlatform::Linux
+    } else {
+        DeploymentPlatform::Windows
+    };
+    sync_extend_core_model::ArchivedAbsolutePath::parse(platform, Path::new(value))?;
     Ok(())
 }
 
@@ -1298,13 +1334,39 @@ fn projection(
     roots: &[NativeHistoryRootMapping],
     bounds: NodeInspectionBounds,
 ) -> Result<NativeHistoryProjectionPlan> {
+    projection_inner(rows, registry, roots, bounds, |mapping, rows| {
+        original_absolute_root(mapping.original_worktree(), rows)?;
+        absolute_root(mapping.projected_worktree())?;
+        Ok(())
+    })
+}
+
+fn projection_source(
+    rows: &[JournalStoredRow],
+    registry: NativeHistoryFamilyRegistry,
+    roots: &[NativeHistoryRootMapping],
+    bounds: NodeInspectionBounds,
+) -> Result<NativeHistoryProjectionPlan> {
+    projection_inner(rows, registry, roots, bounds, |mapping, _| {
+        archived_absolute_root(mapping.original_worktree())?;
+        archived_absolute_root(mapping.projected_worktree())?;
+        Ok(())
+    })
+}
+
+fn projection_inner(
+    rows: &[JournalStoredRow],
+    registry: NativeHistoryFamilyRegistry,
+    roots: &[NativeHistoryRootMapping],
+    bounds: NodeInspectionBounds,
+    validate_roots: impl FnOnce(&NativeHistoryRootMapping, &[JournalStoredRow]) -> Result<()>,
+) -> Result<NativeHistoryProjectionPlan> {
     let mut mappings = Vec::new();
     let worktree = state(rows, "worktree")?;
     match worktree {
         Some(original) if roots.len() == 1 => {
             let mapping = &roots[0];
-            original_absolute_root(mapping.original_worktree(), rows)?;
-            absolute_root(mapping.projected_worktree())?;
+            validate_roots(mapping, rows)?;
             if mapping.original_worktree() != original
                 || mapping.original_worktree() == mapping.projected_worktree()
             {
@@ -1495,6 +1557,7 @@ pub(super) fn audit(
         1,
         &mut budget,
         true,
+        None,
         &mut |_, _| Ok(()),
     )?.ok_or(invalid("native history original proof absent"))
 }
@@ -1506,12 +1569,23 @@ pub(super) fn inspect<T>(
     space: &SpaceId, bounds: NodeInspectionBounds,
     inspect: impl FnOnce(&Connection, &[JournalStoredRow]) -> Result<T>,
 ) -> Result<(u32, T)> {
+    inspect_source_platform(
+        image, expected_digest, max_image_bytes, space, bounds, None, inspect,
+    )
+}
+
+pub(super) fn inspect_source_platform<T>(
+    image: Vec<u8>, expected_digest: &str, max_image_bytes: usize,
+    space: &SpaceId, bounds: NodeInspectionBounds,
+    source_platform: Option<sync_extend_core_model::deployment::DeploymentPlatform>,
+    inspect: impl FnOnce(&Connection, &[JournalStoredRow]) -> Result<T>,
+) -> Result<(u32, T)> {
     let mut budget = NestedBudget::new(bounds)?;
     budget.reserve(1, image.len())?;
     let mut callback = Some(inspect);
     let mut output = None;
     let proof = audit_inner(image, expected_digest, max_image_bytes, space,
-        &[], bounds, 1, &mut budget, false, &mut |database, rows| {
+        &[], bounds, 1, &mut budget, false, source_platform, &mut |database, rows| {
             let inspect = callback.take().ok_or(invalid("registered source callback repeated"))?;
             let version = database.pragma_query_value(None, "user_version", |row| row.get::<_, u32>(0))?;
             output = Some((version, inspect(database, rows)?));
@@ -1669,6 +1743,7 @@ fn nested_sources(
             depth + 1,
             budget,
             true,
+            None,
             &mut |_, _| Ok(()),
         )?.ok_or(invalid("nested original source proof absent"))?;
         if audited.parts.source_digest != *stored.source_digest()
@@ -1688,6 +1763,108 @@ fn nested_sources(
     Ok(())
 }
 
+// Internal comparison only: no AuditedNativeHistorySource/archived witness is
+// constructed here, and none of the rebuilt rows/roots/proof parts escape.
+fn nested_sources_readonly(
+    database: &Connection,
+    registry: NativeHistoryFamilyRegistry,
+    space: Option<&SpaceId>,
+    depth: usize,
+    budget: &mut NestedBudget,
+) -> Result<()> {
+    if registry.source_schema() == 69 {
+        return Ok(());
+    }
+    // Inspect only keys and lengths first. Reserve every sibling before any
+    // embedded image is copied or deserialized. Recursion has a hard depth cap.
+    let mut query = database.prepare(
+        "SELECT source_digest,length(image) FROM native_history_sources ORDER BY source_digest LIMIT ?1",
+    )?;
+    let headers = query
+        .query_map(
+            [NativeHistoryFamilyRegistry::MAX_NESTED_SOURCE_COUNT as i64 + 1],
+            |row| Ok((row.get::<_, String>(0)?, crate::sql_u64(row, 1)?)),
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if headers.is_empty() {
+        return Ok(());
+    }
+    if depth >= NativeHistoryFamilyRegistry::MAX_NESTING_DEPTH {
+        return Err(invalid("native history nested source depth"));
+    }
+    let total = headers.iter().try_fold(0usize, |total, (_, length)| {
+        let length = usize::try_from(*length)
+            .map_err(|_| invalid("native history nested length overflow"))?;
+        if !(512..=NativeHistoryFamilyRegistry::MAX_AGGREGATE_IMAGE_BYTES).contains(&length) {
+            return Err(invalid("native history nested image length"));
+        }
+        total
+            .checked_add(length)
+            .ok_or(invalid("native history nested byte overflow"))
+    })?;
+    budget.reserve(headers.len(), total)?;
+    for (digest, _) in headers {
+        budget.check_time()?;
+        let digest = digest.parse::<ContentId>()?;
+        let stored = super::native_history_persistence::inspect_source(database, &digest)?;
+        if space.is_some_and(|space| stored.space() != space) {
+            return Err(invalid("native history nested source space"));
+        }
+        let device: DeviceId = if space.is_some() {
+            database
+                .query_row(
+                    "SELECT value FROM local_state WHERE key='device_id'",
+                    [],
+                    |row| row.get::<_, String>(0),
+                )?
+                .parse()?
+        } else {
+            required_state(stored.rows(), "device_id")?.parse()?
+        };
+        let roots = stored
+            .projection()
+            .root_columns()
+            .iter()
+            .map(|mapping| {
+                NativeHistoryRootMapping::worktree(
+                    mapping.original().into(),
+                    mapping.projected().into(),
+                )
+            })
+            .collect::<Vec<_>>();
+        let audited = audit_with_purpose(
+            stored.source_image().to_vec(),
+            stored.source_image_digest().as_str(),
+            NativeHistoryFamilyRegistry::MAX_AGGREGATE_IMAGE_BYTES,
+            stored.space(),
+            &roots,
+            stored.inspection_bounds(),
+            depth + 1,
+            budget,
+            AuditPurpose::ReadonlyNested,
+            None,
+            &mut |_, _| Ok(()),
+        )?.ok_or(invalid("nested original source proof absent"))?;
+        if audited.source_digest != *stored.source_digest()
+            || audited.catalog_digest != *stored.source_catalog_digest()
+            || audited.rows_digest != *stored.source_rows_digest()
+            || audited.registry_digest != *stored.registry_digest()
+            || audited.image_digest != *stored.source_image_digest()
+            || audited.projection.digest() != stored.projection().digest()
+        {
+            return Err(invalid("native history nested original proof differs"));
+        }
+        super::native_history_persistence::audit_nested_writers(
+            database,
+            &stored,
+            stored.space(),
+            &device,
+        )?;
+        budget.check_time()?;
+    }
+    Ok(())
+}
+
 fn audit_inner(
     image: Vec<u8>,
     expected_digest: &str,
@@ -1698,10 +1875,80 @@ fn audit_inner(
     depth: usize,
     budget: &mut NestedBudget,
     issue_proof: bool,
+    source_platform: Option<sync_extend_core_model::deployment::DeploymentPlatform>,
     inspect: &mut dyn FnMut(&Connection, &[JournalStoredRow]) -> Result<()>,
 ) -> Result<Option<AuditedNativeHistorySource>> {
-    if !issue_proof && !roots.is_empty() {
+    let purpose = if issue_proof { AuditPurpose::NativeProof } else { AuditPurpose::ReadonlyRoot };
+    let parts = audit_with_purpose(
+        image, expected_digest, max_image_bytes, space, roots, bounds, depth,
+        budget, purpose, source_platform, inspect,
+    )?;
+    match (issue_proof, parts) {
+        (true, parts) => Ok(parts.map(|parts| AuditedNativeHistorySource { parts })),
+        (false, None) => Ok(None),
+        (false, Some(_)) => Err(invalid("registered source inspection issued a proof")),
+    }
+}
+
+fn audit_with_purpose(
+    image: Vec<u8>,
+    expected_digest: &str,
+    max_image_bytes: usize,
+    space: &SpaceId,
+    roots: &[NativeHistoryRootMapping],
+    bounds: NodeInspectionBounds,
+    depth: usize,
+    budget: &mut NestedBudget,
+    purpose: AuditPurpose,
+    source_platform: Option<sync_extend_core_model::deployment::DeploymentPlatform>,
+    inspect: &mut dyn FnMut(&Connection, &[JournalStoredRow]) -> Result<()>,
+) -> Result<Option<NativeHistoryProofParts>> {
+    if purpose == AuditPurpose::NativeProof {
+        return audit_purpose_inner(
+            image, expected_digest, max_image_bytes, space, roots, bounds, depth,
+            budget, purpose, source_platform, inspect,
+        );
+    }
+    bounds.validate()?;
+    let parent_deadline = budget.deadline;
+    let frame_deadline = parent_deadline.min(
+        std::time::Instant::now().checked_add(bounds.max_query_time)
+            .ok_or(invalid("original inspection deadline overflow"))?,
+    );
+    // Fixed parent absolute bound flows to descendants. Only the deadline is
+    // scoped: occurrence/row/byte charges and the shared VM meter never reset.
+    budget.deadline = frame_deadline;
+    let result = audit_purpose_inner(
+        image, expected_digest, max_image_bytes, space, roots, bounds, depth,
+        budget, purpose, source_platform, inspect,
+    );
+    let time = budget.check_time();
+    budget.deadline = parent_deadline;
+    match result {
+        Err(error) => Err(error),
+        Ok(parts) => { time?; Ok(parts) }
+    }
+}
+
+fn audit_purpose_inner(
+    image: Vec<u8>,
+    expected_digest: &str,
+    max_image_bytes: usize,
+    space: &SpaceId,
+    roots: &[NativeHistoryRootMapping],
+    bounds: NodeInspectionBounds,
+    depth: usize,
+    budget: &mut NestedBudget,
+    purpose: AuditPurpose,
+    source_platform: Option<sync_extend_core_model::deployment::DeploymentPlatform>,
+    inspect: &mut dyn FnMut(&Connection, &[JournalStoredRow]) -> Result<()>,
+) -> Result<Option<NativeHistoryProofParts>> {
+    let issue_proof = purpose == AuditPurpose::NativeProof;
+    if purpose == AuditPurpose::ReadonlyRoot && !roots.is_empty() {
         return Err(invalid("readonly source inspection refuses root mappings"));
+    }
+    if source_platform.is_some() && (purpose != AuditPurpose::ReadonlyRoot || !roots.is_empty()) {
+        return Err(invalid("explicit source platform requires readonly inspection without mappings"));
     }
     bounds.validate()?;
     budget.check_time()?;
@@ -1769,7 +2016,11 @@ fn audit_inner(
                 Ok::<_, JournalError>((add(rows, table.rows)?, add(bytes, table.logical_bytes)?))
             })?;
     budget.reserve_rows(counted_rows, counted_bytes)?;
-    nested_sources(&database, registry, Some(space), depth, budget)?;
+    if issue_proof {
+        nested_sources(&database, registry, Some(space), depth, budget)?;
+    } else {
+        nested_sources_readonly(&database, registry, Some(space), depth, budget)?;
+    }
     let mut rows = Vec::new();
     let mut tables = Vec::new();
     let mut total_bytes = 0;
@@ -1804,7 +2055,11 @@ fn audit_inner(
     let storage_source = if issue_proof {
         None
     } else {
-        original_identity_source(&rows, space)?;
+        if purpose == AuditPurpose::ReadonlyNested {
+            original_identity_inner(&rows, space, |value, _| archived_absolute_root(value))?;
+        } else {
+            original_identity_source_platform(&rows, space, source_platform)?;
+        }
         Some(ArchivedStorageSource::read(&database)?)
     };
     let native_finals = if issue_proof {
@@ -1833,8 +2088,12 @@ fn audit_inner(
     if let Some(storage) = &storage_source {
         storage.verify(&database)?;
     }
-    let proof = if issue_proof {
-        let projection = projection(&rows, registry, roots, bounds)?;
+    let proof = if purpose != AuditPurpose::ReadonlyRoot {
+        let projection = if issue_proof {
+            projection(&rows, registry, roots, bounds)?
+        } else {
+            projection_source(&rows, registry, roots, bounds)?
+        };
         let rows_digest = hash(&(
             "sync-extend.native-history-all-original-rows.v1",
             registry.source_schema(),
@@ -1877,8 +2136,7 @@ fn audit_inner(
     database
         .close()
         .map_err(|(_, error)| JournalError::from(error))?;
-    Ok(proof.map(|(projection, rows_digest, registry_digest, source_digest)| AuditedNativeHistorySource {
-        parts: NativeHistoryProofParts {
+    Ok(proof.map(|(projection, rows_digest, registry_digest, source_digest)| NativeHistoryProofParts {
             registry,
             image,
             space: space.clone(),
@@ -1892,7 +2150,6 @@ fn audit_inner(
             owners,
             projection,
             bounds,
-        },
     }))
 }
 

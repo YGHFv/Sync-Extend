@@ -89,6 +89,30 @@ impl super::JournalBackupImage {
         space: &SpaceId, bounds: NodeInspectionBounds,
         inspect: impl FnOnce(&Connection, &[JournalStoredRow], &[crate::ReferenceReservation]) -> Result<T>,
     ) -> Result<(u32, T)> {
+        Self::inspect_registered_source_image(
+            bytes, expected_digest, max_image_bytes, space, bounds, None, inspect,
+        )
+    }
+
+    /// Inspect authenticated immutable source bytes with an explicit root path
+    /// grammar. This grants no target mapping, writer, live owner or source proof.
+    pub fn inspect_archived_source_image_with_audit_rows<T>(
+        bytes: &[u8], expected_digest: &str, max_image_bytes: usize,
+        space: &SpaceId, bounds: NodeInspectionBounds,
+        source_platform: sync_extend_core_model::deployment::DeploymentPlatform,
+        inspect: impl FnOnce(&Connection, &[JournalStoredRow], &[crate::ReferenceReservation]) -> Result<T>,
+    ) -> Result<(u32, T)> {
+        Self::inspect_registered_source_image(
+            bytes, expected_digest, max_image_bytes, space, bounds, Some(source_platform), inspect,
+        )
+    }
+
+    fn inspect_registered_source_image<T>(
+        bytes: &[u8], expected_digest: &str, max_image_bytes: usize,
+        space: &SpaceId, bounds: NodeInspectionBounds,
+        source_platform: Option<sync_extend_core_model::deployment::DeploymentPlatform>,
+        inspect: impl FnOnce(&Connection, &[JournalStoredRow], &[crate::ReferenceReservation]) -> Result<T>,
+    ) -> Result<(u32, T)> {
         bounds.validate()?;
         super::limit(max_image_bytes)?;
         let deadline = Instant::now().checked_add(bounds.max_query_time)
@@ -103,8 +127,8 @@ impl super::JournalBackupImage {
                 return Err(JournalError::Invariant("registered original image header or digest differs"));
             }
             super::inspection_deadline::check()?;
-            let output = super::native_history_source_audit::inspect(bytes.to_vec(), expected_digest,
-                max_image_bytes, space, bounds, |database, rows| {
+            let output = super::native_history_source_audit::inspect_source_platform(bytes.to_vec(), expected_digest,
+                max_image_bytes, space, bounds, source_platform, |database, rows| {
                     let view = JournalReadView { connection: database, dav_read_charge_cache: None };
                     let references = view.reference_reservations(space, bounds.max_entries)?;
                     inspect(database, rows, &references)
