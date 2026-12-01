@@ -109,6 +109,25 @@ fn set_trusted_schema(journal: &mut Journal, enabled: bool) -> Result<()> {
     finish_journal_result(authorizer.map_err(JournalError::from), [update.map_err(JournalError::from), observed])
 }
 
+fn configure_cache_spill(context: AuthContext<'_>) -> Authorization {
+    match context.action {
+        AuthAction::Pragma { pragma_name, .. }
+            if pragma_name.eq_ignore_ascii_case("cache_spill") => Authorization::Allow,
+        _ => restricted(context),
+    }
+}
+
+fn disable_cache_spill(journal: &mut Journal) -> Result<()> {
+    journal.connection.authorizer(Some(configure_cache_spill))?;
+    let disabled = journal.connection.pragma_update(None, "cache_spill", false);
+    let observed = match journal.connection.pragma_query_value(None, "cache_spill", |row| row.get::<_, i64>(0)) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(JournalError::Invariant("original Unix local cache spill remains enabled")),
+        Err(error) => Err(error.into()),
+    };
+    finish_journal_result(disabled.map_err(JournalError::from), [observed])
+}
+
 pub(super) struct LocalCall<'a> {
     pub(super) journal: &'a mut Journal,
     scope: Option<crate::original_observation_budget::OriginalObservationScope>,
@@ -121,10 +140,14 @@ impl<'a> LocalCall<'a> {
         let mut call = Self { journal, scope: Some(scope), finished: false };
         let setup = (|| -> Result<()> {
             call.journal.connection.progress_handler(1_000, Some(move || budget.interrupt()))?;
+            // One WAL frame per dirty page requires no intermediate cache spill.
+            // This same verified setting precedes both memory and live writers.
+            disable_cache_spill(call.journal)?;
             // Only this fixed ordinary SQL scope may execute the exact audited
             // build-time trigger bodies; no public SQL/native callback escapes.
             set_trusted_schema(call.journal, true)?;
             call.journal.connection.authorizer(Some(local_sql))?;
+            crate::backup_image::inspection_deadline::check()?;
             Ok(())
         })();
         if let Err(error) = setup {
@@ -218,6 +241,7 @@ impl OriginalUnixRestoredJournal<'_> {
             &mut memory, expected_root, manifest, operations, timestamp,
             &mut charge, &budget,
         )?;
+        self.require_local_physical(manifest, operations, &prediction.rows)?;
         budget.check()?;
         Ok((prediction, input, bytes))
         });
@@ -276,6 +300,10 @@ impl OriginalUnixRestoredJournal<'_> {
         prepared: PreparedOriginalUnixLocalCommit,
         intent: &SealedUnixNativeFile<'_>,
     ) -> Result<SnapshotId> {
+        let started = Instant::now();
+        let committed = (|| -> Result<_> {
+        let budget = planner::planning_budget(started, self.bounds)?;
+        budget.with_scope(|| -> Result<_> {
         self.verify()?;
         // Every binding/setup/mutation/audit/cleanup failure keeps this gate.
         // Only the full successful terminal below clears it.
@@ -292,6 +320,8 @@ impl OriginalUnixRestoredJournal<'_> {
                 "original Unix local baseline changed",
             ));
         }
+        self.require_local_physical(&prepared.manifest, &prepared.operations, &prepared.prediction.rows)?;
+        budget.check()?;
         let call = LocalCall::begin(
             self.journal
                 .as_mut()
@@ -336,9 +366,19 @@ impl OriginalUnixRestoredJournal<'_> {
             .expect("same actual IO")
             .session_loan()?
             .verify_durable_intent(intent, &prepared.intent)?;
-        self.expected = actual;
-        self.next_local_turn += 1;
-        self.poisoned = false;
-        Ok(root)
+        budget.check()?;
+        Ok((root, actual))
+        })
+        })();
+        // Finish the cumulative scope before consuming expected rows or turn.
+        match committed {
+            Ok((root, actual)) => {
+                self.expected = actual;
+                self.next_local_turn += 1;
+                self.poisoned = false;
+                Ok(root)
+            }
+            Err(error) => { self.poisoned = true; Err(error) }
+        }
     }
 }

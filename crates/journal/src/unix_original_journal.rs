@@ -15,6 +15,7 @@ use sync_extend_platform_fs::{
     ClosedUnixOriginalResources, FreshUnixNativeSqliteIo, FreshUnixNativeSqliteIoFailure,
 };
 mod local_commit;
+mod physical;
 mod planner;
 mod planner_close;
 pub use local_commit::PreparedOriginalUnixLocalCommit;

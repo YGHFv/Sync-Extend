@@ -187,6 +187,77 @@ impl OriginalUnixSqliteSessionLoan<'_, '_> {
         ])
     }
 
+    /// Actual held-file lengths and immutable maxima in VFS slot order:
+    /// main, WAL, rollback journal, SHM. Descriptive values grant no reservation.
+    pub fn file_extents(&self) -> io::Result<[(u64, u64); 4]> {
+        self.verify()?;
+        let observed = (|| {
+            let state = &self.original.registration.as_ref().expect("actual original session").state;
+            let mut extents = [(0, 0); 4];
+            for (slot, file) in state.files.iter().enumerate() {
+                let length = file.file().metadata()?.len();
+                let maximum = file.maximum();
+                if length > maximum {
+                    return Err(refuse("held original SQLite extent exceeds its maximum"));
+                }
+                extents[slot] = (length, maximum);
+            }
+            Ok(extents)
+        })();
+        self.finish_extent_observation(observed)
+    }
+
+    /// Read the actual held main descriptor at offset zero without moving its
+    /// shared cursor, cloning a descriptor, or opening a pathname.
+    pub fn database_page_format(&self) -> io::Result<(u32, u8)> {
+        use std::os::unix::fs::FileExt;
+        self.verify()?;
+        let observed = (|| {
+            let state = &self.original.registration.as_ref().expect("actual original session").state;
+            let mut header = [0u8; 100];
+            state.files[0].file().read_exact_at(&mut header, 0)?;
+            if &header[..16] != b"SQLite format 3\0" {
+                return Err(refuse("held original SQLite main header magic differs"));
+            }
+            let encoded = u16::from_be_bytes([header[16], header[17]]);
+            let page = if encoded == 1 { 65_536 } else { u32::from(encoded) };
+            if !(512..=65_536).contains(&page) || !page.is_power_of_two()
+                || page.checked_sub(u32::from(header[20])).is_none_or(|usable| usable < 480)
+            {
+                return Err(refuse("held original SQLite main page format differs"));
+            }
+            Ok((page, header[20]))
+        })();
+        self.finish_extent_observation(observed)
+    }
+
+    /// Freshly compare every actual slot: current <= required <= held maximum.
+    /// This check does not allocate, grow, unlock, transfer or close any file.
+    pub fn require_file_extents(&self, required: [u64; 4]) -> io::Result<()> {
+        self.verify()?;
+        let checked = (|| {
+            let extents = self.file_extents()?;
+            for ((current, maximum), needed) in extents.into_iter().zip(required) {
+                if current > needed || needed > maximum {
+                    return Err(refuse("held original SQLite physical extent capacity exceeded"));
+                }
+            }
+            Ok(())
+        })();
+        self.finish_extent_observation(checked)
+    }
+
+    fn finish_extent_observation<T>(&self, observed: io::Result<T>) -> io::Result<T> {
+        match (observed, self.verify()) {
+            (Ok(value), Ok(())) => Ok(value),
+            (Err(error), Ok(())) | (Ok(_), Err(error)) => Err(error),
+            (Err(first), Err(later)) => Err(io::Error::new(first.kind(), UnixIoErrorChain {
+                first, later: vec![later], actual_closed_descriptors: 0,
+                uncertain_close_attempts: 0, retained_parent_scopes: 0,
+            })),
+        }
+    }
+
     /// The complete intent must be durable on a sealed original creator in the
     /// same actual data parent and namespace before the Journal admits effects.
     pub fn verify_durable_intent(
