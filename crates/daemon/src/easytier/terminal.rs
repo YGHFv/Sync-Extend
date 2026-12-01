@@ -7,7 +7,7 @@ pub(super) struct Terminal(Arc<Mutex<Resources>>);
 
 #[derive(Default)]
 struct Resources {
-    errors: Vec<&'static str>,
+    errors: Vec<String>,
     #[cfg(windows)]
     children: Vec<sync_extend_platform_fs::ManagedChildCloseFailure>,
     #[cfg(windows)]
@@ -46,12 +46,12 @@ impl Terminal {
         #[cfg(not(windows))]
         ManagedChild::spawn(command)
     }
-    pub(super) fn error(&self, error: &'static str) {
+    pub(super) fn error(&self, error: impl Into<String>) {
         self.0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .errors
-            .push(error);
+            .push(error.into());
     }
 
     pub(super) fn child(&self, original: ManagedChild) {
@@ -123,6 +123,36 @@ impl Terminal {
         #[cfg(windows)]
         let valid = valid && resources.children.is_empty() && resources.handles.is_empty();
         valid
+    }
+
+    pub(super) fn failure_summary(&self) -> String {
+        let resources = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let errors = resources.errors.clone();
+        #[cfg(windows)]
+        let errors = {
+            let mut errors = errors;
+            errors.extend(
+                resources
+                    .children
+                    .iter()
+                    .map(|original| original.error.to_string()),
+            );
+            errors.extend(
+                resources
+                    .handles
+                    .iter()
+                    .map(|original| original.error.to_string()),
+            );
+            errors
+        };
+        if errors.is_empty() {
+            "original EasyTier runtime terminal failed".to_owned()
+        } else {
+            errors.join("; later: ")
+        }
     }
 
     pub(super) fn close_remaining(&self) {

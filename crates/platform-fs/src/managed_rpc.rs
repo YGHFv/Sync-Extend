@@ -286,15 +286,25 @@ impl ManagedRpcOwner {
         }
         self.verify_live()?;
         #[cfg(windows)]
-        let listener = self.windows_listener(endpoint)?;
+        let listener = self.windows_listener(endpoint);
         #[cfg(any(target_os = "linux", target_os = "android"))]
-        let listener = self.linux_listener(endpoint)?;
+        let listener = self.linux_listener(endpoint);
         #[cfg(not(any(windows, target_os = "linux", target_os = "android")))]
         let listener = return Err(io::Error::new(
             io::ErrorKind::Unsupported,
             "RPC owner proof unavailable",
         ));
-        self.verify_live()?;
+        let live = self.verify_live();
+        let listener = match (listener, live) {
+            (Err(scan), Err(live)) => {
+                return Err(io::Error::new(
+                    live.kind(),
+                    format!("RPC listener scan failed: {scan}; later live proof failed: {live}"),
+                ));
+            }
+            (_, Err(live)) => return Err(live),
+            (listener, Ok(())) => listener?,
+        };
         Ok(ManagedRpcBinding {
             pid: self.pid,
             start: self.start,
@@ -441,6 +451,12 @@ impl ManagedRpcOwner {
                 }
             }
         }
+        if found == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "managed RPC listener not ready",
+            ));
+        }
         if found != 1 {
             return Err(refused("one exact managed RPC listener required"));
         }
@@ -528,7 +544,9 @@ impl ManagedRpcOwner {
                 }
             }
         }
-        let inode = listener.ok_or_else(|| refused("managed RPC listener absent"))?;
+        let inode = listener.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::WouldBlock, "managed RPC listener not ready")
+        })?;
         let mut held = false;
         for (index, entry) in std::fs::read_dir(format!("/proc/{}/fd", self.pid))?.enumerate() {
             if index >= 4096 {

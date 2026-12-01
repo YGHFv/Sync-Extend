@@ -32,6 +32,10 @@ pub struct EasyTierConfig {
     pub command_timeout_secs: u64,
     pub restart_delay_secs: u64,
     pub max_restarts: u32,
+    #[serde(default = "default_max_command_invocations")]
+    pub max_command_invocations: u64,
+    #[serde(default = "default_max_command_output_bytes")]
+    pub max_command_output_bytes: u64,
 }
 
 impl EasyTierConfig {
@@ -56,6 +60,8 @@ impl EasyTierConfig {
             || !(1..=60).contains(&self.command_timeout_secs)
             || !(1..=3600).contains(&self.restart_delay_secs)
             || self.max_restarts > 16
+            || !(1..=65_536).contains(&self.max_command_invocations)
+            || !(1..=1_073_741_824).contains(&self.max_command_output_bytes)
         {
             return Err(ModelError::InvalidConfig(
                 "bounded pinned EasyTier configuration required",
@@ -114,6 +120,14 @@ impl EasyTierConfig {
 
 fn default_bind_device() -> bool {
     true
+}
+
+fn default_max_command_invocations() -> u64 {
+    65_536
+}
+
+fn default_max_command_output_bytes() -> u64 {
+    1_073_741_824
 }
 
 fn random_hex(value: &str) -> bool {

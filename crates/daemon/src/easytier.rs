@@ -17,10 +17,12 @@ use sync_extend_core_model::{
 };
 use sync_extend_platform_fs::{ManagedChild, ManagedRpcOwner, SidecarConfig};
 
+mod budget;
 mod observation;
 #[cfg(windows)]
 mod recovered;
 mod terminal;
+use budget::Budget;
 pub(crate) use observation::{clear as clear_observations, latest as latest_observation};
 #[cfg(windows)]
 pub(crate) use recovered::{ActiveRecoveredEasyTier, RecoveredEasyTierFailure};
@@ -147,15 +149,22 @@ impl Drop for PrivateConfig {
 }
 
 impl Binary {
-    fn open(path: &Path, expected: &ContentId) -> Result<Self> {
+    fn open(
+        path: &Path,
+        expected: &ContentId,
+        terminal: Terminal,
+        budget: &Budget,
+    ) -> Result<Self> {
+        budget.check(None)?;
         let program = sync_extend_platform_fs::PinnedProgram::open(path, 256 * 1024 * 1024)?;
-        Self::from_program(program, expected, Terminal::default())
+        Self::from_program(program, expected, terminal, budget)
     }
 
     fn from_program(
         program: sync_extend_platform_fs::PinnedProgram,
         expected: &ContentId,
         terminal: Terminal,
+        budget: &Budget,
     ) -> Result<Self> {
         let binary = Self {
             program: Some(program),
@@ -169,6 +178,7 @@ impl Binary {
         let mut buffer = [0; 65536];
         let mut offset = 0;
         loop {
+            budget.check(None)?;
             #[cfg(windows)]
             let count = {
                 use std::os::windows::fs::FileExt;
@@ -190,6 +200,7 @@ impl Binary {
         if hasher.finalize().to_hex().as_str() != expected.as_str() {
             return Err("EasyTier pinned binary hash differs".into());
         }
+        budget.check(None)?;
         Ok(binary)
     }
 
@@ -209,104 +220,108 @@ impl Binary {
     }
 }
 
-fn capture(command: &mut Command, timeout: Duration) -> Result<Vec<u8>> {
-    capture_cancel(command, timeout, None, &Terminal::default())
+fn command_exit_status(status: std::process::ExitStatus, terminal: &Terminal) -> Result<()> {
+    if !status.success() {
+        let reason = format!("EasyTier command failed: {status}");
+        terminal.error(reason.clone());
+        return Err(reason.into());
+    }
+    Ok(())
 }
 
 fn capture_cancel(
     command: &mut Command,
-    timeout: Duration,
+    budget: &Budget,
+    earlier_deadline: Option<Instant>,
     cancel: Option<&AtomicBool>,
     terminal: &Terminal,
 ) -> Result<Vec<u8>> {
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    let mut child = ChildScope::new(terminal.spawn(command)?, terminal.clone());
-    let mut stdout = PipeScope {
-        original: child.child().stdout.take(),
-        terminal: terminal.clone(),
-    };
-    if stdout.original.is_none() {
-        return Err("managed stdout absent".into());
-    }
-    let mut bytes = Vec::new();
-    let mut buffer = [0; 65536];
-    let deadline = Instant::now() + timeout;
-    let outcome = loop {
-        if cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire)) {
-            break Err("EasyTier command cancelled");
+    let outcome = (|| -> Result<Vec<u8>> {
+        // Reserve before spawn; a cancelled or exhausted invocation cannot start a child.
+        let deadline = budget.begin_command(earlier_deadline, cancel)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        let mut child = ChildScope::new(terminal.spawn(command)?, terminal.clone());
+        let mut stdout = PipeScope {
+            original: child.child().stdout.take(),
+            terminal: terminal.clone(),
+        };
+        if stdout.original.is_none() {
+            return Err("managed stdout absent".into());
         }
-        while let Some(count) = sync_extend_platform_fs::read_available(
-            stdout.original.as_mut().expect("same stdout"),
-            &mut buffer,
-        )? {
-            if count == 0 {
-                break;
-            }
-            if bytes.len().saturating_add(count) > 1024 * 1024 {
-                return Err("EasyTier command output limit".into());
-            }
-            bytes.extend_from_slice(&buffer[..count]);
-            if Instant::now() >= deadline
-                || cancel.is_some_and(|cancel| cancel.load(Ordering::Acquire))
-            {
-                return Err("EasyTier command timeout".into());
-            }
-        }
-        if let Some(status) = child.child().try_wait()? {
-            while let Some(count) = sync_extend_platform_fs::read_available(
-                stdout.original.as_mut().expect("same stdout"),
-                &mut buffer,
-            )? {
+        let mut bytes = Vec::new();
+        let mut buffer = [0; 65536];
+        let mut eof = false;
+        let mut status = None;
+        loop {
+            budget.check_command(deadline, cancel)?;
+            while !eof {
+                budget.check_command(deadline, cancel)?;
+                let Some(count) = sync_extend_platform_fs::read_available(
+                    stdout.original.as_mut().expect("same stdout"),
+                    &mut buffer,
+                )?
+                else {
+                    break;
+                };
                 if count == 0 {
+                    eof = true;
                     break;
                 }
+                budget.consume_output(count)?;
                 if bytes.len().saturating_add(count) > 1024 * 1024 {
                     return Err("EasyTier command output limit".into());
                 }
                 bytes.extend_from_slice(&buffer[..count]);
-                if Instant::now() >= deadline {
-                    return Err("EasyTier command timeout".into());
+            }
+            if status.is_none() {
+                status = child.child().try_wait()?;
+                if let Some(observed) = status {
+                    // Preserve an observed original failure before any later stop
+                    // or deadline can replace it. Only success requires pipe EOF.
+                    command_exit_status(observed, terminal)?;
                 }
             }
-            break if status.success() {
-                Ok(())
-            } else {
-                Err("EasyTier command failed")
-            };
+            if let Some(status) = status.filter(|_| eof) {
+                budget.check_command(deadline, cancel)?;
+                debug_assert!(status.success());
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
         }
-        if Instant::now() >= deadline {
-            break Err("EasyTier command timeout");
+        // The original process wait and pipe custody still use the existing terminal.
+        drop(stdout);
+        drop(child);
+        budget.check_command(deadline, cancel)?;
+        Ok(bytes)
+    })();
+    if let Err(error) = &outcome {
+        if !error
+            .downcast_ref::<budget::Exhausted>()
+            .is_some_and(|error| error.stopping())
+        {
+            terminal.error(error.to_string());
         }
-        thread::sleep(Duration::from_millis(20));
-    };
-    drop(stdout);
-    drop(child);
-    if !terminal.succeeded() {
-        return Err("original EasyTier command terminal failed".into());
     }
-    outcome?;
-    if bytes.len() > 1024 * 1024 {
-        return Err("EasyTier command output limit".into());
+    // Keep the primary operation error; closing errors remain retained alongside it.
+    match outcome {
+        Ok(_) if !terminal.succeeded() => Err("original EasyTier command terminal failed".into()),
+        outcome => outcome,
     }
-    Ok(bytes)
-}
-
-fn check_version(binary: &Binary, program: &str, timeout: Duration) -> Result<()> {
-    check_version_cancel(binary, program, timeout, None)
 }
 
 fn check_version_cancel(
     binary: &Binary,
     program: &str,
-    timeout: Duration,
+    budget: &Budget,
     cancel: Option<&AtomicBool>,
 ) -> Result<()> {
     let output = capture_cancel(
         binary.command().arg("--version"),
-        timeout,
+        budget,
+        None,
         cancel,
         &binary.terminal,
     )?;
@@ -317,12 +332,33 @@ fn check_version_cancel(
 }
 
 pub fn check(config: &EasyTierConfig) -> Result<()> {
+    let started = Instant::now();
     config.validate()?;
-    let timeout = Duration::from_secs(config.command_timeout_secs);
-    let core = Binary::open(&config.core_binary, &config.core_blake3)?;
-    let cli = Binary::open(&config.cli_binary, &config.cli_blake3)?;
-    check_version(&core, "easytier-core", timeout)?;
-    check_version(&cli, "easytier-cli", timeout)?;
+    let terminal = Terminal::default();
+    let budget = Budget::new(
+        config,
+        started,
+        Duration::from_secs(config.command_timeout_secs),
+        Arc::new(AtomicBool::new(false)),
+        terminal.clone(),
+    );
+    let core = Binary::open(
+        &config.core_binary,
+        &config.core_blake3,
+        terminal.clone(),
+        &budget,
+    )?;
+    let cli = Binary::open(
+        &config.cli_binary,
+        &config.cli_blake3,
+        terminal.clone(),
+        &budget,
+    )?;
+    check_version_cancel(&core, "easytier-core", &budget, None)?;
+    check_version_cancel(&cli, "easytier-cli", &budget, None)?;
+    drop(cli);
+    drop(core);
+    budget.check(None)?;
     println!(
         "{}",
         serde_json::json!({
@@ -334,21 +370,39 @@ pub fn check(config: &EasyTierConfig) -> Result<()> {
 }
 
 pub fn observe(config: &EasyTierConfig) -> Result<()> {
+    let started = Instant::now();
     config.validate()?;
-    let cli = Binary::open(&config.cli_binary, &config.cli_blake3)?;
-    let timeout = Duration::from_secs(config.command_timeout_secs);
-    check_version(&cli, "easytier-cli", timeout)?;
-    let output = capture(
+    let terminal = Terminal::default();
+    let budget = Budget::new(
+        config,
+        started,
+        Duration::from_secs(config.command_timeout_secs),
+        Arc::new(AtomicBool::new(false)),
+        terminal.clone(),
+    );
+    let cli = Binary::open(
+        &config.cli_binary,
+        &config.cli_blake3,
+        terminal.clone(),
+        &budget,
+    )?;
+    check_version_cancel(&cli, "easytier-cli", &budget, None)?;
+    let output = capture_cancel(
         cli.command()
             .arg("--rpc-portal")
             .arg(config.rpc_portal.to_string())
             .arg("--instance-name")
             .arg(format!("SyncExtend-{}", config.instance_id))
             .args(["--output", "json", "peer", "list"]),
-        timeout,
+        &budget,
+        None,
+        None,
+        &terminal,
     )?;
     let time = u64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_millis())?;
     let peers = peer_observations(&output, time)?;
+    drop(cli);
+    budget.check(None)?;
     println!("{}", serde_json::to_string(&peers)?);
     Ok(())
 }
@@ -360,6 +414,83 @@ struct Sampler {
     terminal: Terminal,
 }
 
+enum SampleError {
+    Stopping,
+    Failed(&'static str),
+}
+
+fn finish_sample(
+    terminal: &Terminal,
+    budget: &Budget,
+    stopping: &AtomicBool,
+    producer: &observation::Producer,
+    result: std::result::Result<
+        Vec<sync_extend_core_model::easytier::EasyTierPeerObservation>,
+        SampleError,
+    >,
+) -> bool {
+    let result = match result {
+        Ok(peers) => Ok(peers),
+        Err(SampleError::Stopping) => return false,
+        Err(SampleError::Failed(reason)) => {
+            terminal.error(reason);
+            Err(reason)
+        }
+    };
+    if !budget.stopping(Some(stopping)) {
+        producer.record(result);
+    }
+    terminal.succeeded() && budget.check(Some(stopping)).is_ok()
+}
+
+fn sample_error(
+    terminal: &Terminal,
+    reason: &'static str,
+    error: impl std::fmt::Display,
+) -> SampleError {
+    terminal.error(format!("{reason}: {error}"));
+    SampleError::Failed(reason)
+}
+
+fn sample_budget_error(
+    terminal: &Terminal,
+    reason: &'static str,
+    error: budget::Exhausted,
+) -> SampleError {
+    if error.stopping() {
+        SampleError::Stopping
+    } else {
+        sample_error(terminal, reason, error)
+    }
+}
+
+fn listener_before_query(
+    owner: &ManagedRpcOwner,
+    endpoint: std::net::SocketAddr,
+    first_query: bool,
+    budget: &Budget,
+    deadline: Instant,
+    stopping: &AtomicBool,
+) -> Result<sync_extend_platform_fs::ManagedRpcBinding> {
+    loop {
+        budget.check_command(deadline, Some(stopping))?;
+        match owner.verify_listener(endpoint) {
+            Ok(binding) => {
+                budget.check_command(deadline, Some(stopping))?;
+                return Ok(binding);
+            }
+            Err(error) if first_query && error.kind() == std::io::ErrorKind::WouldBlock => {
+                budget.check_command(deadline, Some(stopping))?;
+                thread::sleep(
+                    Duration::from_millis(20)
+                        .min(deadline.saturating_duration_since(Instant::now())),
+                );
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+}
+
 impl Sampler {
     fn start(
         config: EasyTierConfig,
@@ -368,6 +499,7 @@ impl Sampler {
         private: Arc<PrivateConfig>,
         config_bytes: Arc<Vec<u8>>,
         producer: observation::Producer,
+        budget: Budget,
     ) -> std::io::Result<Self> {
         let cancel = Arc::new(AtomicBool::new(false));
         let stopping = Arc::clone(&cancel);
@@ -381,12 +513,19 @@ impl Sampler {
         let watching = Arc::clone(&sampler.cancel);
         let process = Arc::clone(&owner);
         let observed = producer.clone();
+        let watched_terminal = cli.terminal.clone();
         sampler.watcher = Some(
             thread::Builder::new()
                 .name("syncd-easytier-owner".to_owned())
                 .spawn(move || {
                     while !watching.load(Ordering::Acquire) {
-                        if !matches!(process.wait_ended(Duration::from_millis(50)), Ok(false)) {
+                        let ended = process.wait_ended(Duration::from_millis(50));
+                        if !matches!(ended, Ok(false)) {
+                            if let Err(error) = ended {
+                                watched_terminal.error(format!(
+                                    "EasyTier original RPC owner wait failed: {error}"
+                                ));
+                            }
                             observed.invalidate();
                             super::shutdown::set_resources_ready(false);
                             watching.store(true, Ordering::Release);
@@ -399,20 +538,48 @@ impl Sampler {
             thread::Builder::new()
                 .name("syncd-easytier-observe".to_owned())
                 .spawn(move || {
+                    let mut first_query = true;
                     while !stopping.load(Ordering::Acquire) {
                         let result = (|| {
-                            let query_started = Instant::now();
-                            let timeout = Duration::from_secs(config.command_timeout_secs);
-                            private
-                                .verify_content(&config_bytes)
-                                .map_err(|_| "configuration_pin_unavailable")?;
-                            let before = owner
-                                .verify_listener(config.rpc_portal)
-                                .map_err(|_| "rpc_ownership_unavailable")?;
-                            let remaining = timeout.saturating_sub(query_started.elapsed());
-                            if remaining.is_zero() {
-                                return Err("rpc_window_expired");
-                            }
+                            let deadline = budget.command_deadline();
+                            let within_query = || {
+                                budget
+                                    .check_command(deadline, Some(&stopping))
+                                    .map_err(|error| {
+                                        sample_budget_error(
+                                            &cli.terminal,
+                                            "rpc_window_expired",
+                                            error,
+                                        )
+                                    })
+                            };
+                            within_query()?;
+                            private.verify_content(&config_bytes).map_err(|error| {
+                                sample_error(&cli.terminal, "configuration_pin_unavailable", error)
+                            })?;
+                            let before = listener_before_query(
+                                &owner,
+                                config.rpc_portal,
+                                first_query,
+                                &budget,
+                                deadline,
+                                &stopping,
+                            )
+                            .map_err(|error| {
+                                if error
+                                    .downcast_ref::<budget::Exhausted>()
+                                    .is_some_and(|error| error.stopping())
+                                {
+                                    SampleError::Stopping
+                                } else {
+                                    sample_error(&cli.terminal, "rpc_ownership_unavailable", error)
+                                }
+                            })?;
+                            first_query = false;
+                            private.verify_content(&config_bytes).map_err(|error| {
+                                sample_error(&cli.terminal, "configuration_pin_unavailable", error)
+                            })?;
+                            within_query()?;
                             let output = capture_cancel(
                                 cli.command()
                                     .arg("--rpc-portal")
@@ -420,37 +587,58 @@ impl Sampler {
                                     .arg("--instance-name")
                                     .arg(format!("SyncExtend-{}", config.instance_id))
                                     .args(["--output", "json", "peer", "list"]),
-                                remaining,
+                                &budget,
+                                Some(deadline),
                                 Some(&stopping),
                                 &cli.terminal,
                             )
-                            .map_err(|_| "rpc_query_unavailable")?;
-                            let after = owner
-                                .verify_listener(config.rpc_portal)
-                                .map_err(|_| "rpc_ownership_changed")?;
+                            .map_err(|error| {
+                                if error
+                                    .downcast_ref::<budget::Exhausted>()
+                                    .is_some_and(|error| error.stopping())
+                                {
+                                    SampleError::Stopping
+                                } else {
+                                    sample_error(&cli.terminal, "rpc_query_unavailable", error)
+                                }
+                            })?;
+                            let after =
+                                owner.verify_listener(config.rpc_portal).map_err(|error| {
+                                    sample_error(&cli.terminal, "rpc_ownership_changed", error)
+                                })?;
                             if before != after {
-                                return Err("rpc_listener_changed");
+                                return Err(sample_error(
+                                    &cli.terminal,
+                                    "rpc_listener_changed",
+                                    "original binding changed during query",
+                                ));
                             }
-                            private
-                                .verify_content(&config_bytes)
-                                .map_err(|_| "configuration_pin_changed")?;
-                            if query_started.elapsed() > timeout {
-                                return Err("rpc_window_expired");
-                            }
-                            let time = SystemTime::now()
-                                .duration_since(UNIX_EPOCH)
-                                .ok()
-                                .and_then(|time| u64::try_from(time.as_millis()).ok())
-                                .ok_or("observation_clock_unavailable")?;
-                            let peers = peer_observations(&output, time)
-                                .map_err(|_| "invalid_peer_output")?;
-                            if query_started.elapsed() > timeout {
-                                return Err("rpc_window_expired");
-                            }
+                            private.verify_content(&config_bytes).map_err(|error| {
+                                sample_error(&cli.terminal, "configuration_pin_changed", error)
+                            })?;
+                            within_query()?;
+                            let time =
+                                SystemTime::now()
+                                    .duration_since(UNIX_EPOCH)
+                                    .map_err(|error| {
+                                        sample_error(
+                                            &cli.terminal,
+                                            "observation_clock_unavailable",
+                                            error,
+                                        )
+                                    })?;
+                            let time = u64::try_from(time.as_millis()).map_err(|error| {
+                                sample_error(&cli.terminal, "observation_clock_unavailable", error)
+                            })?;
+                            let peers = peer_observations(&output, time).map_err(|error| {
+                                sample_error(&cli.terminal, "invalid_peer_output", error)
+                            })?;
+                            within_query()?;
                             Ok(peers)
                         })();
-                        if !stopping.load(Ordering::Acquire) {
-                            producer.record(result);
+                        if !finish_sample(&cli.terminal, &budget, &stopping, &producer, result) {
+                            super::shutdown::set_resources_ready(false);
+                            break;
                         }
                         let next = Instant::now() + Duration::from_secs(2);
                         while !stopping.load(Ordering::Acquire) && Instant::now() < next {
@@ -481,12 +669,21 @@ impl Drop for Sampler {
 
 /// Configuration lifetime is bound to its original CREATE handle, including owner kill.
 pub fn run(config: EasyTierConfig, seconds: u64, shutdown: Arc<AtomicBool>) -> Result<()> {
+    let started = Instant::now();
     config.validate()?;
     if !config.enabled || seconds == 0 || seconds > 86400 {
         return Err("EasyTier requires explicit enable and bounded runtime".into());
     }
-    let config_bytes = Arc::new(config.native_config()?.into_bytes());
     let terminal = Terminal::default();
+    let budget = Budget::new(
+        &config,
+        started,
+        Duration::from_secs(seconds),
+        Arc::clone(&shutdown),
+        terminal.clone(),
+    );
+    budget.check(None)?;
+    let config_bytes = Arc::new(config.native_config()?.into_bytes());
     let private = Arc::new(PrivateConfig {
         original: Some(SidecarConfig::create(
             &config.state_dir,
@@ -499,48 +696,56 @@ pub fn run(config: EasyTierConfig, seconds: u64, shutdown: Arc<AtomicBool>) -> R
         sync_extend_platform_fs::PinnedProgram::open(&config.core_binary, 256 * 1024 * 1024)?,
         &config.core_blake3,
         terminal.clone(),
+        &budget,
     )?;
     let cli = Arc::new(Binary::from_program(
         sync_extend_platform_fs::PinnedProgram::open(&config.cli_binary, 256 * 1024 * 1024)?,
         &config.cli_blake3,
         terminal.clone(),
+        &budget,
     )?);
     let result = run_resources(
         config,
-        seconds,
         shutdown,
         config_bytes,
         private,
         core,
         cli,
         None,
+        budget,
     );
     if !terminal.succeeded() {
+        let errors = terminal.failure_summary();
         terminal.retain_until_process_exit();
-        return Err("original EasyTier runtime terminal failed".into());
+        return Err(errors.into());
     }
     result
 }
 
 fn run_resources(
     config: EasyTierConfig,
-    seconds: u64,
     shutdown: Arc<AtomicBool>,
     config_bytes: Arc<Vec<u8>>,
     private: Arc<PrivateConfig>,
     core: Binary,
     cli: Arc<Binary>,
     recovered_ready: Option<Arc<AtomicBool>>,
+    budget: Budget,
 ) -> Result<()> {
     let config_pin = blake3::hash(&config_bytes)
         .to_hex()
         .as_str()
         .parse::<ContentId>()?;
     {
-        let timeout = Duration::from_secs(config.command_timeout_secs);
         for (binary, program) in [(&core, "easytier-core"), (&*cli, "easytier-cli")] {
-            let checked = check_version_cancel(binary, program, timeout, Some(&shutdown));
-            if shutdown.load(Ordering::Acquire) {
+            let checked = check_version_cancel(binary, program, &budget, Some(&shutdown));
+            if checked.as_ref().err().is_some_and(|error| {
+                error
+                    .downcast_ref::<budget::Exhausted>()
+                    .is_some_and(|error| error.stopping())
+            }) && shutdown.load(Ordering::Acquire)
+                && core.terminal.succeeded()
+            {
                 return Ok(());
             }
             checked?;
@@ -561,21 +766,31 @@ fn run_resources(
         ];
         let checked = capture_cancel(
             core.command().args(&arguments).arg("--check-config"),
-            timeout,
+            &budget,
+            None,
             Some(&shutdown),
             &core.terminal,
         );
-        if shutdown.load(Ordering::Acquire) {
+        if checked.as_ref().err().is_some_and(|error| {
+            error
+                .downcast_ref::<budget::Exhausted>()
+                .is_some_and(|error| error.stopping())
+        }) && shutdown.load(Ordering::Acquire)
+            && core.terminal.succeeded()
+        {
             return Ok(());
         }
         checked?;
-        let deadline = Instant::now() + Duration::from_secs(seconds);
         let mut restart = 0;
         loop {
-            if shutdown.load(Ordering::Acquire) {
+            if !core.terminal.succeeded() {
+                return Err("original EasyTier runtime terminal failed".into());
+            }
+            if shutdown.load(Ordering::Acquire) || budget.expired() {
                 return Ok(());
             }
             private.verify_content(&config_bytes)?;
+            budget.begin_process(None)?;
             let mut command = core.command();
             command
                 .args(&arguments)
@@ -584,6 +799,7 @@ fn run_resources(
                 .stderr(Stdio::null());
             let mut child =
                 ChildScope::new(core.terminal.spawn(&mut command)?, core.terminal.clone());
+            budget.check(None)?;
             let generation = sync_extend_core_model::EntryId::random()?;
             let rpc_owner = core
                 .terminal
@@ -592,6 +808,11 @@ fn run_resources(
                     original: Some(original),
                     terminal: core.terminal.clone(),
                 });
+            if let Err(error) = &rpc_owner {
+                core.terminal
+                    .error(format!("EasyTier original RPC owner unavailable: {error}"));
+                return Err("EasyTier original RPC owner unavailable".into());
+            }
             let process_start = rpc_owner
                 .as_ref()
                 .map(|owner| owner.process_start())
@@ -615,9 +836,11 @@ fn run_resources(
                         Arc::clone(&private),
                         Arc::clone(&config_bytes),
                         observation.producer(),
+                        budget.clone(),
                     ) {
                         Ok(sampler) => Some(sampler),
                         Err(_) => {
+                            core.terminal.error("EasyTier sampler startup failed");
                             observation.producer().record(Err("sampler_unavailable"));
                             None
                         }
@@ -652,7 +875,13 @@ fn run_resources(
                 );
             }
             let exit = loop {
-                if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                if !core.terminal.succeeded() {
+                    super::shutdown::set_resources_ready(false);
+                    drop(observation);
+                    drop(sampler);
+                    return Err("original EasyTier command or terminal failed".into());
+                }
+                if shutdown.load(Ordering::Acquire) || budget.expired() {
                     super::shutdown::set_resources_ready(false);
                     drop(observation);
                     drop(sampler);
@@ -681,7 +910,12 @@ fn run_resources(
             );
             let retry_at = Instant::now() + delay.min(Duration::from_secs(3600));
             while Instant::now() < retry_at {
-                if shutdown.load(Ordering::Acquire) || Instant::now() >= deadline {
+                if !core.terminal.succeeded() {
+                    return Err(
+                        "original EasyTier child terminal failed during restart delay".into(),
+                    );
+                }
+                if shutdown.load(Ordering::Acquire) || budget.expired() {
                     return Ok(());
                 }
                 thread::sleep(Duration::from_millis(50));

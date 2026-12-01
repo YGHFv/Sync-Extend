@@ -10,7 +10,7 @@ pub(crate) struct ActiveRecoveredEasyTier<'installation> {
 }
 
 pub(crate) struct RecoveredEasyTierFailure {
-    pub(crate) error: &'static str,
+    pub(crate) error: String,
     terminal: Terminal,
 }
 
@@ -31,9 +31,10 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
     pub(crate) fn start(
         authority: InstalledEasyTierRuntime<'installation>,
     ) -> std::result::Result<Self, RecoveredEasyTierFailure> {
+        let started = Instant::now();
         let terminal = Terminal::default();
-        let failure = |error| RecoveredEasyTierFailure {
-            error,
+        let failure = |error: &'static str| RecoveredEasyTierFailure {
+            error: error.into(),
             terminal: terminal.clone(),
         };
         authority
@@ -42,6 +43,17 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
         observation::begin_recovered_generation()
             .map_err(|_| failure("installed_easytier_previous_generation_active"))?;
         let config = authority.configuration().clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let budget = Budget::new(
+            &config,
+            started,
+            Duration::from_secs(authority.seconds()),
+            Arc::clone(&cancel),
+            terminal.clone(),
+        );
+        budget
+            .check(None)
+            .map_err(|_| failure("installed_easytier_start_budget_expired"))?;
         let config_bytes = Arc::new(
             config
                 .native_config()
@@ -61,6 +73,7 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
             authority.duplicate_core().map_err(record_open)?,
             &config.core_blake3,
             terminal.clone(),
+            &budget,
         )
         .map_err(|_| failure("installed_easytier_core_pin_invalid"))?;
         let cli = Arc::new(
@@ -68,9 +81,13 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
                 authority.duplicate_cli().map_err(record_open)?,
                 &config.cli_blake3,
                 terminal.clone(),
+                &budget,
             )
             .map_err(|_| failure("installed_easytier_cli_pin_invalid"))?,
         );
+        budget
+            .check(None)
+            .map_err(|_| failure("installed_easytier_start_budget_expired"))?;
         let private = Arc::new(PrivateConfig {
             original: Some(
                 authority
@@ -82,7 +99,9 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
         authority
             .verify()
             .map_err(|_| failure("installed_easytier_authority_changed"))?;
-        let cancel = Arc::new(AtomicBool::new(false));
+        budget
+            .check(None)
+            .map_err(|_| failure("installed_easytier_start_budget_expired"))?;
         let stopping = Arc::clone(&cancel);
         let ready = Arc::new(AtomicBool::new(false));
         let reported = Arc::clone(&ready);
@@ -92,21 +111,25 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
                 .saturating_mul(3)
                 .saturating_add(5),
         );
-        let seconds = authority.seconds();
+        let failed_worker = terminal.clone();
         let worker = thread::Builder::new()
             .name("syncd-recovered-easytier".into())
             .spawn(move || {
                 run_resources(
                     config,
-                    seconds,
                     stopping,
                     config_bytes,
                     private,
                     core,
                     cli,
                     Some(reported),
+                    budget,
                 )
-                .map_err(|error| error.to_string())
+                .map_err(|error| {
+                    let error = error.to_string();
+                    failed_worker.error(error.clone());
+                    error
+                })
             })
             .map_err(|_| failure("installed_easytier_worker_failed"))?;
         let active = Self {
@@ -115,7 +138,7 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
             worker: Some(worker),
             terminal,
         };
-        let deadline = Instant::now() + start_limit;
+        let deadline = started + start_limit.min(Duration::from_secs(active.authority.seconds()));
         while !ready.load(Ordering::Acquire) {
             if active
                 .worker
@@ -127,7 +150,10 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
                 let terminal = active.terminal.clone();
                 let _ = active.close();
                 return Err(RecoveredEasyTierFailure {
-                    error: "installed_easytier_start_not_ready",
+                    error: format!(
+                        "installed_easytier_start_not_ready: {}",
+                        terminal.failure_summary()
+                    ),
                     terminal,
                 });
             }
@@ -137,7 +163,10 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
             let terminal = active.terminal.clone();
             let _ = active.close();
             return Err(RecoveredEasyTierFailure {
-                error: "installed_easytier_start_authority_changed",
+                error: format!(
+                    "installed_easytier_start_authority_changed: {}",
+                    terminal.failure_summary()
+                ),
                 terminal,
             });
         }
@@ -165,7 +194,10 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
         // The installed program and parent loans prohibit replacement while
         // running. Poll only the actual worker; explicit status/stop perform
         // the expensive complete original graph audit.
-        if self.worker.as_ref().is_none_or(thread::JoinHandle::is_finished)
+        if self
+            .worker
+            .as_ref()
+            .is_none_or(thread::JoinHandle::is_finished)
             || !self.terminal.succeeded()
         {
             return Err("original EasyTier runtime ended or terminal failed".into());
@@ -175,14 +207,23 @@ impl<'installation> ActiveRecoveredEasyTier<'installation> {
 
     pub(crate) fn close(mut self) -> std::result::Result<(), RecoveredEasyTierFailure> {
         self.cancel.store(true, Ordering::Release);
-        let completed = self
-            .worker
-            .take()
-            .is_some_and(|worker| matches!(worker.join(), Ok(Ok(()))));
+        let completed = match self.worker.take().map(|worker| worker.join()) {
+            Some(Ok(Ok(()))) => true,
+            Some(Ok(Err(_))) => false, // The worker retained the original error before returning.
+            Some(Err(_)) => {
+                self.terminal
+                    .error("original recovered EasyTier worker panicked");
+                false
+            }
+            None => false,
+        };
         clear_observations();
         if !completed || !self.terminal.succeeded() || self.authority.verify().is_err() {
             return Err(RecoveredEasyTierFailure {
-                error: "installed_easytier_terminal_failed",
+                error: format!(
+                    "installed_easytier_terminal_failed: {}",
+                    self.terminal.failure_summary()
+                ),
                 terminal: self.terminal.clone(),
             });
         }
