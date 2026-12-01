@@ -20,11 +20,21 @@ const fields = {};
   "recovery-state", "recovery-detail", "recovery-summary", "recovery-guide",
   "restore-space", "restore-snapshot", "restore-selection", "restore-paths", "restore-prefix", "restore-extra-policy",
   "restore-occupied-policy", "restore-preview", "restore-detail", "restore-summary", "restore-results", "restore-rows",
+  "operation-state", "operation-detail",
 ].forEach((id) => { fields[id] = document.getElementById(id); });
 
 const canUseBridge = Boolean(window.ksu && typeof window.ksu.exec === "function");
 let nextRequest = 0;
 let busy = false;
+let taskBusy = false;
+let pendingBridge = null;
+const completedCallbacks = [];
+const ignoreCompletedCallback = () => {};
+const operationNames = Object.freeze({
+  status: "读取服务状态", stop: "请求停止服务", stopped: "确认服务已停止",
+  gateway: "读取网关配置", probe: "测试本机导出",
+  "preview-context": "读取历史范围", preview: "生成只读恢复预览",
+});
 let activeOwner = false;
 let ownerReady = false;
 let probeButtons = [];
@@ -79,6 +89,10 @@ function jsonUtf8ByteLength(value) {
 
 function readJson(operation, selectedExport) {
   return new Promise((resolve, reject) => {
+    if (pendingBridge) {
+      reject(new Error("The original module operation has not completed"));
+      return;
+    }
     let command;
     if (operation === "preview-context" && selectedExport !== undefined) {
       if (restoreId(selectedExport, 32)) command = `${commands["preview-context"]} '${selectedExport}'`;
@@ -96,29 +110,61 @@ function readJson(operation, selectedExport) {
       return;
     }
     const callback = `syncExtendResult_${Date.now()}_${nextRequest++}`;
+    const request = { callback, operation, completed: false, timedOut: false };
+    pendingBridge = request;
+    setStatus("operation", "执行中", `${operationNames[operation]}。等待本次原始模块调用返回。`);
+    updateBusy();
     function finish() {
       clearTimeout(timeout);
-      delete window[callback];
+      request.completed = true;
+      if (pendingBridge === request) pendingBridge = null;
+      // A bounded set of empty callbacks absorbs duplicate native delivery
+      // without retaining responses, requests or completed Promise closures.
+      window[callback] = ignoreCompletedCallback;
+      completedCallbacks.push(callback);
+      if (completedCallbacks.length > 8) delete window[completedCallbacks.shift()];
+      updateBusy();
+    }
+    function clearUncertainObservation() {
+      activeOwner = false;
+      ownerReady = false;
+      currentOwnerPid = null;
+      hideConfirmation();
+      clearRuntime("模块调用尚未返回；旧运行摘要与恢复选择已清除。");
+      clearExportTests("原调用尚未完成");
+      showGatewayAvailability();
     }
     const timeout = setTimeout(() => {
-      finish();
+      if (request.completed || pendingBridge !== request) return;
+      request.timedOut = true;
+      clearUncertainObservation();
+      setStatus("operation", "等待原调用", `${operationNames[operation]}已超出界面等待时间。原调用仍未确认结束；操作保持锁定。` , "warn");
+      updateBusy();
       reject(new Error("Module operation timed out"));
     }, 8000);
     window[callback] = (code, output) => {
+      if (request.completed || pendingBridge !== request) return;
       finish();
+      if (request.timedOut) {
+        setStatus("operation", "原调用已返回", "已收到超时调用的结束回调。旧结果未用于更新服务或恢复状态，请刷新后继续。", "warn");
+        return;
+      }
       const responseLimit = operation === "preview" || operation === "preview-context" ? 262144 :
         (operation === "gateway" ? 65536 : 16384);
       if (code !== 0 || typeof output !== "string") {
+        setStatus("operation", "调用未通过", "模块返回错误；服务与原生资源状态仍需按对应结果核对。", "warn");
         reject(new Error("Module operation refused"));
         return;
       }
       let outputBytes;
       try { outputBytes = utf8ByteLength(output); }
       catch (error) {
+        setStatus("operation", "调用未通过", "模块返回的文本编码无法核验。", "warn");
         reject(new Error("Module operation refused"));
         return;
       }
       if (output.length > responseLimit || outputBytes > responseLimit) {
+        setStatus("operation", "调用未通过", "模块返回超过本次显示预算；结果未采用。", "warn");
         reject(new Error("Module operation refused"));
         return;
       }
@@ -136,16 +182,24 @@ function readJson(operation, selectedExport) {
             value.output_bytes_including_lf !== outputBytes)) {
           throw new Error("Preview wire response differs");
         }
+        setStatus("operation", "回调已完成", "已收到本次模块调用回调；实际服务状态以对应鉴权与资源核验为准。");
         resolve(value);
       } catch (error) {
+        setStatus("operation", "调用未通过", "模块返回格式或协议预算无法核验；结果未采用。", "warn");
         reject(error);
       }
     };
     try {
       window.ksu.exec(command, "{}", callback);
     } catch (error) {
-      finish();
-      reject(error);
+      if (!request.completed) {
+        // A bridge exception does not prove that native execution never began.
+        // Keep this exact callback until the original delivery arrives.
+        request.timedOut = true;
+        clearUncertainObservation();
+        setStatus("operation", "调用状态未知", "模块桥接抛出错误，尚无法确认原调用是否启动或结束。等待同一回调返回后刷新。", "warn");
+        reject(error);
+      }
     }
   });
 }
@@ -158,7 +212,12 @@ function setStatus(category, label, detail, tone = "neutral") {
 }
 
 function setBusy(value) {
-  busy = value;
+  taskBusy = value;
+  updateBusy();
+}
+
+function updateBusy() {
+  busy = taskBusy || pendingBridge !== null;
   fields.refresh.disabled = busy || !canUseBridge;
   fields["verify-stop"].disabled = busy || !canUseBridge;
   fields["ask-stop"].disabled = busy || !activeOwner || !canUseBridge;
@@ -1243,5 +1302,6 @@ if (canUseBridge) {
   setBusy(false);
   setStatus("service", "未连接模块", "请在 KernelSU 管理器中打开此页面。", "warn");
   setStatus("gateway", "未连接模块", "网关配置由 KernelSU 模块提供。");
+  setStatus("operation", "未连接模块", "请在 KernelSU 管理器中打开后执行本机调用。");
   clearRuntime("请在 KernelSU 管理器中连接当前模块后读取。");
 }

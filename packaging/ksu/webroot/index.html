@@ -16,6 +16,14 @@
       <p>查看本机工作区、存储保护和 WebDAV 连接状态。</p>
     </header>
 
+    <section class="panel" aria-labelledby="operation-title">
+      <div class="panel-title">
+        <h2 id="operation-title">当前模块调用</h2>
+        <span id="operation-state" class="pill" data-tone="neutral">尚未调用</span>
+      </div>
+      <p id="operation-detail" class="detail" role="status">每次仅执行一个模块调用；界面超时后继续等待原回调，不重复启动操作。</p>
+    </section>
+
     <section class="panel" aria-labelledby="service-title">
       <div class="panel-title">
         <h2 id="service-title">后台服务</h2>
