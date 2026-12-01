@@ -337,7 +337,7 @@ pub(super) fn configure_inspection(
 }
 
 impl NodeInspectionBounds {
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn configure_planning_connection(self, connection: &mut Connection) -> Result<()> {
         configure_inspection(connection, self)?;
         connection.busy_timeout(Duration::ZERO)?;

@@ -59,6 +59,27 @@ impl OriginalStorageControlBudget {
             }),
         })
     }
+    /// The already validated node policy permits its existing 250M ceiling.
+    /// Public storage-control construction retains its independent 100M limit.
+    pub(crate) fn for_node_inspection(
+        deadline: Instant,
+        bounds: crate::NodeInspectionBounds,
+    ) -> Result<Self> {
+        bounds.validate()?;
+        let deadline = cap(deadline);
+        if Instant::now() >= deadline {
+            return Err(JournalError::Invariant(
+                "bounded original node planning deadline required",
+            ));
+        }
+        Ok(Self {
+            budget: Rc::new(WorkBudget {
+                deadline,
+                remaining: Cell::new(bounds.max_vm_instructions),
+                exhausted: Cell::new(false),
+            }),
+        })
+    }
     pub fn check(&self) -> Result<()> {
         if self.budget.exhausted.get()
             || self.budget.remaining.get() < 1_000

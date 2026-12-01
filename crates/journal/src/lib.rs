@@ -33,6 +33,9 @@ pub enum JournalError {
     #[cfg(target_os = "linux")]
     #[error("{0}")]
     SharedOriginal(#[source] std::sync::Arc<JournalError>),
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    OriginalUnixPlannerClose(#[source] Box<OriginalUnixPlannerCloseFailure>),
     #[error("journal filesystem error: {0}")]
     Io(#[from] std::io::Error),
     #[error("journal database error: {0}")]
@@ -87,7 +90,7 @@ pub use fresh_native_wal::{FreshNativeWalConnection, FreshNativeWalOpenFailure, 
 #[cfg(target_os = "linux")]
 mod unix_original_journal;
 #[cfg(target_os = "linux")]
-pub use unix_original_journal::{OriginalUnixJournalObservation, OriginalUnixRestoredJournal, OriginalUnixRestoredJournalFailure, PreparedOriginalUnixLocalCommit};
+pub use unix_original_journal::{OriginalUnixJournalObservation, OriginalUnixPlannerCloseFailure, OriginalUnixRestoredJournal, OriginalUnixRestoredJournalFailure, PreparedOriginalUnixLocalCommit};
 
 /// Pure-memory initialization accounting, not a writer or native certificate.
 #[cfg(target_os = "linux")]

@@ -15,7 +15,10 @@ use sync_extend_platform_fs::{
     ClosedUnixOriginalResources, FreshUnixNativeSqliteIo, FreshUnixNativeSqliteIoFailure,
 };
 mod local_commit;
+mod planner;
+mod planner_close;
 pub use local_commit::PreparedOriginalUnixLocalCommit;
+pub use planner_close::OriginalUnixPlannerCloseFailure;
 
 fn push_journal_error(
     first: &mut Option<JournalError>,
@@ -79,12 +82,9 @@ impl<'a> OriginalInspectionCall<'a> {
         let setup = call.connection.progress_handler(
             1000,
             Some(move || {
-                if remaining < 1000 || started.elapsed() >= duration {
-                    true
-                } else {
-                    remaining -= 1000;
-                    false
-                }
+                let scoped = crate::backup_image::inspection_deadline::progress();
+                let local = crate::backup_image::inspection_deadline::charge_local(&mut remaining);
+                scoped || local || started.elapsed() >= duration
             }),
         );
         match setup {
@@ -99,7 +99,9 @@ impl<'a> OriginalInspectionCall<'a> {
         self.finished = true;
         let clear = self.connection.progress_handler(0, None::<fn() -> bool>);
         self.cleared = clear.is_ok();
-        let deadline = if self.started.elapsed() >= self.duration {
+        let deadline = if self.started.elapsed() >= self.duration
+            || crate::backup_image::inspection_deadline::expired()
+        {
             Err(JournalError::Invariant("original Unix inspection deadline completed late"))
         } else { Ok(()) };
         finish_journal_result(result, [clear.map_err(JournalError::from), deadline])

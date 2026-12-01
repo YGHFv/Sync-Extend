@@ -4,7 +4,7 @@ use super::*;
 use sync_extend_core_model::{ContentId, Manifest, Operation, SnapshotId};
 use sync_extend_platform_fs::{OriginalUnixSqliteSessionBinding, SealedUnixNativeFile};
 
-const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
+pub(super) const MAX_INPUT_BYTES: u64 = 32 * 1024 * 1024;
 
 pub struct PreparedOriginalUnixLocalCommit {
     binding: OriginalUnixSqliteSessionBinding,
@@ -15,6 +15,7 @@ pub struct PreparedOriginalUnixLocalCommit {
     operations: Vec<Operation>,
     timestamp: u64,
     intent: Vec<u8>,
+    prediction: planner::PredictedLocalCommit,
 }
 impl PreparedOriginalUnixLocalCommit {
     pub fn durable_intent_bytes(&self) -> &[u8] {
@@ -32,7 +33,7 @@ pub(super) fn rows_digest(rows: &[JournalStoredRow]) -> ContentId {
     ContentId::from_hasher(&hash)
 }
 
-fn mutable_table(table: &str) -> bool {
+pub(super) fn mutable_table(table: &str) -> bool {
     matches!(
         table,
         "operations"
@@ -108,13 +109,13 @@ fn set_trusted_schema(journal: &mut Journal, enabled: bool) -> Result<()> {
     finish_journal_result(authorizer.map_err(JournalError::from), [update.map_err(JournalError::from), observed])
 }
 
-struct LocalCall<'a> {
-    journal: &'a mut Journal,
+pub(super) struct LocalCall<'a> {
+    pub(super) journal: &'a mut Journal,
     scope: Option<crate::original_observation_budget::OriginalObservationScope>,
     finished: bool,
 }
 impl<'a> LocalCall<'a> {
-    fn begin(journal: &'a mut Journal, bounds: NodeInspectionBounds) -> Result<Self> {
+    pub(super) fn begin(journal: &'a mut Journal, bounds: NodeInspectionBounds) -> Result<Self> {
         let budget = crate::original_observation_budget::OriginalObservationBudget::new(bounds);
         let scope = budget.begin()?;
         let mut call = Self { journal, scope: Some(scope), finished: false };
@@ -151,7 +152,7 @@ impl<'a> LocalCall<'a> {
         vec![rollback, schema, authorizer, progress, bounded]
     }
 
-    fn finish<T>(mut self, result: Result<T>) -> Result<T> {
+    pub(super) fn finish<T>(mut self, result: Result<T>) -> Result<T> {
         // An explicit terminal attempt is one-shot even when cleanup fails.
         // Its complete typed result must not be replayed/discarded by Drop.
         self.finished = true;
@@ -175,7 +176,8 @@ impl Drop for LocalCall<'_> {
 
 impl OriginalUnixRestoredJournal<'_> {
     /// Prepare complete immutable inputs while the actual target's prior rows
-    /// are still exactly audited. No SQL write or filesystem creator occurs.
+    /// are still exactly audited. Only the actual Backup memory copy is written;
+    /// no original SQL write or filesystem creator occurs.
     pub fn prepare_local_commit(
         &mut self,
         expected_root: Option<&SnapshotId>,
@@ -184,9 +186,15 @@ impl OriginalUnixRestoredJournal<'_> {
         timestamp: u64,
     ) -> Result<PreparedOriginalUnixLocalCommit> {
         let started = Instant::now();
-        self.verify()?;
+        if self.poisoned {
+            return Err(JournalError::Invariant("original Unix Journal failed mutation retained"));
+        }
         self.poisoned = true;
         let result = (|| -> Result<PreparedOriginalUnixLocalCommit> {
+        let budget = planner::planning_budget(started, self.bounds)?;
+        let mut charge = planner::PlannerCharge::new(self.bounds)?;
+        let mut memory = planner_close::PlannerMemory::open()?;
+        let planned = budget.with_scope(|| -> Result<_> {
         crate::sql_integer(timestamp)?;
         manifest.validate()?;
         if self.next_local_turn >= 4096
@@ -205,6 +213,17 @@ impl OriginalUnixRestoredJournal<'_> {
             &(expected_root, manifest, operations, timestamp),
             MAX_INPUT_BYTES,
         )?;
+        charge.input(bytes)?;
+        let prediction = self.plan_local_commit(
+            &mut memory, expected_root, manifest, operations, timestamp,
+            &mut charge, &budget,
+        )?;
+        budget.check()?;
+        Ok((prediction, input, bytes))
+        });
+        // A depleted work scope cannot suppress actual memory cleanup. This
+        // terminal precedes binding, input clones, and publishing preparation.
+        let (prediction, input, bytes) = memory.finish(planned)?;
         let loan = self
             .io
             .as_ref()
@@ -240,12 +259,9 @@ impl OriginalUnixRestoredJournal<'_> {
             operations: operations.to_vec(),
             timestamp,
             intent,
+            prediction,
         };
-        if started.elapsed() >= self.bounds.max_query_time {
-            return Err(JournalError::Invariant(
-                "original Unix local preparation completed late",
-            ));
-        }
+        budget.check()?;
         Ok(prepared)
         })();
         if result.is_ok() { self.poisoned = false; }
@@ -290,6 +306,14 @@ impl OriginalUnixRestoredJournal<'_> {
         );
         let root = call.finish(committed)?;
         let actual = self.audit_rows()?;
+        if root != prepared.prediction.root
+            || actual != prepared.prediction.rows
+            || rows_digest(&actual) != prepared.prediction.digest
+        {
+            return Err(JournalError::Invariant(
+                "actual original ordinary commit differs from complete planning prediction",
+            ));
+        }
         // Full provenance audit above covers every row. Additionally require
         // byte-for-byte preservation of every family outside the fixed live
         // commit set, including all original source/hold/fresh-writer records.
