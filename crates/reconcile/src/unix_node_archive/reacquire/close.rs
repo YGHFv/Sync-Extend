@@ -103,14 +103,14 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             let file = self
                 .root(true)
                 .create_file(&name, completion_frames::MAX_FRAME_BYTES as u64)
-                .map_err(|f| {
-                    let e = io(&f.error);
+                .map_err(|mut f| {
+                    let e = share_native_io(&mut f.error);
                     self.create_failures.push(f);
                     e
                 })?;
             self.frame = Some(
                 OriginalUnixCloseFrames::begin(file, &first, maximum).map_err(|mut f| {
-                    let e = io(&f.error);
+                    let e = share_native_io(&mut f.error);
                     if let Some(v) = f.original.take() {
                         self.creations.push(v);
                     }
@@ -138,8 +138,9 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         let closed = match runtime.finish() {
             Ok(v) => v,
             Err(f) => {
+                let (error, f) = f.into_error_pair();
                 return Err(UnixGenerationReacquireFailure {
-                    error: ReconcileError::Invariant("Unix next generation runtime close failed"),
+                    error: ReconcileError::Io(error),
                     original: Some(self),
                     original_close: Some(f),
                 })
@@ -168,13 +169,30 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 digest,
                 generation: record.generation,
             }),
-            (appended, finished) => Err(UnixGenerationReacquireFailure {
-                error: appended.err().unwrap_or(ReconcileError::Invariant(
-                    "Unix next generation creator close failed",
-                )),
-                original: Some(self),
-                original_close: finished.err(),
-            }),
+            (Err(mut error), Ok(resources)) => {
+                keep_closed_prefix(&mut error, resources);
+                Err(UnixGenerationReacquireFailure {
+                    error,
+                    original: Some(self),
+                    original_close: None,
+                })
+            }
+            (Ok(_), Err(failure)) => {
+                let (error, failure) = failure.into_error_pair();
+                Err(UnixGenerationReacquireFailure {
+                    error: ReconcileError::Io(error),
+                    original: Some(self),
+                    original_close: Some(failure),
+                })
+            }
+            (Err(mut error), Err(failure)) => {
+                let failure = keep_close_error(&mut error, failure);
+                Err(UnixGenerationReacquireFailure {
+                    error,
+                    original: Some(self),
+                    original_close: Some(failure),
+                })
+            }
         }
     }
 }

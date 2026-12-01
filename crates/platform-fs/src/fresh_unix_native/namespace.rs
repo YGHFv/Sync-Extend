@@ -1,7 +1,7 @@
 //! A live kernel namespace handle; numeric observations cannot construct it.
 use super::super::{
-    current_uid, observe_fd, refuse, ClosedUnixOriginalResources, UnixOriginalCloseAttempt,
-    UnixOriginalResourceCloseFailure, UnixProtectedArtifactKey,
+    current_uid, observe_fd, refuse, ClosedUnixOriginalResources, UnixIoErrorChain,
+    UnixOriginalCloseAttempt, UnixOriginalResourceCloseFailure, UnixProtectedArtifactKey,
 };
 use std::{
     cell::Cell,
@@ -75,6 +75,9 @@ pub struct OriginalUnixNamespace {
 
 pub struct OriginalUnixNamespaceCloseFailure {
     pub error: io::Error,
+    pub later_errors: Vec<io::Error>,
+    // Only successful closes not already owned by original_close belong here.
+    actual_closed_descriptors: usize,
     original: Option<Rc<NamespaceState>>,
     pub original_close: Option<UnixOriginalResourceCloseFailure>,
 }
@@ -83,6 +86,9 @@ impl std::fmt::Debug for OriginalUnixNamespaceCloseFailure {
     fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         out.debug_struct("OriginalUnixNamespaceCloseFailure")
             .field("error", &self.error)
+            .field("later_errors", &self.later_errors)
+            .field("actual_closed_descriptors", &self.actual_closed_descriptors())
+            .field("uncertain_close_attempts", &self.uncertain_close_attempts())
             .field("original_retained", &self.original.is_some())
             .field("original_close_uncertain", &self.original_close.is_some())
             .finish()
@@ -93,7 +99,112 @@ impl OriginalUnixNamespaceCloseFailure {
     pub fn retains_original_namespace(&self) -> bool {
         self.original.is_some()
     }
+
+    pub fn later_errors(&self) -> &[io::Error] {
+        &self.later_errors
+    }
+
+    pub fn actual_closed_descriptors(&self) -> usize {
+        self.actual_closed_descriptors
+            + self
+                .original_close
+                .as_ref()
+                .map_or(0, |failure| failure.actual_closed_descriptors)
+    }
+
+    pub fn uncertain_close_attempts(&self) -> usize {
+        self.original_close
+            .as_ref()
+            .map_or(0, |failure| failure.uncertain_close_attempts)
+    }
+
+    pub fn retained_parent_scopes(&self) -> usize {
+        self.original_close
+            .as_ref()
+            .map_or(0, UnixOriginalResourceCloseFailure::retained_parent_scopes)
+    }
+
+    // This type has Drop. Replace a consumed slot only until both shared views
+    // of its actual error are installed; the replacement never becomes a report.
+    fn share_error(error: &mut io::Error) -> io::Error {
+        let first = std::mem::replace(error, refuse("consumed namespace close error slot"));
+        let (reported, retained) = UnixOriginalCloseAttempt::share_error(first);
+        *error = retained;
+        reported
+    }
+
+    fn from_close_failure(mut failure: UnixOriginalResourceCloseFailure) -> Self {
+        let error = Self::share_error(&mut failure.error);
+        let later_errors = failure
+            .later_errors
+            .iter_mut()
+            .map(Self::share_error)
+            .collect();
+        Self {
+            error,
+            later_errors,
+            actual_closed_descriptors: 0,
+            original: None,
+            original_close: Some(failure),
+        }
+    }
+
+    /// The returned chain and retained failure share the same actual errors.
+    /// Inspect the chain with UnixOriginalCloseAttempt::error_chain; its counts
+    /// are a snapshot of these getters, not additional successful closes.
+    pub fn into_error_pair(mut self) -> (io::Error, Self) {
+        let first = Self::share_error(&mut self.error);
+        let later = self
+            .later_errors
+            .iter_mut()
+            .map(Self::share_error)
+            .collect();
+        let reported = io::Error::new(
+            first.kind(),
+            UnixIoErrorChain {
+                first,
+                later,
+                actual_closed_descriptors: self.actual_closed_descriptors(),
+                uncertain_close_attempts: self.uncertain_close_attempts(),
+                retained_parent_scopes: self.retained_parent_scopes(),
+            },
+        );
+        (reported, self)
+    }
+
+    fn append_close_failure(&mut self, mut failure: UnixOriginalResourceCloseFailure) {
+        self.later_errors.push(Self::share_error(&mut failure.error));
+        self.later_errors
+            .extend(failure.later_errors.iter_mut().map(Self::share_error));
+        let mut close = UnixOriginalCloseAttempt::new();
+        if let Some(previous) = self.original_close.take() {
+            close.append_result(Err(previous));
+        }
+        close.append_result(Err(failure));
+        self.original_close = Some(
+            close
+                .finish()
+                .expect_err("namespace later close error retained"),
+        );
+    }
+
+    /// Retry only retained owners, once each in this call. The original first
+    /// error remains authoritative even after every descriptor has been closed.
     pub fn close_remaining(mut self) -> Self {
+        // Retry existing parents before adding a new failure, so newly retained
+        // parents are not attempted a second time during the same call.
+        if let Some(original) = self.original_close.take() {
+            let previous_later = original.later_errors.len();
+            let mut retried = original.close_remaining();
+            self.later_errors.extend(
+                retried
+                    .later_errors
+                    .iter_mut()
+                    .skip(previous_later)
+                    .map(Self::share_error),
+            );
+            self.original_close = Some(retried);
+        }
         if let Some(original) = self.original.take() {
             match Rc::try_unwrap(original) {
                 Ok(state) => {
@@ -102,13 +213,20 @@ impl OriginalUnixNamespaceCloseFailure {
                         close.note_error(error);
                     }
                     close.close_file(state.original);
-                    self.original_close = close.finish().err();
+                    match close.finish() {
+                        Ok(closed) => {
+                            self.actual_closed_descriptors += closed.actual_closed_descriptors();
+                        }
+                        Err(failure) => self.append_close_failure(failure),
+                    }
                 }
-                Err(original) => self.original = Some(original),
+                Err(original) => {
+                    self.original = Some(original);
+                    self.later_errors.push(refuse(
+                        "original namespace still has retained actual resource loans",
+                    ));
+                }
             }
-        }
-        if let Some(original) = self.original_close.take() {
-            self.original_close = Some(original.close_remaining());
         }
         self
     }
@@ -212,10 +330,17 @@ impl OriginalUnixNamespace {
                 close.close_file(state.original);
             }
             Err(state) => {
+                let rejection = refuse(
+                    "original namespace still has retained actual resource loans",
+                );
+                let (error, later_errors) = match first {
+                    Some(first) => (first, vec![rejection]),
+                    None => (rejection, Vec::new()),
+                };
                 return Err(OriginalUnixNamespaceCloseFailure {
-                    error: first.unwrap_or_else(|| {
-                        refuse("original namespace still has retained actual resource loans")
-                    }),
+                    error,
+                    later_errors,
+                    actual_closed_descriptors: 0,
                     original: Some(state),
                     original_close: None,
                 });
@@ -223,11 +348,7 @@ impl OriginalUnixNamespace {
         }
         close
             .finish()
-            .map_err(|failure| OriginalUnixNamespaceCloseFailure {
-                error: io::Error::new(failure.error.kind(), failure.error.to_string()),
-                original: None,
-                original_close: Some(failure),
-            })
+            .map_err(OriginalUnixNamespaceCloseFailure::from_close_failure)
     }
 }
 

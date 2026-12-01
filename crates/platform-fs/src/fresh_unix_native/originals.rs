@@ -248,18 +248,25 @@ fn acquire_child<'namespace>(
         parent.verify_original()
     })();
     if let Err(error) = opened {
+        // The opened failure stays first even when every independent cleanup
+        // succeeds. Both public layers share that same actual typed error.
+        let (error, retained_error) = UnixOriginalCloseAttempt::share_error(error);
         let mut close = UnixOriginalCloseAttempt::new();
+        close.note_error(retained_error);
         if let Some(file) = pending {
             close.close_file(file);
         }
         for directory in directories.into_iter().rev() {
             close.close_file(directory.file);
         }
+        let original_close = close
+            .finish()
+            .expect_err("child acquisition first error retained");
         return Err(AcquiredUnixChildDirectoryFailure {
             error,
             mkdir_succeeded,
             acquired: None,
-            original_close: close.finish().err(),
+            original_close: Some(original_close),
         });
     }
     let original = UnixProtectedArtifactParent {

@@ -52,8 +52,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 } else {
                     self.directories[&parent].acquire_existing_child(&name)
                 }
-                .map_err(|f| {
-                    let e = io(&f.error);
+                .map_err(|mut f| {
+                    let e = share_native_io(&mut f.error);
                     self.directory_failures.push(f);
                     e
                 })?;
@@ -180,10 +180,24 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         for slot in slots.into_iter().rev() {
             close.append_result(self.directories.remove(&slot).unwrap().end_observation());
         }
-        if let Err(failure) = close.finish() {
-            let e = io(&failure.error);
-            self.close_failures.push(failure);
-            return Err(e);
+        match close.finish() {
+            Ok(closed) => {
+                let mut completed = UnixOriginalCloseAttempt::new();
+                if let Some(previous) = self.closed_observations.take() {
+                    completed.append_result(Ok(previous));
+                }
+                completed.append_result(Ok(closed));
+                self.closed_observations = Some(
+                    completed
+                        .finish()
+                        .expect("only actual successful observation closes combined"),
+                );
+            }
+            Err(failure) => {
+                let (error, failure) = failure.into_error_pair();
+                self.close_failures.push(failure);
+                return Err(ReconcileError::Io(error));
+            }
         }
         let mut listings = BTreeMap::new();
         let mut scan = crate::scan::Scan::new();
@@ -390,8 +404,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             let slot = Slot::new(true, &["cas", "objects", &prefix]);
             let dir = self.directories[&slot.parent()]
                 .acquire_new_child(&prefix)
-                .map_err(|f| {
-                    let e = io(&f.error);
+                .map_err(|mut f| {
+                    let e = share_native_io(&mut f.error);
                     self.directory_failures.push(f);
                     e
                 })?;
@@ -451,27 +465,33 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         self.record.root = actual.root;
         self.record.rows = actual.rows;
         self.poisoned = false;
-        self.verify_manifest_membership()?;
-        self.verify()?;
-        Ok(crate::ScanResult {
-            space_id: self.archive.space().clone(),
-            snapshot_id: self.manifest.root()?,
-            entries: self.manifest.entries.len(),
-            operations: count,
-            files: self
-                .manifest
-                .entries
-                .values()
-                .filter(|e| e.kind == EntryKind::File)
-                .count(),
-            logical_bytes: self
-                .manifest
-                .entries
-                .values()
-                .filter_map(|e| e.content.as_ref())
-                .map(|c| c.length)
-                .sum(),
-            network_enabled: false,
-        })
+        let result = (|| -> Result<_> {
+            self.verify_manifest_membership()?;
+            self.verify()?;
+            Ok(crate::ScanResult {
+                space_id: self.archive.space().clone(),
+                snapshot_id: self.manifest.root()?,
+                entries: self.manifest.entries.len(),
+                operations: count,
+                files: self
+                    .manifest
+                    .entries
+                    .values()
+                    .filter(|e| e.kind == EntryKind::File)
+                    .count(),
+                logical_bytes: self
+                    .manifest
+                    .entries
+                    .values()
+                    .filter_map(|e| e.content.as_ref())
+                    .map(|c| c.length)
+                    .sum(),
+                network_enabled: false,
+            })
+        })();
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
     }
 }

@@ -35,6 +35,8 @@ pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     journal_failures: Vec<OriginalUnixRestoredJournalFailure<'namespace>>,
     io_failures: Vec<FreshUnixNativeSqliteIoFailure<'namespace>>,
     close_failures: Vec<UnixOriginalResourceCloseFailure>,
+    // One merged actual end_observation witness, consumed once at terminal.
+    closed_observations: Option<ClosedUnixOriginalResources>,
     created: BTreeMap<Slot, SealedUnixNativeFile<'namespace>>,
     creations: Vec<FreshUnixNativeFile<'namespace>>,
     create_failures: Vec<FreshUnixNativeFileFailure<'namespace>>,
@@ -105,11 +107,6 @@ impl Drop for UnixGenerationReacquireFailure<'_, '_> {
             close.retain_until_process_exit();
         }
     }
-}
-// Kept for untouched close/writes/polling children; those display consumers
-// remain explicit L3/L4 gaps. This root's consumers use typed sharing above.
-fn io(error: impl std::fmt::Display) -> ReconcileError {
-    ReconcileError::Io(std::io::Error::other(error.to_string()))
 }
 fn slot(object: &budget::Object) -> Result<Slot> {
     let data = match object.role.as_str() {
@@ -229,6 +226,7 @@ impl VerifiedNodeStateArchive {
             journal_failures: Vec::new(),
             io_failures: Vec::new(),
             close_failures: Vec::new(),
+            closed_observations: None,
             created: BTreeMap::new(),
             creations: Vec::new(),
             create_failures: Vec::new(),
@@ -596,9 +594,16 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             + self.io_failures.iter().map(FreshUnixNativeSqliteIoFailure::actual_closed_descriptors).sum::<usize>()
             + self.close_failures.iter().map(|c| c.actual_closed_descriptors).sum::<usize>()
             + self.directory_failures.iter().filter_map(|f| f.original_close.as_ref()).map(|c| c.actual_closed_descriptors).sum::<usize>()
+            + self
+                .closed_observations
+                .as_ref()
+                .map_or(0, ClosedUnixOriginalResources::actual_closed_descriptors)
     }
 
     fn close_resources(&mut self, close: &mut UnixOriginalCloseAttempt) {
+        if let Some(closed) = self.closed_observations.take() {
+            close.append_result(Ok(closed));
+        }
         let previous_journal = std::mem::take(&mut self.journal_failures);
         let previous_io = std::mem::take(&mut self.io_failures);
         for failure in std::mem::take(&mut self.close_failures) {
@@ -740,5 +745,7 @@ impl Drop for ReacquiredOriginalUnixNode<'_, '_> {
         all!(creations);
         all!(create_failures);
         all!(directory_failures);
+        // closed_observations holds only a completed witness. Dropping it owns
+        // no live descriptor and never replays an observation close.
     }
 }

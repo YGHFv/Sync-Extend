@@ -17,8 +17,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 ))?
                 .create_file(slot.name(), (bytes.len() as u64).max(1))
         };
-        let created = result.map_err(|failure| {
-            let error = io(&failure.error);
+        let created = result.map_err(|mut failure| {
+            let error = share_native_io(&mut failure.error);
             self.create_failures.push(failure);
             error
         })?;
@@ -31,7 +31,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         let sealed = created
             .seal_projected_metadata(&[bytes], None)
             .map_err(|mut f| {
-                let error = io(&f.error);
+                let error = share_native_io(&mut f.error);
                 if let Some(file) = f.original.take() {
                     self.creations.push(file);
                 }
@@ -168,8 +168,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                     "original CAS objects parent absent",
                 ))?
                 .acquire_new_child(&prefix)
-                .map_err(|f| {
-                    let e = io(&f.error);
+                .map_err(|mut f| {
+                    let e = share_native_io(&mut f.error);
                     self.directory_failures.push(f);
                     e
                 })?;
@@ -268,7 +268,10 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         self.record.root = observed.root;
         self.record.rows = observed.rows;
         self.poisoned = false;
-        self.verify()?;
-        Ok(root)
+        let result = self.verify().map(|()| root);
+        if result.is_err() {
+            self.poisoned = true;
+        }
+        result
     }
 }

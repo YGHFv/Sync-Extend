@@ -169,7 +169,7 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
                 match OriginalUnixCloseFrames::begin(creator, &first, maximum) {
                     Ok(frames) => frames,
                     Err(mut failure) => {
-                        let error = io_error(&failure.error);
+                        let error = share_native_io(&mut failure.error);
                         if let Some(original) = failure.original.take() {
                             self.pending.push(original);
                         }
@@ -200,8 +200,9 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
         let closed = match runtime.finish() {
             Ok(closed) => closed,
             Err(original_close) => {
+                let (error, original_close) = original_close.into_error_pair();
                 return Err(OriginalUnixRestoreFailure {
-                    error: ReconcileError::Invariant("Unix generation runtime close failed"),
+                    error: ReconcileError::Io(error),
                     original: Some(self),
                     original_close: Some(original_close),
                 })
@@ -221,29 +222,37 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
                 .append_terminal_and_sync(&terminal)?;
             Ok(ContentId::hash(&bytes))
         })();
-        let digest = match append {
-            Ok(digest) => digest,
-            Err(error) => {
-                self.close_resources(&mut completed);
-                return Err(OriginalUnixRestoreFailure {
-                    error,
-                    original: Some(self),
-                    original_close: completed.finish().err(),
-                });
-            }
-        };
         self.close_resources(&mut completed);
-        match completed.finish() {
-            Ok(resources) => Ok(ClosedOriginalUnixRestore {
+        match (append, completed.finish()) {
+            (Ok(digest), Ok(resources)) => Ok(ClosedOriginalUnixRestore {
                 resources,
                 archive_digest: self.plan.archive.digest().clone(),
                 generation: Some((self.plan.data.join(NAME), digest)),
             }),
-            Err(original_close) => Err(OriginalUnixRestoreFailure {
-                error: ReconcileError::Invariant("Unix generation record creator close failed"),
-                original: Some(self),
-                original_close: Some(original_close),
-            }),
+            (Err(mut error), Ok(resources)) => {
+                keep_closed_prefix(&mut error, resources);
+                Err(OriginalUnixRestoreFailure {
+                    error,
+                    original: Some(self),
+                    original_close: None,
+                })
+            }
+            (Ok(_), Err(original_close)) => {
+                let (error, original_close) = original_close.into_error_pair();
+                Err(OriginalUnixRestoreFailure {
+                    error: ReconcileError::Io(error),
+                    original: Some(self),
+                    original_close: Some(original_close),
+                })
+            }
+            (Err(mut error), Err(original_close)) => {
+                let original_close = keep_close_error(&mut error, original_close);
+                Err(OriginalUnixRestoreFailure {
+                    error,
+                    original: Some(self),
+                    original_close: Some(original_close),
+                })
+            }
         }
     }
 }
