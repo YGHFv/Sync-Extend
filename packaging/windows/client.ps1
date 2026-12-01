@@ -387,7 +387,7 @@ $restoreWorkerTimer.Add_Tick({
         # EndInvoke waits this exact original invocation and surfaces its failure.
         $output = $currentWorker.Instance.EndInvoke($currentWorker.Handle)
         if ($currentWorker.Instance.HadErrors -or $output.Count -ne 1) { throw 'The original client helper did not return one verified result.' }
-        $result = $output[0].PSObject.BaseObject
+        $result = $output[0]
     } catch { $failure = $_.Exception.Message }
     finally {
         $currentWorker.Instance.Dispose()

@@ -49,6 +49,9 @@ function New-SyncExtendProtectedOwner {
         Native = $null; Identity = $null; FrameTask = $null; DrainTask = $null; WriteTask = $null
         Pending = $null; Startup = $null; LastState = $null; EndOfStream = $false
         ProtocolFailure = $false; Terminal = $false; ExitReceipt = $null; FrameCount = 0
+        OriginalProcessHandle = $null; OsWaited = $false; ExitCode = $null
+        StdoutDisposed = $false; ProcessDisposed = $false
+        InitializationFailure = $null; TerminalErrors = [Collections.Generic.List[string]]::new()
         Input = @{
             Image = $imagePath
             ImageSha256 = (Get-FileHash -LiteralPath $imagePath -Algorithm SHA256).Hash
@@ -58,12 +61,14 @@ function New-SyncExtendProtectedOwner {
             MappingSha256 = (Get-FileHash -LiteralPath $mappingPath -Algorithm SHA256).Hash
         }
     }
+    if($script:syncExtendWorkerCustody){$script:syncExtendWorkerCustody.Owner=$owner}
     try {
         $owner.Native = [SyncExtend.Windows.OwnerProcess]::Start($imagePath, [string[]]@(
             'protected-deployment', '--descriptor', $descriptorPath,
             'install', '--mapping', $mappingPath, '--wait-for-run'))
         $owner.FrameTask = $owner.Native.Stdout.ReadNextAsync()
         $original = $owner.Native.Original
+        $owner.OriginalProcessHandle = $owner.Native.OriginalProcessHandle
         $null = $original.Handle
         $observedImage = $original.MainModule.FileName
         $owner.Identity = @{
@@ -76,6 +81,8 @@ function New-SyncExtendProtectedOwner {
         }
         return $owner
     } catch {
+        if(!$owner.FirstFailure){$owner.FirstFailure=$_}
+        $_.Exception.Data['SyncExtendOriginalProtectedOwner']=$owner
         if (!$owner.Native) {
             $failure = $_.Exception
             while ($failure -and !$owner.Native) {
@@ -83,14 +90,21 @@ function New-SyncExtendProtectedOwner {
                 $failure = $failure.InnerException
             }
         }
-        if (!$owner.Native) { throw }
-        # EOF asks this original owner to finish and close its own resources.
-        # A failed observation never authorizes a replacement owner or path
-        # cleanup, and an unfinished original remains reachable.
-        try { $owner.Native.CloseInput() } catch { }
+        if (!$owner.Native) { $owner.Terminal=$true; throw }
+        # Keep the exact original Process, SafeHandle, pipe references and
+        # whatever drain tasks were acquired before initialization failed.
+        $owner.OriginalProcessHandle = $owner.Native.OriginalProcessHandle
+        $owner.InitializationFailure = $owner.Native.InitializationFailure
         $owner.ProtocolFailure = $true
+        $owner.TerminalErrors.Add('Original owner channel initialization failed.')
+        try { $owner.Native.CloseInput() } catch { $owner.TerminalErrors.Add('Original owner stdin close failed.') }
         if ($owner.Native.FailedStartStdout) { $owner.DrainTask = $owner.Native.FailedStartStdout }
-        elseif ($owner.Native.Stdout) { $owner.DrainTask = $owner.Native.Stdout.DrainAsync() }
+        elseif ($owner.Native.Stdout) {
+            try { $owner.DrainTask = $owner.Native.Stdout.DrainAsync() }
+            catch { $owner.TerminalErrors.Add('Original owner stdout drain could not start.') }
+        }
+        if ($owner.Native.FailedStartStdoutFailure) { $owner.TerminalErrors.Add('Original owner stdout drain could not start.') }
+        if ($owner.Native.FailedStartStderrFailure) { $owner.TerminalErrors.Add('Original owner stderr drain could not start.') }
         if (!$script:syncExtendUnclosedProtectedOwners) {
             $script:syncExtendUnclosedProtectedOwners = [Collections.Generic.List[object]]::new()
         }
@@ -238,6 +252,21 @@ function Close-SyncExtendProtectedOwnerInput($Owner) {
     if (!$Owner.Terminal) { $Owner.Native.CloseInput() }
 }
 
+function Add-SyncExtendProtectedOwnerFailure($Owner, $Failure, [string]$Stage) {
+    if (!$Failure) { return }
+    if (!$Owner.FirstTerminalFailure) { $Owner.FirstTerminalFailure = $Failure }
+    if (!$Owner.TerminalFailures) { $Owner.TerminalFailures = [Collections.Generic.List[object]]::new() }
+    if (!$Owner.ObservedTerminalFailures) { $Owner.ObservedTerminalFailures = @{} }
+    if (!$Owner.ObservedTerminalFailures[$Stage]) {
+        $Owner.TerminalFailures.Add($Failure)
+        $Owner.ObservedTerminalFailures[$Stage] = $true
+    }
+    $Owner.ProtocolFailure = $true
+    if (!$Owner.TerminalErrors) { $Owner.TerminalErrors = [Collections.Generic.List[string]]::new() }
+    $message = 'Original ' + $Stage + ' failed.'
+    if (!$Owner.TerminalErrors.Contains($message)) { $Owner.TerminalErrors.Add($message) }
+}
+
 function Complete-SyncExtendProtectedOwner($Owner) {
     Assert-SyncExtendProtectedOwnerObject $Owner
     if ($Owner.Terminal) { return $Owner.ExitReceipt }
@@ -256,10 +285,15 @@ function Complete-SyncExtendProtectedOwner($Owner) {
             $message = 'Original ' + $entry[0] + ' task failed.'
             if (!$Owner.TerminalErrors.Contains($message)) { $Owner.TerminalErrors.Add($message) }
             try { $null = $task.GetAwaiter().GetResult() }
-            catch { if (!$Owner.FirstTerminalFailure) { $Owner.FirstTerminalFailure = $_ } }
+            catch { Add-SyncExtendProtectedOwnerFailure $Owner $_ ($entry[0] + ' task') }
         }
     }
-    if (!$original.WaitForExit(0)) { return }
+    if (!$Owner.OsWaited) {
+        if (!$original.WaitForExit(0)) { return }
+        $Owner.ExitCode = $original.ExitCode
+        if (!$Owner.OriginalProcessHandle) { $Owner.OriginalProcessHandle = $Owner.Native.OriginalProcessHandle }
+        $Owner.OsWaited = $true
+    }
     if ($faulted) { return }
     if (!$Owner.Native.Stdout -or !$Owner.Native.Stderr) { return }
     if ($Owner.DrainTask) {
@@ -279,18 +313,29 @@ function Complete-SyncExtendProtectedOwner($Owner) {
     if (!$Owner.Native.Stdout.Capture -or !$Owner.Native.Stderr.IsCompleted) { return }
     $stdout = $Owner.Native.Stdout.Capture
     $stderr = $Owner.Native.Stderr.GetAwaiter().GetResult()
+    if (!$Owner.StdoutDisposed) {
+        try { $Owner.Native.Stdout.Dispose(); $Owner.StdoutDisposed = $true }
+        catch { Add-SyncExtendProtectedOwnerFailure $Owner $_ 'stdout disposal'; return }
+    }
+    if (!$Owner.ProcessDisposed) {
+        try { $original.Dispose() }
+        catch { Add-SyncExtendProtectedOwnerFailure $Owner $_ 'Process disposal' }
+        if (!$Owner.OriginalProcessHandle -or !$Owner.OriginalProcessHandle.IsClosed) { return }
+        $Owner.ProcessDisposed = $true
+    }
     $Owner.ExitReceipt = @{
         original_identity = $Owner.Identity; actual_original_process_wait = $true
-        actual_original_exit_code = $original.ExitCode
+        actual_original_exit_code = $Owner.ExitCode
         original_stdout_EOF_consumed = $true; original_stderr_task_consumed = $true
+        original_process_safehandle_closed = [bool]$Owner.OriginalProcessHandle.IsClosed
+        original_stdout_capture_verified = $true; original_stderr_capture_verified = $true
+        terminal_errors = @($Owner.TerminalErrors)
         stdout_bytes = $stdout.Bytes; stdout_sha256 = $stdout.Sha256
         stderr_bytes = $stderr.Bytes; stderr_sha256 = $stderr.Sha256
         installed_binding = $(if ($Owner.Startup) {
             @{bundle_sha256=$Owner.Startup.bundle_sha256;mapping_sha256=$Owner.Startup.mapping_sha256}
         } else { $null })
     }
-    $Owner.Native.Stdout.Dispose()
-    $original.Dispose()
     $Owner.Terminal = $true
     return $Owner.ExitReceipt
 }

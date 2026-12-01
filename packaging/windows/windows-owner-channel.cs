@@ -5,6 +5,7 @@ using System.Security.Cryptography;
 using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32.SafeHandles;
 
 namespace SyncExtend.Windows
 {
@@ -22,8 +23,25 @@ namespace SyncExtend.Windows
         public OwnerChannel Stdout { get; private set; }
         public Task<OwnerCapture> Stderr { get; private set; }
         public Task<OwnerCapture> FailedStartStdout { get; private set; }
+        public SafeProcessHandle OriginalProcessHandle { get; private set; }
+        public Exception InitializationFailure { get; private set; }
+        public Exception FailedStartInputFailure { get; private set; }
+        public Exception FailedStartStdoutFailure { get; private set; }
+        public Exception FailedStartStderrFailure { get; private set; }
+        private StreamWriter originalInput;
+        private Stream originalOutput;
+        private Stream originalError;
 
         public static OwnerProcess Start(string image, string[] arguments)
+        {
+            OwnerProcess owner = StartOriginal(image, arguments);
+            owner.InitializeChannels();
+            return owner;
+        }
+
+        // Keep these acquisition phases internal: the public factory never
+        // publishes an owner whose channels have not been initialized.
+        internal static OwnerProcess StartOriginal(string image, string[] arguments)
         {
             var info = new ProcessStartInfo();
             info.FileName = Path.GetFullPath(image);
@@ -34,70 +52,66 @@ namespace SyncExtend.Windows
             info.RedirectStandardOutput = true;
             info.RedirectStandardError = true;
             foreach (string argument in arguments) info.ArgumentList.Add(argument);
-            Process original = Process.Start(info);
-            var owner = new OwnerProcess(original, null, null);
+            // Allocate the transfer object before a child can exist.
+            var owner = new OwnerProcess(null, null, null);
+            owner.Original = Process.Start(info);
+            if (owner.Original == null)
+                throw new InvalidOperationException("The original owner process did not start.");
             try
             {
-                owner.Stdout = new OwnerChannel(original.StandardOutput.BaseStream, 1048576);
-                owner.Stderr = OwnerChannel.DrainHashAsync(original.StandardError.BaseStream);
+                owner.OriginalProcessHandle = owner.Original.SafeHandle;
+                owner.originalInput = owner.Original.StandardInput;
+                owner.originalOutput = owner.Original.StandardOutput.BaseStream;
+                owner.originalError = owner.Original.StandardError.BaseStream;
                 return owner;
             }
             catch (Exception failure)
             {
-                // A failed wrapper construction still owns this exact child.
-                // EOF closes its native resources; preserve the created prefix.
-                // Keep the actual object reachable if any closure observation
-                // fails, rather than disposing an unverified original.
-                bool originalWait = false;
-                bool stdoutConsumed = false;
-                bool stderrConsumed = false;
-                try { original.StandardInput.Close(); } catch { }
-                try
-                {
-                    if (owner.Stdout == null)
-                        owner.Stdout = new OwnerChannel(original.StandardOutput.BaseStream, 1048576);
-                    owner.FailedStartStdout = owner.Stdout.DrainAsync();
-                }
-                catch { }
-                try
-                {
-                    if (owner.Stderr == null)
-                        owner.Stderr = OwnerChannel.DrainHashAsync(original.StandardError.BaseStream);
-                }
-                catch { }
-                try
-                {
-                    original.WaitForExit();
-                    originalWait = original.HasExited;
-                }
-                catch { }
-                try
-                {
-                    if (owner.FailedStartStdout != null)
-                    {
-                        owner.FailedStartStdout.GetAwaiter().GetResult();
-                        stdoutConsumed = owner.Stdout.Capture != null;
-                    }
-                }
-                catch { }
-                try
-                {
-                    if (owner.Stderr != null)
-                    {
-                    owner.Stderr.GetAwaiter().GetResult();
-                        stderrConsumed = true;
-                    }
-                }
-                catch { }
-                if (originalWait && stdoutConsumed && stderrConsumed)
-                {
-                    owner.Stdout.Dispose();
-                    original.Dispose();
-                }
-                else
-                    failure.Data["SyncExtendOriginalProtectedProcess"] = owner;
+                owner.RetainFailedStart(failure);
                 throw;
             }
+        }
+
+        private bool channelInitializationAttempted;
+        internal void InitializeChannels()
+        {
+            if (channelInitializationAttempted)
+                throw new InvalidOperationException("The original owner channels cannot be initialized twice.");
+            channelInitializationAttempted = true;
+            try
+            {
+                Stdout = new OwnerChannel(originalOutput, 1048576);
+                Stderr = OwnerChannel.DrainHashAsync(originalError);
+            }
+            catch (Exception failure)
+            {
+                RetainFailedStart(failure);
+                throw;
+            }
+        }
+
+        private void RetainFailedStart(Exception failure)
+        {
+            // All resources remain attached to this same typed owner. A failed
+            // read is retained as a failed task and never converted into EOF.
+            InitializationFailure = failure;
+            failure.Data["SyncExtendOriginalProtectedProcess"] = this;
+            try { CloseInput(); }
+            catch (Exception closeFailure) { FailedStartInputFailure = closeFailure; }
+            try
+            {
+                if (originalOutput == null) originalOutput = Original.StandardOutput.BaseStream;
+                if (FailedStartStdout == null)
+                    FailedStartStdout = Stdout == null
+                        ? OwnerChannel.DrainHashAsync(originalOutput) : Stdout.DrainAsync();
+            }
+            catch (Exception stdoutFailure) { FailedStartStdoutFailure = stdoutFailure; }
+            try
+            {
+                if (originalError == null) originalError = Original.StandardError.BaseStream;
+                if (Stderr == null) Stderr = OwnerChannel.DrainHashAsync(originalError);
+            }
+            catch (Exception stderrFailure) { FailedStartStderrFailure = stderrFailure; }
         }
 
         public async Task WriteJsonLineAsync(string json)
@@ -115,7 +129,8 @@ namespace SyncExtend.Windows
 
         public void CloseInput()
         {
-            Original.StandardInput.Close();
+            if (originalInput == null) originalInput = Original.StandardInput;
+            originalInput.Close();
         }
     }
 
@@ -146,8 +161,8 @@ namespace SyncExtend.Windows
         private readonly Stream stream;
         private readonly int maxFrameBytes;
         private readonly byte[] buffer = new byte[4096];
-        private readonly SemaphoreSlim reader = new SemaphoreSlim(1, 1);
-        private readonly IncrementalHash hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256);
+        private readonly SemaphoreSlim reader;
+        private readonly IncrementalHash hash;
         private readonly UTF8Encoding utf8 = new UTF8Encoding(false, true);
         private int available, offset;
         private long total;
@@ -158,8 +173,14 @@ namespace SyncExtend.Windows
         {
             if (maximumFrameBytes < 1 || maximumFrameBytes > 1048576)
                 throw new ArgumentOutOfRangeException("maximumFrameBytes");
+            if (originalStdout == null) throw new ArgumentNullException("originalStdout");
+            if (!originalStdout.CanRead)
+                throw new ObjectDisposedException("originalStdout", "The original owner stdout is not readable.");
             stream = originalStdout;
             maxFrameBytes = maximumFrameBytes;
+            reader = new SemaphoreSlim(1, 1);
+            try { hash = IncrementalHash.CreateHash(HashAlgorithmName.SHA256); }
+            catch { reader.Dispose(); throw; }
         }
 
         public async Task<OwnerFrame> ReadNextAsync()

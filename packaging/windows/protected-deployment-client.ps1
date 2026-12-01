@@ -2,6 +2,153 @@
 . (Join-Path $PSScriptRoot 'client-view.ps1')
 . (Join-Path $PSScriptRoot 'protected-deployment-owner.ps1')
 
+function New-SyncExtendWorkerCustody {
+    [hashtable]::Synchronized(@{
+        Owner = $null; FirstFailure = $null; Helpers = $null; Completed = $false
+        Failures = [Collections.Generic.List[object]]::new()
+        Resources = [Collections.Generic.List[object]]::new()
+    })
+}
+
+function Add-SyncExtendWorkerResource($Custody, [string]$Kind, $Value) {
+    if ($null -eq $Value) { return }
+    foreach ($entry in $Custody.Resources) {
+        if ([object]::ReferenceEquals($entry.Value, $Value)) { return }
+    }
+    $Custody.Resources.Add(@{ Kind = $Kind; Value = $Value })
+}
+
+function Add-SyncExtendWorkerFailure($Custody, $Failure) {
+    if (!$Failure) { return }
+    [Threading.Monitor]::Enter($Custody.SyncRoot)
+    try {
+        $found = $false
+        foreach ($existing in $Custody.Failures) {
+            if ([object]::ReferenceEquals($existing, $Failure)) { $found = $true; break }
+        }
+        if (!$found) { $Custody.Failures.Add($Failure) }
+        $exception = $Failure.Exception
+        while ($exception) {
+            $owner = $exception.Data['SyncExtendOriginalProtectedOwner']
+            if ($owner -and !$Custody.Owner) { $Custody.Owner = $owner }
+            $helper = $exception.Data['SyncExtendOriginalHelperState']
+            if ($helper) { Add-SyncExtendWorkerResource $Custody 'helper' $helper }
+            $exception = $exception.InnerException
+        }
+        if (!$Custody.FirstFailure) {
+            $Custody.FirstFailure = if ($Custody.Owner.FirstFailure) { $Custody.Owner.FirstFailure } else { $Failure }
+        }
+    } finally {
+        [Threading.Monitor]::Exit($Custody.SyncRoot)
+    }
+}
+
+function Save-SyncExtendWorkerCustody($Client, $Current, $Output, $Failure) {
+    if (!$Current.Custody) { $Current.Custody = New-SyncExtendWorkerCustody }
+    $custody = $Current.Custody
+    Add-SyncExtendWorkerFailure $custody $Failure
+    Add-SyncExtendWorkerResource $custody 'owner' $custody.Owner
+    foreach ($item in $Output) {
+        if ($null -ne $item -and $item.Owner) {
+            if (!$custody.Owner) { $custody.Owner = $item.Owner }
+            Add-SyncExtendWorkerResource $custody 'owner' $item.Owner
+        }
+    }
+    foreach ($helper in $custody.Helpers) { Add-SyncExtendWorkerResource $custody 'helper' $helper }
+    if ($custody.Owner) {
+        Add-SyncExtendWorkerFailure $custody $custody.Owner.FirstFailure
+        if (![object]::ReferenceEquals($Client.Owner, $custody.Owner)) { $Client.InputClosed = $false }
+        $Client.Owner = $custody.Owner
+    }
+    if (!$Client.WorkerCustodies) { $Client.WorkerCustodies = [Collections.Generic.List[object]]::new() }
+    foreach ($saved in $Client.WorkerCustodies) {
+        if ([object]::ReferenceEquals($saved, $custody)) { return }
+    }
+    $Client.WorkerCustodies.Add($custody)
+}
+
+function Test-SyncExtendWorkerResourceClosed($Entry) {
+    $value = $Entry.Value
+    if ($Entry.Kind -ceq 'invocation') { return [bool]($value.Disposed -and $value.Handle.IsCompleted) }
+    if ($Entry.Kind -ceq 'helper') {
+        return [bool]($value.process_disposed -and $value.original_process_safehandle -and
+            $value.original_process_safehandle.IsClosed -and $value.process_exit_verified -and
+            $value.capture_tasks_closed)
+    }
+    if ($Entry.Kind -cne 'owner' -or !$value.Terminal) { return $false }
+    if ($value.Native) {
+        return [bool]($value.ProcessDisposed -and $value.StdoutDisposed -and
+            $value.OriginalProcessHandle.IsClosed -and $value.ExitReceipt.actual_original_process_wait -and
+            $value.ExitReceipt.original_stdout_EOF_consumed -and $value.ExitReceipt.original_stderr_task_consumed -and
+            $value.ExitReceipt.original_process_safehandle_closed)
+    }
+    return [bool](!$value.OriginalProcessHandle -and !$value.FrameTask -and !$value.DrainTask -and !$value.WriteTask)
+}
+
+function Test-SyncExtendWorkerCustodyActive($Client) {
+    foreach ($custody in $Client.WorkerCustodies) {
+        foreach ($entry in $custody.Resources) {
+            if (!(Test-SyncExtendWorkerResourceClosed $entry)) { return $true }
+        }
+    }
+    return $false
+}
+
+function Update-SyncExtendWorkerCustody($Client) {
+    for ($index = $Client.WorkerCustodies.Count - 1; $index -ge 0; $index--) {
+        $custody = $Client.WorkerCustodies[$index]
+        for ($resource = $custody.Resources.Count - 1; $resource -ge 0; $resource--) {
+            $entry = $custody.Resources[$resource]
+            $value = $entry.Value
+            try {
+                if ($entry.Kind -ceq 'owner' -and !$value.Terminal -and
+                    ![object]::ReferenceEquals($value, $Client.Owner)) {
+                    Close-SyncExtendProtectedOwnerInput $value
+                    $null = Complete-SyncExtendProtectedOwner $value
+                } elseif ($entry.Kind -ceq 'helper' -and !$value.process_disposed) {
+                    $null = Complete-SyncExtendClientHelper $value
+                    Add-SyncExtendWorkerFailure $custody $value.FirstFailure
+                    if (!$Client.LastWorkerFailure -and $custody.FirstFailure) {
+                        $Client.LastWorkerFailure = $custody.FirstFailure
+                    }
+                } elseif ($entry.Kind -ceq 'invocation' -and !$value.Disposed) {
+                    $value.Instance.Dispose()
+                    $value.Disposed = $true
+                }
+            } catch { Add-SyncExtendWorkerFailure $custody $_ }
+            if (!$Client.LastWorkerFailure -and $custody.FirstFailure) {
+                $Client.LastWorkerFailure = $custody.FirstFailure
+            }
+            if (Test-SyncExtendWorkerResourceClosed $entry) {
+                if ($entry.Kind -ceq 'owner' -and [object]::ReferenceEquals($Client.Owner, $value)) {
+                    $Client.Owner = $null
+                }
+                $custody.Resources.RemoveAt($resource)
+            }
+        }
+        # Only actual closure permits releasing resources. Keep the last public
+        # receipt and original failure on the client, rather than all past output.
+        if (!$custody.Resources.Count -and
+            (!$Client.Worker -or ![object]::ReferenceEquals($Client.Worker.Custody, $custody))) {
+            $custody.Helpers = $null
+            $custody.Owner = $null
+            # Error records remain available, but closed owners must not stay
+            # rooted by the exception transfer keys after their verified close.
+            foreach ($record in $custody.Failures) {
+                $exception = $record.Exception
+                while ($exception) {
+                    foreach ($key in @('SyncExtendOriginalProtectedOwner',
+                        'SyncExtendOriginalProtectedProcess', 'SyncExtendOriginalHelperState',
+                        'SyncExtendHelperFailures')) { $exception.Data.Remove($key) }
+                    $exception = $exception.InnerException
+                }
+            }
+            $custody.Failures.Clear()
+            $Client.WorkerCustodies.RemoveAt($index)
+        }
+    }
+}
+
 function New-SyncExtendProtectedRuntimeRows($Status) {
     if ($null -eq $Status) { return }
     Assert-SyncExtendViewObject $Status
@@ -243,6 +390,7 @@ function New-SyncExtendProtectedApplicationBudgetRows($Budget) {
 }
 
 function Test-SyncExtendProtectedClientActive($Client) {
+    if(Test-SyncExtendWorkerCustodyActive $Client){return $true}
     return [bool]($Client -and ($Client.Worker -or
         ($Client.Owner -and !$Client.Owner.Terminal)))
 }
@@ -317,17 +465,21 @@ function Start-SyncExtendProtectedClientWorker($Client, [string]$Kind) {
         $target
     } else { $null }
     $worker = [Management.Automation.PowerShell]::Create()
+    $custody = New-SyncExtendWorkerCustody
     try {
         $null = $worker.AddScript({
-            param($Common, $OwnerModule, $Image, $Descriptor, $Mapping, $Output, $Kind)
+            param($Common, $ProtectedClient, $Image, $Descriptor, $Mapping, $Output, $Kind, $Custody)
             $ErrorActionPreference = 'Stop'
             . $Common
-            . $OwnerModule
+            . $ProtectedClient
+            $script:syncExtendWorkerCustody=$Custody
+            try {
             if ($Kind -ceq 'install') {
                 try {
                     $owner = New-SyncExtendProtectedOwner -Image $Image -Descriptor $Descriptor -Mapping $Mapping
                     return [pscustomobject]@{ Owner = $owner; Failed = $false }
                 } catch {
+                    Add-SyncExtendWorkerFailure $Custody $_
                     # Carry the exact original back to the window even when
                     # its startup observation failed. A saved receipt cannot
                     # substitute for this live object.
@@ -343,16 +495,19 @@ function Start-SyncExtendProtectedClientWorker($Client, [string]$Kind) {
             # Capture may include a bounded complete archive. Its original
             # process and stream tasks use the same common lifetime contract.
             Invoke-SyncExtendJson $Image $arguments -TimeoutMs 180000
+            } catch {Add-SyncExtendWorkerFailure $Custody $_;throw}
+            finally {$Custody.Helpers=$script:syncExtendUnclosedHelpers;$Custody.Completed=$true}
         }.ToString()).AddArgument((Join-Path $PSScriptRoot 'windows-common.ps1')).
-            AddArgument((Join-Path $PSScriptRoot 'protected-deployment-owner.ps1')).
+            AddArgument((Join-Path $PSScriptRoot 'protected-deployment-client.ps1')).
             AddArgument($Client.Image).AddArgument($descriptor).AddArgument($mapping).
-            AddArgument($output).AddArgument($Kind)
+            AddArgument($output).AddArgument($Kind).AddArgument($custody)
         $handle = $worker.BeginInvoke()
-        $Client.Worker = @{ Instance = $worker; Handle = $handle; Kind = $Kind }
+        $Client.Worker = @{ Instance = $worker; Handle = $handle; Kind = $Kind; Custody = $custody }
         $Client.Notes.Text = '正在等待本次原生操作。窗口会保持响应，并在原进程和输出任务关闭后显示结果。'
         Update-SyncExtendProtectedClientControls $Client
     } catch {
-        $worker.Dispose()
+        Add-SyncExtendWorkerFailure $custody $_
+        if(!$Client.Worker -or ![object]::ReferenceEquals($Client.Worker.Instance,$worker)){$worker.Dispose()}
         throw
     }
 }
@@ -377,16 +532,31 @@ function Send-SyncExtendProtectedClientCommand($Client, [string]$Command) {
 }
 
 function Update-SyncExtendProtectedClient($Client) {
+    Update-SyncExtendWorkerCustody $Client
     $current = $Client.Worker
     if ($current -and $current.Handle.IsCompleted) {
         $output = $null
+        $result = $null
+        $returnedOwner = $null
         $failed = $false
+        $firstFailure = $null
+        $endInvokeCompleted = $false
+        $errorCount = 0
+        $Client.LastWorkerFailure = $null
+        $Client.LastWorkerState = $null
         try {
-            $output = $current.Instance.EndInvoke($current.Handle)
-            if ($current.Instance.HadErrors -or $output.Count -ne 1) {
+            $output = @($current.Instance.EndInvoke($current.Handle))
+            $endInvokeCompleted = $true
+            $errorCount = $current.Instance.Streams.Error.Count
+            Save-SyncExtendWorkerCustody $Client $current $output $null
+            foreach($record in $current.Instance.Streams.Error){Add-SyncExtendWorkerFailure $current.Custody $record}
+            $firstFailure=$current.Custody.FirstFailure
+            $returnedOwner=$current.Custody.Owner
+            if ($output.Count -eq 1) {$result = $output[0]}
+            if ($firstFailure -or $current.Instance.HadErrors -or $output.Count -ne 1) {
+                if ($firstFailure) { throw $firstFailure }
                 throw 'The original deployment helper did not return one result.'
             }
-            $result = $output[0].PSObject.BaseObject
             if ($current.Kind -ceq 'install') {
                 $Client.Owner = $result.Owner
                 $Client.InputClosed = $false
@@ -394,18 +564,46 @@ function Update-SyncExtendProtectedClient($Client) {
                 $Client.Rows.Items.Clear()
                 Add-SyncExtendProtectedClientRow $Client '安装' '正在核验实际文件和原生节点关闭记录'
                 $Client.Notes.Text = '正在安装完整部署。服务尚未启动；安装核验通过后可单独点击“启动部署”。'
-            } else { Show-SyncExtendProtectedPublicResult $Client $current.Kind $result }
+            } else {
+                Show-SyncExtendProtectedPublicResult $Client $current.Kind $result
+            }
         } catch {
             $failed = $true
+            $caught=$_
+            $errorCount = $current.Instance.Streams.Error.Count
+            if(!$current.Custody){$current.Custody=New-SyncExtendWorkerCustody}
+            foreach($record in $current.Instance.Streams.Error){Add-SyncExtendWorkerFailure $current.Custody $record}
+            Save-SyncExtendWorkerCustody $Client $current $output $caught
+            $firstFailure=$current.Custody.FirstFailure
+            $returnedOwner=$current.Custody.Owner
+            $Client.LastWorkerFailure = $firstFailure
             $Client.Notes.Text = '本次部署操作被拒绝。请检查显式输入、源用户、目标空槽和原生预算；已创建的实际前缀由原生记录保留。'
         } finally {
-            $current.Instance.Dispose()
-            $Client.Worker = $null
+            # Custody must be attached to the window on every path before the
+            # runspace can release its last references to acquired resources.
+            Save-SyncExtendWorkerCustody $Client $current $output $null
+            $returnedOwner=$current.Custody.Owner
+            try {$current.Instance.Dispose();$current.Disposed=$true}
+            catch {
+                $failed=$true;Add-SyncExtendWorkerFailure $current.Custody $_
+                Add-SyncExtendWorkerResource $current.Custody 'invocation' $current
+                $firstFailure=$current.Custody.FirstFailure;$Client.LastWorkerFailure=$firstFailure
+            }
+            finally {$Client.Worker = $null}
         }
         $Client.LastWorkerReceipt = @{
             kind = $current.Kind; original_async_invocation_EndInvoke = $true
+            original_async_invocation_completed = $endInvokeCompleted
             original_invocation_handle_completed = $current.Handle.IsCompleted
-            accepted = !$failed
+            output_count = $(if ($null -ne $output) { $output.Count } else { 0 })
+            error_count = $errorCount; accepted = !$failed
+            original_process_started = $(if ($returnedOwner) { [bool]$returnedOwner.Native } else { $null })
+            original_state_closed = $(if ($returnedOwner) { [bool]$returnedOwner.Terminal } else { $null })
+            first_error = $(if ($firstFailure) { @{
+                exception_type=$firstFailure.Exception.GetType().FullName;message=$firstFailure.Exception.Message
+                fully_qualified_error_id=$firstFailure.FullyQualifiedErrorId
+                script_stack_trace=$firstFailure.ScriptStackTrace
+            } } else { $null })
         }
     }
     $owner = $Client.Owner
@@ -462,9 +660,11 @@ function Update-SyncExtendProtectedClient($Client) {
                 } else { '原控制进程已退出，原始输出任务已关闭。' }
             }
         } catch {
+            if (!$Client.LastWorkerFailure) { $Client.LastWorkerFailure = $_ }
             $Client.Notes.Text = '原控制响应无法核验。已向同一个原进程关闭输入，正在等待其实际资源、退出和输出任务。'
         }
     }
+    Update-SyncExtendWorkerCustody $Client
     Update-SyncExtendProtectedClientControls $Client
     if ($Client.Closing -and !(Test-SyncExtendProtectedClientActive $Client) -and
         !(& $Client.IsBlocked) -and !$Client.Form.IsDisposed) {

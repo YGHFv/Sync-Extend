@@ -171,71 +171,119 @@ function New-SyncExtendLoggedProcess {
     }
 }
 
+function Add-SyncExtendClientHelperFailure($State, $Failure) {
+    if (!$Failure) { return }
+    if (!$State.Failures) { $State.Failures = [Collections.Generic.List[object]]::new() }
+    $known = $false
+    foreach ($existing in $State.Failures) {
+        if ([object]::ReferenceEquals($existing, $Failure)) { $known = $true; break }
+    }
+    if (!$known) { $State.Failures.Add($Failure) }
+    if (!$State.FirstFailure) { $State.FirstFailure = $Failure }
+}
+
+function Complete-SyncExtendClientHelper($State) {
+    if ($State.process_disposed) { return $true }
+    foreach ($name in @('stdout', 'stderr')) {
+        $task = $State[$name]
+        if (!$task -or !$task.IsCompleted -or $State.ObservedTasks[$name]) { continue }
+        try { $null = $task.GetAwaiter().GetResult() }
+        catch {
+            $State.CaptureFaulted = $true
+            Add-SyncExtendClientHelperFailure $State $_
+        } finally { $State.ObservedTasks[$name] = $true }
+    }
+    if (!$State.process_exit_verified) {
+        try { $State.process_exit_verified = $State.process.WaitForExit(0) }
+        catch { Add-SyncExtendClientHelperFailure $State $_; return $false }
+    }
+    $State.capture_tasks_closed = [bool]($State.stdout -and $State.stderr -and
+        $State.ObservedTasks.stdout -and $State.ObservedTasks.stderr -and !$State.CaptureFaulted)
+    if (!$State.process_exit_verified -or !$State.capture_tasks_closed) { return $false }
+    try {
+        if (!$State.original_process_safehandle) { $State.original_process_safehandle = $State.process.SafeHandle }
+        try { $State.process.Dispose() }
+        catch { Add-SyncExtendClientHelperFailure $State $_ }
+        $State.process_disposed = [bool]$State.original_process_safehandle.IsClosed
+        if (!$State.process_disposed -and !$State.FirstFailure) {
+            try { throw 'The original client helper Process handle remains open after disposal.' }
+            catch { Add-SyncExtendClientHelperFailure $State $_ }
+        }
+    } catch { Add-SyncExtendClientHelperFailure $State $_ }
+    return [bool]$State.process_disposed
+}
+
 function Invoke-SyncExtendJson {
     param([string]$Image, [string[]]$Arguments, [int]$TimeoutMs = 12000)
 
     $child = New-SyncExtendProcess $Image $Arguments -Capture
-    $stdout = $null
-    $stderr = $null
-    $exited = $false
-    $capturesClosed = $false
+    $state = @{
+        process = $child; stdout = $null; stderr = $null; command = $Arguments[0]
+        process_exit_verified = $false; capture_tasks_closed = $false; process_disposed = $false
+        original_process_safehandle = $null; CaptureFaulted = $false; FirstFailure = $null
+        Failures = [Collections.Generic.List[object]]::new()
+        ObservedTasks = @{ stdout = $false; stderr = $false }
+        TerminalErrors = [Collections.Generic.List[object]]::new()
+    }
+    $result = $null
     $captureDeadline = $null
     try {
-        $null = $child.Handle
-        $stdout = $child.StandardOutput.ReadToEndAsync()
-        $stderr = $child.StandardError.ReadToEndAsync()
-        $exited = $child.WaitForExit($TimeoutMs)
-        if (!$exited) {
-            throw "The $($Arguments[0]) command timed out."
-        }
+        $state.original_process_safehandle = $child.SafeHandle
+        $state.stdout = $child.StandardOutput.ReadToEndAsync()
+        $state.stderr = $child.StandardError.ReadToEndAsync()
+        $state.process_exit_verified = $child.WaitForExit($TimeoutMs)
+        if (!$state.process_exit_verified) { throw "The $($Arguments[0]) command timed out." }
         if ($child.ExitCode -ne 0) { throw "The $($Arguments[0]) command was refused (exit $($child.ExitCode))." }
         $captureDeadline = [Diagnostics.Stopwatch]::StartNew()
-        if (![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($stdout, $stderr), 5000)) {
+        if (![Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($state.stdout, $state.stderr), 5000)) {
             throw 'The original client helper capture tasks did not close within the cleanup deadline.'
         }
-        $result = $stdout.GetAwaiter().GetResult()
-        $null = $stderr.GetAwaiter().GetResult()
-        $capturesClosed = $true
-        if ((Get-SyncExtendUtf8ByteCount $result) -gt 1100000) { throw 'The local response exceeds its size limit.' }
-        return ConvertFrom-SyncExtendJson $result
-    } finally {
+        $text = $state.stdout.GetAwaiter().GetResult()
+        $null = $state.stderr.GetAwaiter().GetResult()
+        if ((Get-SyncExtendUtf8ByteCount $text) -gt 1100000) { throw 'The local response exceeds its size limit.' }
+        $result = ConvertFrom-SyncExtendJson $text
+    } catch { Add-SyncExtendClientHelperFailure $state $_ }
+    finally {
+        if (!$state.process_exit_verified) {
+            try {
+                # Kill can race natural exit; only this original Process is waited.
+                if (!$child.HasExited) { $child.Kill() }
+            } catch { Add-SyncExtendClientHelperFailure $state $_ }
+            try { $state.process_exit_verified = $child.WaitForExit(5000) }
+            catch { Add-SyncExtendClientHelperFailure $state $_ }
+        }
+        if (!$state.process_exit_verified) {
+            try { throw 'The original client helper exit remains unverified after the cleanup deadline.' }
+            catch { Add-SyncExtendClientHelperFailure $state $_ }
+        }
+        if (!$captureDeadline) { $captureDeadline = [Diagnostics.Stopwatch]::StartNew() }
+        $remaining = [int][Math]::Max(0, 5000 - $captureDeadline.ElapsedMilliseconds)
+        $captures = [Threading.Tasks.Task[]]@(@($state.stdout, $state.stderr) | Where-Object { $null -ne $_ })
         try {
-            if (!$exited) {
-                # Kill can race the original process's natural exit. This
-                # exact Process is still waited before any exit is reported.
-                try { if (!$child.HasExited) { $child.Kill() } }
-                catch { if (!$child.HasExited) { $exited = $false } }
-                $exited = $child.WaitForExit(5000)
+            if ($captures.Count -and ![Threading.Tasks.Task]::WaitAll($captures, $remaining)) {
+                throw 'The original client helper capture tasks did not close within the cleanup deadline.'
             }
-            if (!$exited) { throw 'The original client helper exit remains unverified after the cleanup deadline.' }
-            if (!$capturesClosed) {
-                if (!$captureDeadline) { $captureDeadline = [Diagnostics.Stopwatch]::StartNew() }
-                $remaining = [int][Math]::Max(0, 5000 - $captureDeadline.ElapsedMilliseconds)
-                $captures = [Threading.Tasks.Task[]]@(@($stdout, $stderr) | Where-Object { $null -ne $_ })
-                if ($captures.Count -and ![Threading.Tasks.Task]::WaitAll($captures, $remaining)) {
-                    throw 'The original client helper capture tasks did not close within the cleanup deadline.'
-                }
-                if ($stdout) { $null = $stdout.GetAwaiter().GetResult() }
-                if ($stderr) { $null = $stderr.GetAwaiter().GetResult() }
-                $capturesClosed = $true
+        } catch { Add-SyncExtendClientHelperFailure $state $_ }
+        $closed = Complete-SyncExtendClientHelper $state
+        if (!$closed) {
+            # Transfer the original Process, SafeHandle and both original tasks.
+            # A failed task remains a failed task and cannot count as EOF.
+            if (!$script:syncExtendUnclosedHelpers) {
+                $script:syncExtendUnclosedHelpers = [Collections.Generic.List[object]]::new()
             }
-        } finally {
-            if ($exited -and $capturesClosed) {
-                $child.Dispose()
-            } else {
-                # Keep the exact original handles reachable in this invocation;
-                # an unresolved cleanup is an error, never an exit receipt.
-                if (!$script:syncExtendUnclosedHelpers) {
-                    $script:syncExtendUnclosedHelpers = [Collections.Generic.List[object]]::new()
-                }
-                $script:syncExtendUnclosedHelpers.Add(@{
-                    process = $child; stdout = $stdout; stderr = $stderr
-                    process_exit_verified = $exited; capture_tasks_closed = $capturesClosed
-                    command = $Arguments[0]
-                })
+            $script:syncExtendUnclosedHelpers.Add($state)
+            if (!$state.FirstFailure) {
+                try { throw 'The original client helper resources remain unverified.' }
+                catch { Add-SyncExtendClientHelperFailure $state $_ }
             }
+            $state.FirstFailure.Exception.Data['SyncExtendOriginalHelperState'] = $state
         }
     }
+    if ($state.FirstFailure) {
+        $state.FirstFailure.Exception.Data['SyncExtendHelperFailures'] = $state.Failures
+        throw $state.FirstFailure
+    }
+    return $result
 }
 
 function Write-SyncExtendJson {
