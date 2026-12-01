@@ -80,7 +80,7 @@ impl PlannerCharge {
     }
 }
 
-fn require_deterministic_policy(rows: &[JournalStoredRow], space: &SpaceId) -> Result<()> {
+pub(super) fn require_deterministic_policy(rows: &[JournalStoredRow], space: &SpaceId) -> Result<()> {
     use crate::JournalStorageColumnValue::{Integer, Text};
     let mut latest = (0, 0);
     for row in rows.iter().filter(|row| row.table() == "deletion_retention_policies") {

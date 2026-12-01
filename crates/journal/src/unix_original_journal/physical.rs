@@ -4,6 +4,7 @@ use super::*;
 use crate::JournalStorageColumnValue;
 use rusqlite::{Connection, types::ValueRef};
 use sync_extend_core_model::{Manifest, Operation};
+mod creation;
 
 const CATALOG_VERSION: u32 = 76;
 const PAGE: u64 = 4096;
@@ -250,7 +251,12 @@ impl OriginalUnixRestoredJournal<'_> {
     pub(super) fn require_local_physical(&mut self, manifest: &Manifest, operations: &[Operation],
         predicted: &[JournalStoredRow]) -> Result<()> {
         check()?;
-        let mut changes = mutations(&self.expected, predicted, manifest, operations)?;
+        let changes = mutations(&self.expected, predicted, manifest, operations)?;
+        self.require_physical_mutations(changes)
+    }
+
+    fn require_physical_mutations(&mut self, mut changes: [Mutation; 9]) -> Result<()> {
+        check()?;
         let loan = self.io.as_ref().ok_or(JournalError::Invariant("actual physical IO absent"))?.session_loan()?;
         let extents = loan.file_extents()?;
         if loan.database_page_format()? != (4096, 0) {

@@ -399,6 +399,16 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             ));
         }
         self.verify_listings(&listings)?;
+        // The full observed metadata and immutable inputs already exist here.
+        // Prepare and admit physical Journal capacity before the first CAS
+        // directory/file creator. Commit still performs its fresh held recheck.
+        let prepared = if operations.is_empty() {
+            None
+        } else {
+            Some(self.journal.as_mut().unwrap().prepare_local_commit(
+                Some(&self.manifest.root()?), &manifest, &operations, timestamp,
+            )?)
+        };
         self.record = record;
         for prefix in prefixes {
             let slot = Slot::new(true, &["cas", "objects", &prefix]);
@@ -437,13 +447,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 .push(self.describe_created(&slot, "data_file", &data)?);
         }
         let count = operations.len();
-        if count != 0 {
-            let prepared = self.journal.as_mut().unwrap().prepare_local_commit(
-                Some(&self.manifest.root()?),
-                &manifest,
-                &operations,
-                timestamp,
-            )?;
+        if let Some(prepared) = prepared {
             let intent = prepared.durable_intent_bytes().to_vec();
             let slot = Slot::new(true, &[&intent_name]);
             self.create(&slot, &intent)?;

@@ -158,7 +158,16 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 "Unix native complete creator membership",
             ));
         }
+        let entry_id = EntryId::random()?;
+        let timestamp = crate::now_ms()?;
         self.poisoned = true;
+        self.journal
+            .as_mut()
+            .expect("actual original Journal")
+            .preflight_root_file_creation(
+                &self.manifest, &entry_id, &path, &content.manifest,
+                self.archive.device(), timestamp,
+            )?;
         for prefix in prefixes {
             let slot = Slot::new(true, &["cas", "objects", &prefix]);
             let directory = self
@@ -213,7 +222,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         let described = self.describe_created(&work, "work_file", bytes)?;
         let mut manifest = self.manifest.clone();
         let entry = Entry {
-            entry_id: EntryId::random()?,
+            entry_id,
             path,
             kind: EntryKind::File,
             content: Some(content.manifest),
@@ -222,7 +231,6 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         manifest
             .entries
             .insert(entry.entry_id.clone(), entry.clone());
-        let timestamp = crate::now_ms()?;
         let seq = manifest
             .version_vector
             .get(self.archive.device())
