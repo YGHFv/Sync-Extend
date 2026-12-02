@@ -1,12 +1,40 @@
 param(
     [Parameter(Mandatory = $true)]
-    [ValidateSet('windows', 'ksu')][string]$Platform,
+    [ValidateSet('windows', 'ksu', 'linux')][string]$Platform,
     [string]$AndroidNdk,
+    [ValidateSet('x86_64', 'aarch64')][string]$LinuxTarget,
     [switch]$SkipBuild,
     [string]$BinaryPath,
     [string]$OutputDirectory
 )
 $ErrorActionPreference = 'Stop'
+
+# Offline Linux example: pwsh ./packaging/build.ps1 -Platform linux -LinuxTarget x86_64 `
+#   -SkipBuild -BinaryPath ./syncd -OutputDirectory ./linux-package
+# Linux uses packaging/linux/package.sh and its declared POSIX/GNU tools; it never builds or downloads.
+if ($Platform -eq 'linux') {
+    if (!$IsLinux) { throw 'The Linux platform requires PowerShell on Linux; use packaging/linux/package.sh from a POSIX shell otherwise.' }
+    if (!$SkipBuild) { throw 'The Linux platform is offline-only and requires -SkipBuild.' }
+    if ([string]::IsNullOrWhiteSpace($BinaryPath)) { throw 'The Linux platform requires an existing -BinaryPath.' }
+    if ([string]::IsNullOrWhiteSpace($OutputDirectory)) { throw 'The Linux platform requires an explicit -OutputDirectory.' }
+    if ([string]::IsNullOrWhiteSpace($LinuxTarget)) { throw 'The Linux platform requires -LinuxTarget x86_64 or aarch64.' }
+    if ($AndroidNdk) { throw '-AndroidNdk is not used by Linux packaging.' }
+
+    $shell = Get-Command -Name sh -CommandType Application -ErrorAction SilentlyContinue
+    if (!$shell) { throw 'POSIX sh is required; see packaging/linux/package.sh --help for package tool prerequisites.' }
+    $binary = [IO.Path]::GetFullPath($BinaryPath)
+    if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'The caller-supplied Linux syncd binary is missing.' }
+    $output = [IO.Path]::GetFullPath($OutputDirectory)
+    $packager = Join-Path $PSScriptRoot 'linux/package.sh'
+    if (!(Test-Path -LiteralPath $packager -PathType Leaf)) { throw 'Linux package wrapper is missing.' }
+
+    & $shell.Source $packager --target $LinuxTarget --syncd $binary --output-dir $output
+    if ($LASTEXITCODE -ne 0) { throw "Offline Linux package wrapper failed with exit code $LASTEXITCODE." }
+    Write-Output "Local input binary: $binary"
+    return
+}
+if ($LinuxTarget) { throw '-LinuxTarget is only valid with -Platform linux.' }
+
 $workspace = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 Set-Location -LiteralPath $workspace
 $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
