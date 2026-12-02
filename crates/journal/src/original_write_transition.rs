@@ -105,8 +105,7 @@ impl Journal {
         // limits. Carry their intersection into the planner before ending the
         // read-only owner or opening any writer-capable original connection.
         let configured_max_entries = self.max_storage_entries;
-        let max_entries = match effective_original_planner_entries(configured_max_entries, bounds)
-        {
+        let max_entries = match effective_original_planner_entries(configured_max_entries, bounds) {
             Ok(max_entries) => max_entries,
             Err(error) => {
                 return Err(OriginalJournalTransitionFailure::Read {
