@@ -1,0 +1,239 @@
+#!/bin/sh
+# User-scoped systemd launcher for an already provisioned SyncExtend deployment.
+# It never creates an identity/configuration, changes a worktree, or adopts PIDs.
+set -eu
+
+SERVICE=sync-extend.service
+USER_BIN=.local/bin
+USER_SHARE=.local/share/sync-extend
+USER_CONFIG=.config/sync-extend/deployment.json
+USER_UNIT=.config/systemd/user/sync-extend.service
+
+fail() {
+    printf 'SyncExtend: %s\n' "$*" >&2
+    exit 1
+}
+
+usage() {
+    cat <<'EOF'
+Usage: sync-extend-client {install|enable|disable|start|status|stop|run|check|uninstall|help}
+
+Prerequisites: Linux with an available systemd --user manager, this package's
+compatible executable Linux syncd, and a private, already provisioned deployment.
+Uses the existing ~/.config/sync-extend/deployment.json and ~/.local/bin/syncd.
+The config must describe a previously provisioned role. `check` runs only
+deployment-check; `start` validates the config and starts the user service.
+`install` installs the client files and unit but does not enable or start it.
+`enable` enables future user-session starts; it does not enable systemd linger.
+`stop` requests SIGTERM through systemd and waits up to 60 seconds before its
+normal SIGKILL fallback. `uninstall` removes only this user unit registration;
+it preserves the config, state, worktree, and installed executable files.
+Use `journalctl --user -u sync-extend.service` to inspect service output.
+Unsupported: non-systemd service managers, deployment or identity creation,
+and automatic systemd linger setup.
+EOF
+}
+
+[ -n "${HOME-}" ] || fail 'HOME is required'
+HOME=$(CDPATH= cd -- "$HOME" 2>/dev/null && pwd -P) || fail 'HOME must be an existing directory'
+UID_VALUE=$(id -u) || fail 'cannot determine the current user id'
+BIN_DIR=$HOME/$USER_BIN
+SHARE_DIR=$HOME/$USER_SHARE
+CONFIG_FILE=$HOME/$USER_CONFIG
+UNIT_FILE=$HOME/$USER_UNIT
+INSTALLED_UNIT_TEMPLATE=$SHARE_DIR/$SERVICE
+SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" 2>/dev/null && pwd -P) || fail 'cannot resolve client directory'
+
+safe_directory() {
+    directory=$1
+    [ -d "$directory" ] && [ ! -L "$directory" ] || fail "expected a real directory: $directory"
+    owner=$(stat -c '%u' -- "$directory") || fail "cannot inspect directory owner: $directory"
+    [ "$owner" = "$UID_VALUE" ] || fail "directory is not owned by the current user: $directory"
+    writable=$(find "$directory" -maxdepth 0 -perm /022 -print 2>/dev/null) || fail "cannot inspect directory mode: $directory"
+    [ -z "$writable" ] || fail "directory is group/world writable: $directory"
+}
+
+ensure_directory() {
+    directory=$1
+    if [ -L "$directory" ]; then
+        fail "refusing symlink directory: $directory"
+    fi
+    if [ ! -d "$directory" ]; then
+        (umask 077 && mkdir -- "$directory") || fail "cannot create directory: $directory"
+    fi
+    safe_directory "$directory"
+}
+
+safe_regular_file() {
+    file=$1
+    executable=${2-false}
+    [ -f "$file" ] && [ ! -L "$file" ] || fail "expected a regular non-symlink file: $file"
+    owner=$(stat -c '%u' -- "$file") || fail "cannot inspect file owner: $file"
+    [ "$owner" = "$UID_VALUE" ] || fail "file is not owned by the current user: $file"
+    writable=$(find "$file" -maxdepth 0 -perm /022 -print 2>/dev/null) || fail "cannot inspect file mode: $file"
+    [ -z "$writable" ] || fail "file is group/world writable: $file"
+    if [ "$executable" = true ]; then
+        [ -x "$file" ] || fail "file is not executable: $file"
+    fi
+}
+
+config_directory() {
+    safe_directory "$HOME/.config"
+    safe_directory "$HOME/.config/sync-extend"
+}
+
+preflight() {
+    config_directory
+    safe_regular_file "$CONFIG_FILE" false
+    readable=$(find "$CONFIG_FILE" -maxdepth 0 -perm /044 -print 2>/dev/null) || fail 'cannot inspect deployment config read permissions'
+    [ -z "$readable" ] || fail 'deployment config is group/world readable'
+    bytes=$(wc -c < "$CONFIG_FILE") || fail 'cannot read deployment config size'
+    [ "$bytes" -le 65536 ] || fail 'deployment config exceeds 65536 bytes'
+    safe_directory "$HOME/.local"
+    safe_directory "$BIN_DIR"
+    safe_regular_file "$BIN_DIR/syncd" true
+    "$BIN_DIR/syncd" deployment-check --config "$CONFIG_FILE" >/dev/null ||
+        fail 'deployment-check refused the existing deployment config'
+}
+
+systemctl_user() {
+    command -v systemctl >/dev/null 2>&1 || fail 'systemctl is unavailable'
+    systemctl --user "$@"
+}
+
+require_unit() {
+    safe_directory "$HOME/.config/systemd"
+    safe_directory "$HOME/.config/systemd/user"
+    safe_regular_file "$UNIT_FILE" false
+    safe_directory "$HOME/.local"
+    safe_directory "$HOME/.local/share"
+    safe_directory "$SHARE_DIR"
+    safe_regular_file "$INSTALLED_UNIT_TEMPLATE" false
+    cmp -s -- "$INSTALLED_UNIT_TEMPLATE" "$UNIT_FILE" ||
+        fail 'installed unit differs from the package-managed unit; refusing service operation'
+}
+
+unit_state() {
+    systemctl_user show --property=ActiveState --value "$SERVICE"
+}
+
+unit_substate() {
+    systemctl_user show --property=SubState --value "$SERVICE"
+}
+
+copy_if_absent_or_identical() {
+    source=$1
+    destination=$2
+    mode=$3
+    safe_regular_file "$source" "$([ "$mode" = 0755 ] && printf true || printf false)"
+    if [ -e "$destination" ] || [ -L "$destination" ]; then
+        safe_regular_file "$destination" "$([ "$mode" = 0755 ] && printf true || printf false)"
+        cmp -s -- "$source" "$destination" || fail "refusing to replace a different file: $destination"
+        return
+    fi
+    temporary=$destination.sync-extend-new.$$
+    trap 'rm -f -- "$temporary"' EXIT HUP INT TERM
+    install -m "$mode" -- "$source" "$temporary" || fail "cannot stage file: $destination"
+    if ln -- "$temporary" "$destination" 2>/dev/null; then
+        rm -f -- "$temporary"
+    elif [ -f "$destination" ] && [ ! -L "$destination" ] && cmp -s -- "$source" "$destination"; then
+        rm -f -- "$temporary"
+    else
+        fail "destination appeared with different content: $destination"
+    fi
+    trap - EXIT HUP INT TERM
+    safe_regular_file "$destination" "$([ "$mode" = 0755 ] && printf true || printf false)"
+}
+
+install_client() {
+    ensure_directory "$HOME/.local"
+    ensure_directory "$BIN_DIR"
+    ensure_directory "$HOME/.local/share"
+    ensure_directory "$SHARE_DIR"
+    ensure_directory "$HOME/.config"
+    ensure_directory "$HOME/.config/systemd"
+    ensure_directory "$HOME/.config/systemd/user"
+
+    source_client=$SCRIPT_DIR/sync-extend-client
+    source_binary=$SCRIPT_DIR/syncd
+    source_unit=$SCRIPT_DIR/$SERVICE
+    [ -f "$source_client" ] && [ ! -L "$source_client" ] || fail 'package must contain sync-extend-client'
+    [ -f "$source_binary" ] && [ ! -L "$source_binary" ] && [ -x "$source_binary" ] ||
+        fail 'package must contain an executable Linux syncd binary beside the client'
+    [ -f "$source_unit" ] && [ ! -L "$source_unit" ] || fail 'package must contain sync-extend.service'
+
+    copy_if_absent_or_identical "$source_binary" "$BIN_DIR/syncd" 0755
+    copy_if_absent_or_identical "$source_client" "$BIN_DIR/sync-extend-client" 0755
+    copy_if_absent_or_identical "$source_unit" "$INSTALLED_UNIT_TEMPLATE" 0644
+    copy_if_absent_or_identical "$INSTALLED_UNIT_TEMPLATE" "$UNIT_FILE" 0644
+    systemctl_user daemon-reload
+    printf 'Installed %s for the current user. It is not enabled or started.\n' "$SERVICE"
+}
+
+case "${1-help}" in
+    help|-h|--help) usage ;;
+    install)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        install_client
+        ;;
+    check)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        preflight
+        printf 'deployment-check passed; no identity, service, or worktree was created.\n'
+        ;;
+    run)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        preflight
+        exec "$BIN_DIR/syncd" deployment-run --config "$CONFIG_FILE"
+        ;;
+    enable)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        require_unit
+        preflight
+        systemctl_user enable "$SERVICE"
+        ;;
+    disable)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        require_unit
+        systemctl_user disable "$SERVICE"
+        ;;
+    start)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        require_unit
+        preflight
+        systemctl_user start "$SERVICE"
+        state=$(unit_state) || fail 'cannot read the service state after start'
+        [ "$state" = active ] || fail "service did not remain active (state=$state)"
+        printf 'state=%s substate=%s\n' "$state" "$(unit_substate)"
+        ;;
+    status)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        require_unit
+        state=$(unit_state) || fail 'cannot read the service state'
+        substate=$(unit_substate) || fail 'cannot read the service substate'
+        main_pid=$(systemctl_user show --property=MainPID --value "$SERVICE") || fail 'cannot read the service owner pid'
+        printf 'unit=%s state=%s substate=%s main_pid=%s\n' "$SERVICE" "$state" "$substate" "$main_pid"
+        ;;
+    stop)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        require_unit
+        systemctl_user stop "$SERVICE"
+        state=$(unit_state) || fail 'cannot confirm the service state after stop'
+        case "$state" in
+            inactive|failed) printf 'stop completed; state=%s (systemd owns process identity).\n' "$state" ;;
+            *) fail "systemd has not confirmed a stopped service (state=$state)" ;;
+        esac
+        ;;
+    uninstall)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        require_unit
+        safe_regular_file "$INSTALLED_UNIT_TEMPLATE" false
+        cmp -s -- "$INSTALLED_UNIT_TEMPLATE" "$UNIT_FILE" || fail 'installed unit differs from the package-managed unit; refusing removal'
+        systemctl_user stop "$SERVICE" || fail 'systemd could not stop the user service'
+        systemctl_user disable "$SERVICE" || fail 'systemd could not disable the user service'
+        rm -- "$UNIT_FILE"
+        systemctl_user daemon-reload
+        printf 'Removed only the user service registration. Config, state, worktree, and binaries remain.\n'
+        ;;
+    *) usage >&2; exit 2 ;;
+esac

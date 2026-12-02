@@ -1,0 +1,24 @@
+[Unit]
+Description=SyncExtend user deployment
+After=default.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/sync-extend-client run
+Restart=no
+KillSignal=SIGTERM
+KillMode=control-group
+TimeoutStopSec=60s
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=full
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+
+[Install]
+WantedBy=default.target
