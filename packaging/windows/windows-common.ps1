@@ -70,6 +70,40 @@ function Read-SyncExtendJson {
     } finally { $stream.Dispose() }
 }
 
+function Confirm-SyncExtendManagementBinding {
+    param($Binding)
+
+    if (!$Binding -or !$Binding.deployment -or !$Binding.management) {
+        throw 'The selected client has no bound management configuration.'
+    }
+    $deployment = Resolve-SyncExtendPath $Binding.deployment -File
+    $management = Resolve-SyncExtendPath $Binding.management -File
+    $profile = Read-SyncExtendJson $deployment
+    $declaredManagement = Resolve-SyncExtendPath $profile.management -File
+    if (![string]::Equals($deployment, $Binding.deployment, [StringComparison]::OrdinalIgnoreCase) -or
+        ![string]::Equals($management, $Binding.management, [StringComparison]::OrdinalIgnoreCase) -or
+        ![string]::Equals($declaredManagement, $Binding.management, [StringComparison]::OrdinalIgnoreCase) -or
+        (Get-FileHash -LiteralPath $deployment -Algorithm SHA256).Hash -cne $Binding.deployment_sha256 -or
+        (Get-FileHash -LiteralPath $management -Algorithm SHA256).Hash -cne $Binding.management_sha256) {
+        throw 'The deployment or management configuration changed; restart the client with the selected configuration.'
+    }
+    return $management
+}
+
+function Invoke-SyncExtendManagementJson {
+    param([string]$Image, [string[]]$Arguments, $Binding, [int]$TimeoutMs = 12000)
+
+    $management = Confirm-SyncExtendManagementBinding $Binding
+    $arguments = [string[]]$Arguments.Clone()
+    $configIndex = [Array]::IndexOf($arguments, '--config')
+    if ($configIndex -lt 0 -or $configIndex + 1 -ge $arguments.Count -or
+        ![string]::Equals($arguments[$configIndex + 1], $Binding.management, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'The management request does not use this client configuration binding.'
+    }
+    $arguments[$configIndex + 1] = $management
+    return Invoke-SyncExtendJson $Image $arguments -TimeoutMs $TimeoutMs
+}
+
 function ConvertFrom-SyncExtendJson {
     param([Parameter(Mandatory)][string]$Text)
 

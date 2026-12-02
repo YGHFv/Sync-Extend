@@ -49,15 +49,24 @@ $script:restorePreviewDigest = $null
 $script:restorePreviewAtMs = 0
 $script:restoreBudgets = $RestoreBudgets
 $script:protectedClient = $null
+$script:clientConfigurationBinding = if (!$LayoutProbe) {
+    @{
+        deployment = $deploymentPath
+        management = $managementPath
+        deployment_sha256 = (Get-FileHash -LiteralPath $deploymentPath -Algorithm SHA256).Hash
+        management_sha256 = (Get-FileHash -LiteralPath $managementPath -Algorithm SHA256).Hash
+    }
+}
 
 function Get-ClientSnapshot {
-    Invoke-SyncExtendJson $binaryPath @('management-dashboard', '--config', $managementPath)
+    Invoke-SyncExtendManagementJson $binaryPath @('management-dashboard', '--config', $managementPath) `
+        $script:clientConfigurationBinding
 }
 
 function Get-ClientRestoreContext([string]$SpaceId) {
     $arguments = @('management-restore-preview', '--config', $managementPath, '--context')
     if ($SpaceId) { $arguments += @('--space-id', $SpaceId) }
-    Invoke-SyncExtendJson $binaryPath $arguments
+    Invoke-SyncExtendManagementJson $binaryPath $arguments $script:clientConfigurationBinding
 }
 
 function Get-ClientBudgetRows {
@@ -344,12 +353,12 @@ function Start-ClientRestoreWorker([string]$Kind, $Inputs) {
     try {
         if ($Kind -ceq 'preview') {
             $null = $worker.AddScript({
-                param($Common, $Image, $Arguments)
+                param($Common, $Image, $Arguments, $Binding)
                 $ErrorActionPreference = 'Stop'
                 . $Common
-                Invoke-SyncExtendJson $Image $Arguments
+                Invoke-SyncExtendManagementJson $Image $Arguments $Binding
             }.ToString()).AddArgument((Join-Path $PSScriptRoot 'windows-common.ps1')).AddArgument($binaryPath).
-                AddArgument([string[]]$Inputs.Arguments)
+                AddArgument([string[]]$Inputs.Arguments).AddArgument($script:clientConfigurationBinding)
         } else {
             $null = $worker.AddCommand((Join-Path $PSScriptRoot 'manage-user.ps1'))
             foreach ($key in $Inputs.Parameters.Keys) { $null = $worker.AddParameter($key, $Inputs.Parameters[$key]) }
@@ -738,8 +747,9 @@ $stopButton = Add-ClientButton '停止本机服务' {
             $null = & (Join-Path $PSScriptRoot 'manage-user.ps1') stop -InstallRoot $InstallRoot -Deployment $deploymentPath `
                 -OwnerGeneration $script:current.owner_generation
         } else {
-            $null = Invoke-SyncExtendJson $binaryPath @('management-stop', '--config', $managementPath,
-                '--owner-generation', $script:current.owner_generation, '--request-id', [Guid]::NewGuid().ToString('N'))
+            $null = Invoke-SyncExtendManagementJson $binaryPath @('management-stop', '--config', $managementPath,
+                '--owner-generation', $script:current.owner_generation, '--request-id', [Guid]::NewGuid().ToString('N')) `
+                $script:clientConfigurationBinding
         }
         Show-ClientUnavailable
         if (!$Managed) { $summary.Text = '停止请求已接受，服务正在退出。确认退出前不表示已停止。' }

@@ -115,6 +115,22 @@ function Get-OwnedProcess {
     } finally { if (!$keep) { $process.Dispose() } }
 }
 
+function Get-UninstallOwnedProcess($Record) {
+    if ($Record.state -ceq 'starting') {
+        throw 'Resolve the pending deployment start before uninstalling.'
+    }
+    if ($Record.state -ceq 'running') {
+        $process = Get-OwnedProcess $Record.process
+        if (!$process) {
+            throw 'The recorded deployment process is unavailable; refusing to retire its owner record.'
+        }
+        return $process
+    }
+    if ($Record.state -cnotin @('stopped', 'startup_failed', 'failed', 'uninstalled')) {
+        throw 'The managed deployment state is unknown; refusing to retire its owner record.'
+    }
+}
+
 function Save-State($Record) {
     Write-SyncExtendJson $statePath $Record -Replace
 }
@@ -135,31 +151,41 @@ function Start-Installed {
     $deploymentPath = Resolve-SyncExtendPath $Config -File
     $profile = Read-SyncExtendJson $deploymentPath
     $managementPath = Resolve-SyncExtendPath $profile.management -File
-    $null = Invoke-SyncExtendJson $image @('deployment-check', '--config', $deploymentPath)
+    $binding = @{
+        deployment = $deploymentPath; management = $managementPath
+        deployment_sha256 = (Get-FileHash -LiteralPath $deploymentPath -Algorithm SHA256).Hash
+        management_sha256 = (Get-FileHash -LiteralPath $managementPath -Algorithm SHA256).Hash
+    }
+    $binding = Confirm-Configuration $binding
+    $null = Invoke-SyncExtendJson $image @('deployment-check', '--config', $binding.deployment)
     $gateway = Get-GatewayBinding $image $deploymentPath $profile
-    $check = Invoke-SyncExtendJson $image @('management-check', '--config', $managementPath)
+    if ($gateway) { $binding.gateway = $gateway.path; $binding.gateway_sha256 = $gateway.sha256 }
+    $binding = Confirm-Configuration $binding
+    $check = Invoke-SyncExtendJson $image @('management-check', '--config', $binding.management)
     if (!$check.status_allowed -or !$check.stop_allowed -or $check.token_protection -ne 'windows_user') {
         throw 'Enable status and stop with a current-user protected management credential in the profile.'
     }
-    $authority = [Net.IPEndPoint]::Parse((Read-SyncExtendJson $managementPath).address)
+    $authority = [Net.IPEndPoint]::Parse((Read-SyncExtendJson $binding.management).address)
     $probe = [Net.Sockets.TcpListener]::new($authority)
     try { $probe.ExclusiveAddressUse = $true; $probe.Start() }
     finally { $probe.Stop() }
     $logName = [Guid]::NewGuid().ToString('N')
     $logRoot = Resolve-SyncExtendPath (Join-Path $root 'logs')
     [void][IO.Directory]::CreateDirectory($logRoot)
+    # Re-open the exact bound configuration paths immediately before process
+    # creation; deployment-check and management-check may have taken time.
+    $binding = Confirm-Configuration $binding
     $record = @{
         format_version = 1; state = 'starting'; owner_sid = $sid.Value; selected = $Selected; previous = $Previous
-        deployment = $deploymentPath; management = $managementPath
-        deployment_sha256 = (Get-FileHash -LiteralPath $deploymentPath -Algorithm SHA256).Hash
-        management_sha256 = (Get-FileHash -LiteralPath $managementPath -Algorithm SHA256).Hash
+        deployment = $binding.deployment; management = $binding.management
+        deployment_sha256 = $binding.deployment_sha256; management_sha256 = $binding.management_sha256
     }
     if ($gateway) {
         $record.gateway = $gateway.path
         $record.gateway_sha256 = $gateway.sha256
     }
     $keepForRestore = $false
-    $child = New-SyncExtendLoggedProcess $image @('deployment-run', '--config', $deploymentPath) `
+    $child = New-SyncExtendLoggedProcess $image @('deployment-run', '--config', $binding.deployment) `
         -StandardOutputPath (Join-Path $logRoot "$logName.out") `
         -StandardErrorPath (Join-Path $logRoot "$logName.err")
     try {
@@ -182,7 +208,8 @@ function Start-Installed {
         $deadline = [Diagnostics.Stopwatch]::StartNew()
         while (!$child.HasExited -and $deadline.Elapsed.TotalSeconds -lt 25) {
             $status = $null
-            try { $status = Invoke-SyncExtendJson $image @('management-status', '--config', $managementPath) -TimeoutMs 6000 }
+            $currentConfiguration = Confirm-Configuration $record
+            try { $status = Invoke-SyncExtendJson $image @('management-status', '--config', $currentConfiguration.management) -TimeoutMs 6000 }
             catch { }
             if (!$child.HasExited -and $status.resources_ready) {
                 $record.state = 'running'
@@ -214,10 +241,18 @@ function Start-Installed {
 }
 
 function Confirm-Configuration($Record) {
-    if ((Get-FileHash -LiteralPath $Record.deployment -Algorithm SHA256).Hash -cne $Record.deployment_sha256 -or
-        (Get-FileHash -LiteralPath $Record.management -Algorithm SHA256).Hash -cne $Record.management_sha256 -or
-        ($Record.gateway -and ((Get-FileHash -LiteralPath (Resolve-SyncExtendPath $Record.gateway -File)).Hash -cne $Record.gateway_sha256))) {
+    $deploymentPath = Resolve-SyncExtendPath $Record.deployment -File
+    $managementPath = Resolve-SyncExtendPath $Record.management -File
+    $gatewayPath = if ($Record.gateway) { Resolve-SyncExtendPath $Record.gateway -File }
+    if ((Get-FileHash -LiteralPath $deploymentPath -Algorithm SHA256).Hash -cne $Record.deployment_sha256 -or
+        (Get-FileHash -LiteralPath $managementPath -Algorithm SHA256).Hash -cne $Record.management_sha256 -or
+        ($gatewayPath -and (Get-FileHash -LiteralPath $gatewayPath -Algorithm SHA256).Hash -cne $Record.gateway_sha256)) {
         throw 'The active configuration changed. Restore its file contents before stopping or switching versions.'
+    }
+    return @{
+        deployment = $deploymentPath; management = $managementPath; gateway = $gatewayPath
+        deployment_sha256 = $Record.deployment_sha256; management_sha256 = $Record.management_sha256
+        gateway_sha256 = $Record.gateway_sha256
     }
 }
 
@@ -226,14 +261,14 @@ function Stop-Installed($Record, [string]$RequestId = [Guid]::NewGuid().ToString
     if ($OwnerGeneration -and $OwnerGeneration -cne $Record.owner_generation) {
         throw 'The running client no longer matches this session. Refresh and retry.'
     }
-    Confirm-Configuration $Record
+    $configuration = Confirm-Configuration $Record
     $process = Get-OwnedProcess $Record.process
     if (!$process) { throw 'The recorded deployment process is unavailable.' }
     try {
         $image = Confirm-PackageImage (Get-PackageImage $Record.selected) $Record.selected
-        $status = Invoke-SyncExtendJson $image @('management-status', '--config', $Record.management)
+        $status = Invoke-SyncExtendJson $image @('management-status', '--config', $configuration.management)
         if ($status.owner_generation -cne $Record.owner_generation) { throw 'The authenticated deployment owner changed.' }
-        $null = Invoke-SyncExtendJson $image @('management-stop', '--config', $Record.management, '--owner-generation',
+        $null = Invoke-SyncExtendJson $image @('management-stop', '--config', $configuration.management, '--owner-generation',
             $Record.owner_generation, '--request-id', $RequestId)
         if (!$process.WaitForExit(30000)) { throw 'The deployment did not exit within 30 seconds.' }
         $Record.exit_code = $process.ExitCode
@@ -255,9 +290,9 @@ function Set-InstalledGateway($Record, [bool]$Enable, [int]$Port) {
         ($OwnerGeneration -and $OwnerGeneration -cne $Record.owner_generation)) {
         throw 'The running client no longer matches this profile. Refresh and retry.'
     }
-    Confirm-Configuration $Record
+    $configuration = Confirm-Configuration $Record
     $image = Confirm-PackageImage (Get-PackageImage $Record.selected) $Record.selected
-    $deploymentPath = Resolve-SyncExtendPath $Record.deployment -File
+    $deploymentPath = $configuration.deployment
     $profile = Read-SyncExtendJson $deploymentPath
     $role = $profile.role
     if ($role.kind -cnotin @('local_polling', 'webdav_client')) {
@@ -266,7 +301,7 @@ function Set-InstalledGateway($Record, [bool]$Enable, [int]$Port) {
     $gateway = Get-GatewayBinding $image $deploymentPath $profile
     if ($Enable -and $gateway -and $gateway.enabled) { throw 'WebDAV is already enabled in this profile.' }
     if (!$Enable -and (!$gateway -or !$gateway.enabled)) { throw 'WebDAV is already disabled in this profile.' }
-    if ($Enable -and !$gateway -and $Port -eq [Net.IPEndPoint]::Parse((Read-SyncExtendJson $Record.management).address).Port) {
+    if ($Enable -and !$gateway -and $Port -eq [Net.IPEndPoint]::Parse((Read-SyncExtendJson $configuration.management).address).Port) {
         throw 'Use a different WebDAV port from local management.'
     }
     if ($gateway -and !$role.scan_interval_secs) {
@@ -352,11 +387,14 @@ function Get-PendingRestore {
 }
 
 function Confirm-RestoreBinding($Pending, $Record) {
+    if (!$Pending -or !$Record) { throw 'The pending restoration requires its exact managed owner and configuration.' }
+    $recordConfiguration = Confirm-Configuration $Record
+    $pendingConfiguration = Confirm-Configuration $Pending
     if (!$Record -or $Record.owner_sid -cne $sid.Value -or
-        ![string]::Equals((Resolve-SyncExtendPath $Deployment -File), $Pending.deployment, [StringComparison]::OrdinalIgnoreCase) -or
-        ![string]::Equals($Record.deployment, $Pending.deployment, [StringComparison]::OrdinalIgnoreCase) -or
-        ![string]::Equals($Record.management, $Pending.management, [StringComparison]::OrdinalIgnoreCase) -or
-        ![string]::Equals($Record.gateway, $Pending.gateway, [StringComparison]::OrdinalIgnoreCase) -or
+        ![string]::Equals((Resolve-SyncExtendPath $Deployment -File), $pendingConfiguration.deployment, [StringComparison]::OrdinalIgnoreCase) -or
+        ![string]::Equals($recordConfiguration.deployment, $pendingConfiguration.deployment, [StringComparison]::OrdinalIgnoreCase) -or
+        ![string]::Equals($recordConfiguration.management, $pendingConfiguration.management, [StringComparison]::OrdinalIgnoreCase) -or
+        ![string]::Equals($recordConfiguration.gateway, $pendingConfiguration.gateway, [StringComparison]::OrdinalIgnoreCase) -or
         $Record.selected.version_id -cne $Pending.selected.version_id -or
         $Record.selected.sha256 -cne $Pending.selected.sha256 -or $Record.selected.bytes -ne $Pending.selected.bytes -or
         $Record.deployment_sha256 -cne $Pending.deployment_sha256 -or
@@ -494,8 +532,9 @@ function Stop-RestoreOriginal($Pending, $Record) {
         if (!$process -or $Record.state -cne 'running' -or $Record.owner_generation -cne $Pending.original_owner_generation) {
             throw 'The original process exit was not verified; native restoration remains refused.'
         }
+        $configuration = Confirm-Configuration $Pending
         $status = $null
-        try { $status = Invoke-SyncExtendJson $Pending.image @('management-status', '--config', $Pending.management) }
+        try { $status = Invoke-SyncExtendJson $Pending.image @('management-status', '--config', $configuration.management) }
         catch { if (!$Pending.stop_requested) { throw } }
         if ($status) {
             if ($status.owner_generation -cne $Pending.original_owner_generation) { throw 'The authenticated original owner changed.' }
@@ -664,7 +703,8 @@ function Complete-RestoreRestart($Pending, $Record) {
                 $Record.process.birth -ceq $Pending.original_process.birth) {
                 throw 'A process outside the recorded restore restart is still active.'
             }
-            $status = Invoke-SyncExtendJson $Pending.image @('management-status', '--config', $Pending.management)
+            $configuration = Confirm-Configuration $Pending
+            $status = Invoke-SyncExtendJson $Pending.image @('management-status', '--config', $configuration.management)
             if ($status.resources_ready -cne $true -or $status.owner_generation -ceq $Pending.original_owner_generation) {
                 throw 'The restored deployment has not reached a new authenticated owner.'
             }
@@ -683,7 +723,8 @@ function Complete-RestoreRestart($Pending, $Record) {
             finally { $script:restoreLaunchPending = $null }
         }
     } finally { if ($process) { $process.Dispose() } }
-    $status = Invoke-SyncExtendJson $Pending.image @('management-status', '--config', $Pending.management)
+    $configuration = Confirm-Configuration $Pending
+    $status = Invoke-SyncExtendJson $Pending.image @('management-status', '--config', $configuration.management)
     $owner = Get-OwnedProcess $Record.process
     try {
         if (!$owner -or $Record.state -cne 'running' -or $status.resources_ready -cne $true -or
@@ -762,23 +803,25 @@ function Invoke-ManagedRestore($Record, $Pending, [bool]$Resume) {
     } else {
         if ($Pending -or !$Record -or $Record.state -cne 'running' -or !$OwnerGeneration -or
             $Record.owner_generation -cne $OwnerGeneration) { throw 'Use a current authenticated managed owner and fresh preview.' }
-        Confirm-Configuration $Record
+        $configuration = Confirm-Configuration $Record
         $request = ConvertFrom-SyncExtendRestoreRequestHex $RestoreRequestHex
         if ($request.owner_generation -cne $OwnerGeneration) { throw 'The selected preview owner changed.' }
         $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $RestorePreviewAtMs
         if ($age -lt 0 -or $age -gt 10000 -or !$RestorePreviewDigest) { throw 'The preview expired; generate a fresh preview.' }
         $image = Confirm-PackageImage (Get-PackageImage $Record.selected) $Record.selected
-        if (![string]::Equals((Resolve-SyncExtendPath $Deployment -File), $Record.deployment, [StringComparison]::OrdinalIgnoreCase)) {
+        if (![string]::Equals((Resolve-SyncExtendPath $Deployment -File), $configuration.deployment, [StringComparison]::OrdinalIgnoreCase)) {
             throw 'The current managed deployment differs from the selected profile.'
         }
-        $context = Invoke-SyncExtendJson $image @('management-restore-preview', '--config', $Record.management,
+        $configuration = Confirm-Configuration $Record
+        $context = Invoke-SyncExtendJson $image @('management-restore-preview', '--config', $configuration.management,
             '--context', '--space-id', $request.request.space_id)
         Assert-SyncExtendRestoreContext $context
         if ($context.owner_generation -cne $OwnerGeneration -or $context.space_id -cne $request.request.space_id -or
             $context.current_snapshot_id -cne $request.request.expected_baseline -or !$context.available) {
             throw 'The current owner, selected space or baseline changed.'
         }
-        $fresh = Invoke-SyncExtendJson $image @('management-restore-preview', '--config', $Record.management,
+        $configuration = Confirm-Configuration $Record
+        $fresh = Invoke-SyncExtendJson $image @('management-restore-preview', '--config', $configuration.management,
             '--request-hex', $RestoreRequestHex)
         if ((Get-SyncExtendRestorePreviewBinding $fresh $request) -cne $RestorePreviewDigest) {
             throw 'The fresh historical source, baseline, selection or preview changed.'
@@ -897,7 +940,8 @@ try {
             try {
                 $health = if ($record.state -eq 'running' -and $process) {
                     $image = Confirm-PackageImage (Get-PackageImage $record.selected) $record.selected
-                    $status = Invoke-SyncExtendJson $image @('management-status', '--config', $record.management)
+                    $configuration = Confirm-Configuration $record
+                    $status = Invoke-SyncExtendJson $image @('management-status', '--config', $configuration.management)
                     if ($status.owner_generation -ceq $record.owner_generation) { $status }
                 }
                 $pendingView = if ($pending) {
@@ -943,11 +987,11 @@ try {
         }
         'uninstall' {
             if (!$record) { throw 'There is no managed deployment to retire.' }
-            if ($record.state -eq 'running') {
-                $process = Get-OwnedProcess $record.process
-                if ($process) { $process.Dispose(); $record = Stop-Installed $record }
+            $process = Get-UninstallOwnedProcess $record
+            if ($process) {
+                try { $record = Stop-Installed $record }
+                finally { $process.Dispose() }
             }
-            if ($record.state -eq 'starting') { throw 'Resolve the pending deployment start first.' }
             $record.state = 'uninstalled'
             Save-State $record
             [pscustomobject]@{ uninstalled = $true; profile = $record.deployment; retained_versions = $versions }
