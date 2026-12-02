@@ -10,6 +10,38 @@ fail() {
     return 1
 }
 
+verify_package_manifest() {
+    [ -n "${MODPATH-}" ] && [ -d "$MODPATH" ] && [ ! -L "$MODPATH" ] ||
+        { fail 'module package directory is unavailable'; return 1; }
+    [ -f "$MODPATH/MANIFEST.sha256" ] && [ ! -L "$MODPATH/MANIFEST.sha256" ] ||
+        { fail 'package checksum manifest is unavailable'; return 1; }
+    (
+        cd "$MODPATH" || exit 1
+        links=$(find . -type l -print) || exit 1
+        [ -z "$links" ] || exit 1
+        special=$(find . ! -type f ! -type d -print) || exit 1
+        [ -z "$special" ] || exit 1
+        listed=$(awk '
+            length($0) < 67 || substr($0, 65, 2) != "  " ||
+                substr($0, 1, 64) !~ /^[0-9a-f]+$/ { exit 1 }
+            {
+                path = substr($0, 67)
+                if (path !~ /^[A-Za-z0-9._\/-]+$/ || path ~ /(^|\/)\.\.?($|\/)/ ||
+                    path ~ /(^|\/)MANIFEST\.sha256$/ || seen[path]++) exit 1
+                print path
+                count++
+                if (count > 64) exit 1
+            }
+            END { if (count < 1) exit 1 }
+        ' MANIFEST.sha256) || exit 1
+        listed=$(printf '%s\n' "$listed" | LC_ALL=C sort) || exit 1
+        actual=$(find . -type f ! -path './MANIFEST.sha256' -print | sed 's#^\./##' | LC_ALL=C sort) || exit 1
+        [ "$listed" = "$actual" ] || exit 1
+        sha256sum -c MANIFEST.sha256 >/dev/null 2>&1 || exit 1
+    ) || { fail 'module files differ from the package checksum manifest'; return 1; }
+    return 0
+}
+
 private_state() {
     [ ! -L "$STATE" ] && [ ! -L "$DATA" ] && [ ! -L "$CONFIG" ] ||
         { fail 'symlink in private state'; return 1; }

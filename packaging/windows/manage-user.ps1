@@ -53,9 +53,25 @@ if ($marker.format_version -ne 1 -or $marker.application -cne 'SyncExtend' -or $
     throw 'The install directory must be owned and accessible only by the current user.'
 }
 
+function Get-WindowsPackageVersionId($Manifest) {
+    $identity = @('SyncExtend-Windows-Package-v2', $Manifest.source_commit, $Manifest.source_tree,
+        $Manifest.target, $Manifest.binary_build_provenance)
+    $entries = @($Manifest.package_files)
+    $paths = [string[]]@($entries | ForEach-Object path)
+    [Array]::Sort($paths, [StringComparer]::Ordinal)
+    foreach ($path in $paths) {
+        $entry = @($entries | Where-Object path -CEQ $path)[0]
+        $identity += $entry.path + "`t" + $entry.sha256 + "`t" + ([long]$entry.bytes).ToString([Globalization.CultureInfo]::InvariantCulture)
+    }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try { $digest = $hash.ComputeHash([Text.UTF8Encoding]::new($false).GetBytes(($identity -join "`n") + "`n")) }
+    finally { $hash.Dispose() }
+    return 'windows-v2-' + ([BitConverter]::ToString($digest).Replace('-', '').ToLowerInvariant().Substring(0, 48))
+}
+
 function Get-PackageImage {
-    param($Manifest)
-    if ($Manifest.Count -ne 7 -or $Manifest.format_version -ne 1 -or $Manifest.application -cne 'SyncExtend' -or
+    param($Manifest, [switch]$Installed)
+    if ($Manifest.application -cne 'SyncExtend' -or
         $Manifest.target -cne 'x86_64-pc-windows-msvc' -or $Manifest.binary -cne 'syncd.exe' -or
         $Manifest.version_id -cnotmatch '\A[a-z0-9][a-z0-9._-]{0,63}\z' -or $Manifest.version_id.EndsWith('.') -or
         $Manifest.version_id -match '\A(?:con|aux|nul|prn|com[0-9]|lpt[0-9])(?:\.|$)' -or
@@ -63,7 +79,84 @@ function Get-PackageImage {
         $Manifest.bytes -isnot [long] -or $Manifest.bytes -lt 1 -or $Manifest.bytes -gt 536870912) {
         throw 'Use a valid locally built SyncExtend Windows package.'
     }
-    return (Join-Path (Join-Path $versions $Manifest.version_id) 'syncd.exe')
+    $imagePath = Join-Path (Join-Path $versions $Manifest.version_id) 'syncd.exe'
+    if ($Manifest.format_version -eq 1) {
+        # Existing versions remain stoppable and recoverable. This route is used
+        # only by installed-version lifecycle calls, never incoming installation.
+        if (!$Installed -or $Manifest.Count -ne 7) { throw 'Incoming packages require the source-bound version 2 manifest.' }
+        $storedPath = Resolve-SyncExtendPath (Join-Path ([IO.Path]::GetDirectoryName($imagePath)) 'package.json') -File
+        $stored = Read-SyncExtendJson $storedPath 4096
+        if ($stored.Count -ne 7 -or $stored.bytes -isnot [long]) { throw 'The installed legacy package record changed.' }
+        foreach ($key in @('format_version', 'application', 'target', 'binary', 'version_id', 'sha256', 'bytes')) {
+            if ($stored[$key] -cne $Manifest[$key]) { throw 'The installed legacy package record differs from the selected version.' }
+        }
+        return $imagePath
+    }
+    if ($Manifest.Count -ne 12 -or $Manifest.format_version -ne 2 -or
+        $Manifest.source_commit -cnotmatch '\A[0-9a-f]{40}\z' -or $Manifest.source_tree -cnotmatch '\A[0-9a-f]{40}\z' -or
+        $Manifest.binary_validation -cne 'PE32+ x86-64 structure; producer identity is not certified' -or
+        $Manifest.binary_build_provenance -cnotin @('unverified_external_input', 'local_cargo_build_in_this_invocation') -or
+        $Manifest.package_files.Count -lt 1 -or $Manifest.package_files.Count -gt 64) {
+        throw 'Use a valid source-bound SyncExtend Windows package.'
+    }
+    $seenPackagePaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($entry in $Manifest.package_files) {
+        if ($entry.Count -ne 3 -or $entry.path -isnot [string] -or
+            $entry.path -notmatch '\A[A-Za-z0-9._/-]{1,180}\z' -or $entry.path.StartsWith('/') -or
+            $entry.path.Contains('..') -or $entry.path.Contains('\') -or
+            $entry.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $entry.bytes -isnot [long] -or $entry.bytes -lt 1 -or
+            !$seenPackagePaths.Add($entry.path)) {
+            throw 'The package input inventory is invalid or contains duplicate paths.'
+        }
+    }
+    $binaryEntry = @($Manifest.package_files | Where-Object path -CEQ $Manifest.binary)
+    if ($binaryEntry.Count -ne 1 -or $binaryEntry[0].sha256 -cne $Manifest.sha256 -or
+        $binaryEntry[0].bytes -ne $Manifest.bytes) {
+        throw 'The package inventory does not bind the declared executable.'
+    }
+    if ($Manifest.version_id -cne (Get-WindowsPackageVersionId $Manifest)) {
+        throw 'The version identifier does not bind its source and complete package inventory.'
+    }
+    return $imagePath
+}
+
+function Confirm-PackageInventory([string]$Directory, $Manifest) {
+    $expected = @($Manifest.package_files)
+    $manifestPath = [IO.Path]::GetFullPath((Join-Path $Directory 'package.json'))
+    $items = @(Get-ChildItem -LiteralPath $Directory -Force -Recurse)
+    if (@($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -ne 0) {
+        throw 'Package directories and files must not contain reparse points.'
+    }
+    $actual = @($items | Where-Object { !$_.PSIsContainer } | ForEach-Object {
+        if (![string]::Equals($_.FullName, $manifestPath, [StringComparison]::OrdinalIgnoreCase)) {
+            [pscustomobject]@{
+                path = [IO.Path]::GetRelativePath($Directory, $_.FullName).Replace('\', '/')
+                sha256 = (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+                bytes = [long]$_.Length
+            }
+        }
+    } | Where-Object { $null -ne $_ } | Sort-Object -Property path)
+    if ($actual.Count -ne $expected.Count) { throw 'Package files differ from the declared input inventory.' }
+    for ($index = 0; $index -lt $expected.Count; $index++) {
+        if ($actual[$index].path -cne $expected[$index].path -or
+            $actual[$index].sha256 -cne $expected[$index].sha256 -or
+            $actual[$index].bytes -ne $expected[$index].bytes) {
+            throw 'A package file differs from its source-bound inventory.'
+        }
+    }
+}
+
+function Test-SamePackageManifest($Left, $Right) {
+    if ($Left.source_commit -cne $Right.source_commit -or $Left.source_tree -cne $Right.source_tree -or
+        $Left.target -cne $Right.target -or $Left.sha256 -cne $Right.sha256 -or
+        $Left.binary_build_provenance -cne $Right.binary_build_provenance -or
+        $Left.bytes -ne $Right.bytes -or $Left.package_files.Count -ne $Right.package_files.Count) { return $false }
+    for ($index = 0; $index -lt $Left.package_files.Count; $index++) {
+        if ($Left.package_files[$index].path -cne $Right.package_files[$index].path -or
+            $Left.package_files[$index].sha256 -cne $Right.package_files[$index].sha256 -or
+            $Left.package_files[$index].bytes -ne $Right.package_files[$index].bytes) { return $false }
+    }
+    return $true
 }
 
 function Confirm-PackageImage {
@@ -79,15 +172,18 @@ function Confirm-PackageImage {
 function Install-Package {
     param([string]$ManifestPath)
     $manifestPath = Resolve-SyncExtendPath $ManifestPath -File
-    $manifest = Read-SyncExtendJson $manifestPath 4096
+    $manifest = Read-SyncExtendJson $manifestPath 65536
     $imagePath = Get-PackageImage $manifest
-    $source = Confirm-PackageImage (Join-Path ([IO.Path]::GetDirectoryName($manifestPath)) 'syncd.exe') $manifest
+    $packageDirectory = [IO.Path]::GetDirectoryName($manifestPath)
+    Confirm-PackageInventory $packageDirectory $manifest
+    $source = Confirm-PackageImage (Join-Path $packageDirectory 'syncd.exe') $manifest
     $directory = [IO.Path]::GetDirectoryName($imagePath)
     if (Test-Path -LiteralPath $directory) {
-        $stored = Read-SyncExtendJson (Join-Path $directory 'package.json') 4096
+        $stored = Read-SyncExtendJson (Join-Path $directory 'package.json') 65536
         $null = Get-PackageImage $stored
-        if ($stored.sha256 -cne $manifest.sha256 -or $stored.version_id -cne $manifest.version_id -or
-            $stored.bytes -ne $manifest.bytes) { throw 'This version is already installed with different content.' }
+        if ($stored.version_id -cne $manifest.version_id -or !(Test-SamePackageManifest $stored $manifest)) {
+            throw 'This version is already installed with different source or package content.'
+        }
     } else {
         $staging = Resolve-SyncExtendPath (Join-Path $versions ('.new-' + [Guid]::NewGuid().ToString('N')))
         [void][IO.Directory]::CreateDirectory($staging)
@@ -147,7 +243,7 @@ function Get-GatewayBinding([string]$Image, [string]$Config, $Profile) {
 
 function Start-Installed {
     param($Selected, [string]$Config, $Previous)
-    $image = Confirm-PackageImage (Get-PackageImage $Selected) $Selected
+    $image = Confirm-PackageImage (Get-PackageImage $Selected -Installed) $Selected
     $deploymentPath = Resolve-SyncExtendPath $Config -File
     $profile = Read-SyncExtendJson $deploymentPath
     $managementPath = Resolve-SyncExtendPath $profile.management -File
@@ -265,7 +361,7 @@ function Stop-Installed($Record, [string]$RequestId = [Guid]::NewGuid().ToString
     $process = Get-OwnedProcess $Record.process
     if (!$process) { throw 'The recorded deployment process is unavailable.' }
     try {
-        $image = Confirm-PackageImage (Get-PackageImage $Record.selected) $Record.selected
+        $image = Confirm-PackageImage (Get-PackageImage $Record.selected -Installed) $Record.selected
         $status = Invoke-SyncExtendJson $image @('management-status', '--config', $configuration.management)
         if ($status.owner_generation -cne $Record.owner_generation) { throw 'The authenticated deployment owner changed.' }
         $null = Invoke-SyncExtendJson $image @('management-stop', '--config', $configuration.management, '--owner-generation',
@@ -291,7 +387,7 @@ function Set-InstalledGateway($Record, [bool]$Enable, [int]$Port) {
         throw 'The running client no longer matches this profile. Refresh and retry.'
     }
     $configuration = Confirm-Configuration $Record
-    $image = Confirm-PackageImage (Get-PackageImage $Record.selected) $Record.selected
+    $image = Confirm-PackageImage (Get-PackageImage $Record.selected -Installed) $Record.selected
     $deploymentPath = $configuration.deployment
     $profile = Read-SyncExtendJson $deploymentPath
     $role = $profile.role
@@ -403,7 +499,7 @@ function Confirm-RestoreBinding($Pending, $Record) {
         throw 'The pending restoration requires its exact original installed version and configuration.'
     }
     Confirm-Configuration $Record
-    $image = Confirm-PackageImage (Get-PackageImage $Pending.selected) $Pending.selected
+    $image = Confirm-PackageImage (Get-PackageImage $Pending.selected -Installed) $Pending.selected
     if (![string]::Equals($image, $Pending.image, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'The pending restoration executable path changed.'
     }
@@ -808,7 +904,7 @@ function Invoke-ManagedRestore($Record, $Pending, [bool]$Resume) {
         if ($request.owner_generation -cne $OwnerGeneration) { throw 'The selected preview owner changed.' }
         $age = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() - $RestorePreviewAtMs
         if ($age -lt 0 -or $age -gt 10000 -or !$RestorePreviewDigest) { throw 'The preview expired; generate a fresh preview.' }
-        $image = Confirm-PackageImage (Get-PackageImage $Record.selected) $Record.selected
+        $image = Confirm-PackageImage (Get-PackageImage $Record.selected -Installed) $Record.selected
         if (![string]::Equals((Resolve-SyncExtendPath $Deployment -File), $configuration.deployment, [StringComparison]::OrdinalIgnoreCase)) {
             throw 'The current managed deployment differs from the selected profile.'
         }
@@ -939,7 +1035,7 @@ try {
             $process = if ($record.process) { Get-OwnedProcess $record.process }
             try {
                 $health = if ($record.state -eq 'running' -and $process) {
-                    $image = Confirm-PackageImage (Get-PackageImage $record.selected) $record.selected
+                    $image = Confirm-PackageImage (Get-PackageImage $record.selected -Installed) $record.selected
                     $configuration = Confirm-Configuration $record
                     $status = Invoke-SyncExtendJson $image @('management-status', '--config', $configuration.management)
                     if ($status.owner_generation -ceq $record.owner_generation) { $status }
@@ -977,7 +1073,7 @@ try {
             if ($record.state -cne 'running') { throw 'Start the installed version before switching versions.' }
             $selected = if ($Action -eq 'upgrade') { Install-Package $Package } else { $record.previous }
             if (!$selected -or $selected.version_id -ceq $record.selected.version_id) { throw 'Choose a different installed version.' }
-            $null = Confirm-PackageImage (Get-PackageImage $selected) $selected
+            $null = Confirm-PackageImage (Get-PackageImage $selected -Installed) $selected
             $null = Stop-Installed $record
             try { Start-Installed $selected $record.deployment $record.selected }
             catch {

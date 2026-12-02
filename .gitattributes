@@ -5,3 +5,4 @@
 *.sh text eol=lf
 .githooks/* text eol=lf
 *.ps1 text eol=crlf
+packaging/linux/sync-extend-client text eol=lf

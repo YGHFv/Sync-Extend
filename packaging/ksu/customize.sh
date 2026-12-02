@@ -6,6 +6,7 @@ SKIPUNZIP=0
 [ "$API" -ge 26 ] || abort 'Android API 26 or newer is required'
 
 . "$MODPATH/common.sh" || abort 'Cannot load module helpers'
+verify_package_manifest || abort 'Package files do not match their checksum manifest'
 private_state || abort 'Cannot create private persistent state'
 if [ ! -e "$CONFIG" ]; then
     cp "$MODPATH/config.example" "$CONFIG" || abort 'Cannot initialize disabled config'
