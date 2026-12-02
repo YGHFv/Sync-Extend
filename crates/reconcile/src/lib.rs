@@ -155,6 +155,8 @@ pub use storage::StorageReport;
 pub use sync_extend_journal::{ReferenceReservation, ReferenceReservationIntent};
 pub use tree_final_observation::{TreeFinalObservation, TreeFinalObservationReport};
 #[cfg(windows)]
+pub use sync_extend_journal::TreeNativeOwnerRecoveryClassification;
+#[cfg(windows)]
 pub use tree_native_owner::{TreeNativeRestoreResult, TreeOwnerCreation, TreeOwnerReadiness};
 pub use tree_restore_capture::TreeRestoreCapture;
 pub use tree_restore_pipeline::TreeRestoreBudgets;

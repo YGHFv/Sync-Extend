@@ -234,7 +234,8 @@ pub use original_page_inbox::OriginalPageEnvelope;
 pub use tree_native_effects::owner::{
     TreeNativeCleanupReceipt, TreeNativeExecution, TreeNativeExecutionFileView,
     TreeNativeFinalized, TreeNativeObservation, TreeNativeOwnerCreation, TreeNativeOwnerFileView,
-    TreeNativeOwnerReadiness,
+    TreeNativeOwnerReadiness, TreeNativeOwnerRecoveryAttempt,
+    TreeNativeOwnerRecoveryClassification,
 };
 mod read_view;
 use read_view::JournalReadView;

@@ -3,7 +3,8 @@ use crate::{LocalSpace, ReconcileError, Result};
 use std::collections::BTreeMap;
 use sync_extend_core_model::EntryId;
 use sync_extend_journal::{
-    TreeNativeOwnerCreation, TreeNativeOwnerReadiness, TreeRestorePreparation,
+    TreeNativeOwnerCreation, TreeNativeOwnerReadiness, TreeNativeOwnerRecoveryClassification,
+    TreeRestorePreparation,
 };
 
 pub struct TreeOwnerCreation<'a> {
@@ -196,6 +197,45 @@ impl LocalSpace {
         })
     }
 
+    /// Inspect the durable owner prefix only. This does not reopen native paths
+    /// and grants neither effect retry nor execution/cleanup authority.
+    pub fn inspect_tree_owner_recovery(
+        &self,
+        transaction: &EntryId,
+    ) -> Result<TreeNativeOwnerRecoveryClassification> {
+        Ok(self.journal.inspect_tree_native_owner_recovery(
+            &self.space_id,
+            transaction,
+            self.limits.max_storage_entries,
+        )?)
+    }
+
+    fn reopen_or_complete_tree_owner_readiness(
+        &self,
+        transaction: &EntryId,
+    ) -> Result<TreeOwnerReadiness<'_>> {
+        match self.reopen_tree_owner_readiness(transaction) {
+            Ok(readiness) => Ok(readiness),
+            Err(reopen_error) => {
+                let recovery = self.inspect_tree_owner_recovery(transaction)?;
+                if !recovery.ready_observation_may_be_completed() {
+                    return Err(reopen_error);
+                }
+                let preparation = self.verify_tree_owner_policy(transaction)?;
+                self.reserve_tree_owner_worktree(preparation.retained_and_staging_bytes, None)?;
+                let native = self.journal.resume_tree_native_owner_ready_observation(
+                    &self.space_id,
+                    transaction,
+                    self.limits.max_storage_entries,
+                )?;
+                Ok(TreeOwnerReadiness {
+                    _local: self,
+                    native,
+                })
+            }
+        }
+    }
+
     /// Explicit non-atomic native TREE restore. Current policy is inspected
     /// before each action while the same LocalSpace process locks stay held.
     pub fn restore_tree_native(&self, transaction: &EntryId) -> Result<TreeNativeRestoreResult> {
@@ -214,7 +254,7 @@ impl LocalSpace {
                 tree_atomic: false,
             });
         }
-        let readiness = self.reopen_tree_owner_readiness(transaction)?;
+        let readiness = self.reopen_or_complete_tree_owner_readiness(transaction)?;
         let execution = self.journal.begin_tree_native_execution(
             readiness.native,
             &self.space_id,
@@ -223,8 +263,10 @@ impl LocalSpace {
         self.finish_tree_native_execution(execution)
     }
 
-    /// Resume exact durable native lineage; an unresolved original attempt
-    /// still refuses and cannot be adopted by pathname or equal bytes.
+    /// Resume exact durable native lineage. If native execution has not yet
+    /// started because the fully observed owner prefix is waiting for its
+    /// read-only Ready observation, continue only that exact unattempted
+    /// boundary; unresolved native attempts remain non-retryable.
     pub fn resume_tree_native_restore(
         &self,
         transaction: &EntryId,
@@ -233,11 +275,21 @@ impl LocalSpace {
         if ["native_finalized", "native_cleaned"].contains(&preparation.state) {
             return self.restore_tree_native(transaction);
         }
-        let execution = self.journal.reopen_tree_native_execution(
+        self.reserve_tree_owner_worktree(0, None)?;
+        let execution = match self.journal.reopen_tree_native_execution(
             &self.space_id,
             transaction,
             self.limits.max_storage_entries,
-        )?;
+        ) {
+            Ok(execution) => execution,
+            Err(reopen_error) => {
+                let recovery = self.inspect_tree_owner_recovery(transaction)?;
+                if recovery.ready_observation_may_be_completed() {
+                    return self.restore_tree_native(transaction);
+                }
+                return Err(reopen_error.into());
+            }
+        };
         self.finish_tree_native_execution(execution)
     }
 

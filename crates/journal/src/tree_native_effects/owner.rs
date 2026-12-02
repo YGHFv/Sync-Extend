@@ -1,15 +1,19 @@
 //! Native owner creation uses original handles and durable one-shot attempts.
 use super::*;
 use crate::{CasAccessGuard, Journal, TreeCoordinatorAdmissionInspection};
-use rusqlite::{params_from_iter, Transaction, TransactionBehavior};
+use rusqlite::{params_from_iter, OptionalExtension, Transaction, TransactionBehavior};
 use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
 };
 use sync_extend_core_model::{
-    tree_native_action_layout::TreeNativeActionObservation,
-    tree_restore_identity::TreeNativeIdentity, EntryKind, FileManifest, SpaceId,
+    tree_native_action_layout::{
+        TreeNativeActionIntent, TreeNativeActionLayoutRecord, TreeNativeActionObservation,
+        TreeNativeActionPayload,
+    },
+    tree_restore_identity::TreeNativeIdentity,
+    EntryKind, FileManifest, SpaceId,
 };
 use sync_extend_platform_fs::{
     regular_file_matches_path, FileKey, GuardedReadFile, LockedDirectory, LockedDirectoryMutation,
@@ -138,6 +142,88 @@ impl TreeNativeOwnerReadiness {
         true
     }
     pub fn whole_tree_completed(&self) -> bool {
+        false
+    }
+}
+
+/// Value-only classification of the exact durable TREE owner prefix. It does
+/// not hold or reopen native objects and conveys no retry or cleanup authority.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct TreeNativeOwnerRecoveryAttempt {
+    action_ordinal: usize,
+    intended_record_index: usize,
+    attempt_id: EntryId,
+    attempted_at_ms: u64,
+}
+
+impl TreeNativeOwnerRecoveryAttempt {
+    pub fn action_ordinal(&self) -> usize {
+        self.action_ordinal
+    }
+    pub fn intended_record_index(&self) -> usize {
+        self.intended_record_index
+    }
+    pub fn attempt_id(&self) -> &EntryId {
+        &self.attempt_id
+    }
+    pub fn attempted_at_ms(&self) -> u64 {
+        self.attempted_at_ms
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct TreeNativeOwnerRecoveryClassification {
+    transaction: EntryId,
+    observed_prefix: Vec<TreeNativeActionLayoutRecord>,
+    pending_intent: Option<TreeNativeActionLayoutRecord>,
+    pending_attempt: Option<TreeNativeOwnerRecoveryAttempt>,
+    prefix_digest: ContentId,
+    journal_owner_ready_recorded: bool,
+}
+
+impl TreeNativeOwnerRecoveryClassification {
+    pub fn transaction_id(&self) -> &EntryId {
+        &self.transaction
+    }
+    pub fn observed_prefix(&self) -> &[TreeNativeActionLayoutRecord] {
+        &self.observed_prefix
+    }
+    pub fn pending_intent(&self) -> Option<&TreeNativeActionLayoutRecord> {
+        self.pending_intent.as_ref()
+    }
+    pub fn pending_attempt(&self) -> Option<&TreeNativeOwnerRecoveryAttempt> {
+        self.pending_attempt.as_ref()
+    }
+    pub fn prefix_digest(&self) -> &ContentId {
+        &self.prefix_digest
+    }
+    pub fn journal_owner_ready_recorded(&self) -> bool {
+        self.journal_owner_ready_recorded
+    }
+    pub fn readiness_reopen_may_be_attempted(&self) -> bool {
+        self.journal_owner_ready_recorded
+            && self.pending_intent.is_none()
+            && self.pending_attempt.is_none()
+    }
+    pub fn ready_observation_may_be_completed(&self) -> bool {
+        self.observed_prefix.len() == 8
+            && self.pending_attempt.is_none()
+            && self.pending_intent.as_ref().is_some_and(|record| {
+                record.action_ordinal == 4
+                    && matches!(
+                        &record.payload,
+                        TreeNativeActionPayload::Intended { intent }
+                            if matches!(intent.as_ref(), TreeNativeActionIntent::ReadyOwner { .. })
+                    )
+            })
+    }
+    pub fn native_execution_available(&self) -> bool {
+        false
+    }
+    pub fn cleanup_authority_available(&self) -> bool {
+        false
+    }
+    pub fn retry_pending_attempt_available(&self) -> bool {
         false
     }
 }
@@ -428,6 +514,19 @@ fn owner_membership(owner: &Path, marker: &Path) -> Result<()> {
     Ok(())
 }
 
+fn observed_owner_action(
+    records: &[TreeNativeActionLayoutRecord],
+    index: usize,
+) -> Result<&TreeNativeActionObservation> {
+    let record = records
+        .get(index)
+        .ok_or(invalid("tree owner recovery prefix record missing"))?;
+    let TreeNativeActionPayload::Observed { observation, .. } = &record.payload else {
+        return Err(invalid("tree owner recovery prefix is incomplete"));
+    };
+    Ok(observation)
+}
+
 pub(super) fn verify_marker(reader: &fs::File, expected: &[u8]) -> Result<()> {
     if reader.metadata()?.len() != expected.len() as u64 {
         return Err(invalid("tree owner marker extent differs"));
@@ -588,6 +687,7 @@ impl Journal {
                 owner_membership(&owner_path, &marker_path)
             },
         )?;
+        checkpoint("after_tree_owner_materialize_observed");
         let creation = TreeNativeOwnerCreation {
             transaction: transaction.clone(),
             space: space.clone(),
@@ -675,6 +775,92 @@ impl Journal {
         Ok(readiness)
     }
 
+    /// Classify only the durable Journal prefix; this never opens current native
+    /// paths and never grants a retry, execution, finalization or cleanup token.
+    pub fn inspect_tree_native_owner_recovery(
+        &self,
+        space: &SpaceId,
+        transaction: &EntryId,
+        max: usize,
+    ) -> Result<TreeNativeOwnerRecoveryClassification> {
+        let snapshot = if self.connection.is_autocommit() {
+            Some(Transaction::new_unchecked(
+                &self.connection,
+                TransactionBehavior::Deferred,
+            )?)
+        } else {
+            None
+        };
+        let (_preparation, progress) = self.tree_owner_state(space, transaction, max)?;
+        if progress.records.len() > 10 {
+            return Err(invalid(
+                "tree owner bootstrap classification is past the Ready boundary",
+            ));
+        }
+        let awaiting = progress.layout.awaiting_observation();
+        let mut records = progress.records;
+        let pending_intent = if awaiting { records.pop() } else { None };
+        if pending_intent.as_ref().is_some_and(|record| {
+            !matches!(record.payload, TreeNativeActionPayload::Intended { .. })
+        }) {
+            return Err(invalid("tree recovery pending record is not an intention"));
+        }
+        let pending_attempt = if let Some(intent) = &pending_intent {
+            let request: Option<String> = self
+                .connection
+                .query_row(
+                    "SELECT request FROM main.tree_native_action_attempts
+                     WHERE transaction_id=?1 AND action_ordinal=?2",
+                    rusqlite::params![transaction.as_str(), intent.action_ordinal as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            request
+                .map(|raw| serde_json::from_str::<Attempt>(&raw))
+                .transpose()?
+                .map(|attempt| {
+                    if attempt.action_ordinal != intent.action_ordinal
+                        || attempt.intended_record_index != intent.record_index
+                        || attempt.intended_record_hash != hash(intent)?
+                    {
+                        return Err(invalid("tree recovery attempt/intention differs"));
+                    }
+                    Ok(TreeNativeOwnerRecoveryAttempt {
+                        action_ordinal: attempt.action_ordinal,
+                        intended_record_index: attempt.intended_record_index,
+                        attempt_id: attempt.attempt_id,
+                        attempted_at_ms: attempt.attempted_at_ms,
+                    })
+                })
+                .transpose()?
+        } else {
+            None
+        };
+        let prefix_digest = hash(&(
+            "sync-extend-tree-native-observed-prefix-v1",
+            transaction,
+            &records,
+        ))?;
+        let journal_owner_ready_recorded = matches!(
+            records.get(9).map(|record| &record.payload),
+            Some(TreeNativeActionPayload::Observed {
+                observation: TreeNativeActionObservation::OwnerReady { .. },
+                ..
+            })
+        );
+        if let Some(snapshot) = snapshot {
+            snapshot.commit()?;
+        }
+        Ok(TreeNativeOwnerRecoveryClassification {
+            transaction: transaction.clone(),
+            observed_prefix: records,
+            pending_intent,
+            pending_attempt,
+            prefix_digest,
+            journal_owner_ready_recorded,
+        })
+    }
+
     /// Reopen only all five complete original phases; partial activation refuses.
     pub fn reopen_tree_native_owner_readiness(
         &self,
@@ -748,6 +934,173 @@ impl Journal {
             _directory: directory,
             _marker: marker,
         })
+    }
+
+    /// Complete only the read-only OwnerReady observation after revalidating
+    /// the exact fully observed prefix and current held native identities.
+    pub fn resume_tree_native_owner_ready_observation(
+        &self,
+        space: &SpaceId,
+        transaction: &EntryId,
+        max: usize,
+    ) -> Result<TreeNativeOwnerReadiness> {
+        if !self.connection.is_autocommit() {
+            return Err(invalid(
+                "tree owner Ready recovery refuses caller transaction",
+            ));
+        }
+        let coordination = self.acquire_cas_coordination()?;
+        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        let (preparation, progress) = self.tree_owner_state(space, transaction, max)?;
+        if progress.records.len() != 9 || !progress.layout.awaiting_observation() {
+            return Err(invalid(
+                "tree owner Ready recovery requires exact fully observed prefix",
+            ));
+        }
+        let intent_record = progress
+            .records
+            .last()
+            .ok_or(invalid("tree owner Ready recovery intention missing"))?;
+        let TreeNativeActionPayload::Intended { intent } = &intent_record.payload else {
+            return Err(invalid(
+                "tree owner Ready recovery tail is not an intention",
+            ));
+        };
+        let TreeNativeActionIntent::ReadyOwner {
+            directory: intent_directory,
+            marker: intent_marker,
+            payload_hash,
+            payload_length,
+        } = intent.as_ref()
+        else {
+            return Err(invalid("tree owner Ready recovery tail is not ReadyOwner"));
+        };
+        if intent_record.action_ordinal != 4 || intent_record.record_index != 8 {
+            return Err(invalid("tree owner Ready recovery intention index differs"));
+        }
+        let attempt_exists: bool = self.connection.query_row(
+            "SELECT EXISTS(SELECT 1 FROM main.tree_native_action_attempts
+             WHERE transaction_id=?1 AND action_ordinal=4)",
+            [transaction.as_str()],
+            |row| row.get(0),
+        )?;
+        if attempt_exists {
+            return Err(invalid(
+                "tree owner Ready recovery will not repeat attempted validation",
+            ));
+        }
+
+        let (projection, _, _) = crate::tree_native_storage::initial_layout(
+            &self.connection,
+            &preparation,
+            preparation
+                .native_storage
+                .as_ref()
+                .ok_or(invalid("tree owner Ready recovery prewrite missing"))?
+                .request(),
+            max,
+        )?;
+        let scope = Scope::capture(self, &projection, max)?;
+        let owner = &preparation
+            .owner_description
+            .as_ref()
+            .ok_or(invalid("tree owner Ready recovery owner missing"))?
+            .intent;
+        let owner_path = scope.parent.join(&owner.published_component);
+        let stage_path = scope.parent.join(&owner.stage_component);
+        let marker_path = owner_path.join(&owner.marker_component);
+        let marker_bytes =
+            encode_history_record(&owner.marker_payload, MAX_OPERATION_BYTES as u64)?;
+        if *payload_hash != ContentId::hash(&marker_bytes)
+            || *payload_length != marker_bytes.len() as u64
+        {
+            return Err(invalid("tree owner Ready recovery payload intent differs"));
+        }
+
+        let created_directory = match observed_owner_action(&progress.records, 1)? {
+            TreeNativeActionObservation::Created { identity } => identity.clone(),
+            _ => {
+                return Err(invalid(
+                    "tree owner Ready prefix directory creation differs",
+                ))
+            }
+        };
+        let published_directory = match observed_owner_action(&progress.records, 3)? {
+            TreeNativeActionObservation::Moved { identity } => identity.clone(),
+            _ => return Err(invalid("tree owner Ready prefix directory publish differs")),
+        };
+        let created_marker = match observed_owner_action(&progress.records, 5)? {
+            TreeNativeActionObservation::Created { identity } => identity.clone(),
+            _ => return Err(invalid("tree owner Ready prefix marker creation differs")),
+        };
+        let materialized_marker = match observed_owner_action(&progress.records, 7)? {
+            TreeNativeActionObservation::Materialized {
+                identity,
+                content_hash,
+                length,
+            } if content_hash == payload_hash && length == payload_length => identity.clone(),
+            _ => {
+                return Err(invalid(
+                    "tree owner Ready prefix marker materialization differs",
+                ))
+            }
+        };
+        if created_directory != published_directory
+            || created_marker != materialized_marker
+            || intent_directory != &published_directory
+            || intent_marker != &materialized_marker
+        {
+            return Err(invalid(
+                "tree owner Ready recovery durable identities differ",
+            ));
+        }
+
+        absent(&stage_path)?;
+        let directory = LockedDirectory::open(&owner_path)?;
+        let marker = LockedFile::open(&marker_path)?;
+        if native(directory.key()?) != published_directory
+            || native(marker.key()?) != materialized_marker
+            || !directory.matches_path(&owner_path)?
+            || !marker.matches_path(&marker_path)?
+        {
+            return Err(invalid(
+                "tree owner Ready recovery current identity differs",
+            ));
+        }
+        sync_extend_platform_fs::verify_regular_file(marker.reader())?;
+        verify_marker(marker.reader(), &marker_bytes)?;
+        owner_membership(&owner_path, &marker_path)?;
+        scope.verify()?;
+        tx.commit()?;
+
+        let attempt = self.tree_owner_attempt(space, transaction, max, &scope)?;
+        self.tree_owner_observed(
+            attempt,
+            TreeNativeActionObservation::OwnerReady {
+                directory: published_directory.clone(),
+                marker: materialized_marker.clone(),
+            },
+            max,
+            || {
+                scope.verify()?;
+                if native(directory.key()?) != published_directory
+                    || native(marker.key()?) != materialized_marker
+                    || !directory.matches_path(&owner_path)?
+                    || !marker.matches_path(&marker_path)?
+                {
+                    return Err(invalid("tree owner Ready recovery held identities changed"));
+                }
+                sync_extend_platform_fs::verify_regular_file(marker.reader())?;
+                verify_marker(marker.reader(), &marker_bytes)?;
+                owner_membership(&owner_path, &marker_path)
+            },
+        )?;
+        drop(marker);
+        drop(directory);
+        drop(scope);
+        let readiness = self.reopen_tree_native_owner_readiness(space, transaction, max)?;
+        drop(coordination);
+        Ok(readiness)
     }
 
     pub(crate) fn tree_owner_state(
@@ -935,6 +1288,21 @@ impl Journal {
     ) -> Result<()> {
         let _coordination = self.acquire_cas_coordination()?;
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        self.tree_owner_observed_in_transaction(attempt, observation, max, verify)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn tree_owner_observed_in_transaction(
+        &self,
+        attempt: Attempt,
+        observation: TreeNativeActionObservation,
+        max: usize,
+        verify: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        if self.connection.is_autocommit() {
+            return Err(invalid("tree observation requires an owned transaction"));
+        }
         let (preparation, progress) =
             self.tree_owner_state(&attempt.scope.space_id, &attempt.scope.transaction_id, max)?;
         let before = self.read_view().audit_local_commit_capacity(
@@ -1026,7 +1394,6 @@ impl Journal {
                 ));
             }
         }
-        tx.commit()?;
         Ok(())
     }
 }

@@ -608,8 +608,10 @@ impl Journal {
         })
     }
 
-    /// Continue only exact observed original lineage. A committed attempt
-    /// without its observation never grants CREATE, WRITE, rename or adoption.
+    /// Reopen exact observed lineage without retrying any native effect. A
+    /// pending attempt can be observed only when an exact original-identity
+    /// rename has already reached its intended slot, or CompleteStep verifies
+    /// the unchanged scope; ambiguous and incomplete effects remain refused.
     pub fn reopen_tree_native_execution(
         &self,
         space: &SpaceId,
@@ -634,6 +636,13 @@ impl Journal {
         if progress.records.len() < 10 {
             return Err(invalid("tree execution recovery original owner incomplete"));
         }
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        enum PendingObservationRecovery {
+            CompleteStep,
+            MoveOriginal,
+            PublishEntry,
+        }
+        let mut pending_observation_recovery = None;
         if progress.layout.awaiting_observation() {
             let ordinal = progress
                 .records
@@ -647,9 +656,23 @@ impl Journal {
                 |row| row.get(0),
             )?;
             if attempted {
-                return Err(invalid(
-                    "tree recovery ambiguous attempted effect cannot retry or adopt",
-                ));
+                let pending = progress
+                    .records
+                    .last()
+                    .ok_or(invalid("tree recovery pending intention absent"))?;
+                let TreeNativeActionPayload::Intended { intent } = &pending.payload else {
+                    return Err(invalid("tree recovery pending record is not an intention"));
+                };
+                pending_observation_recovery = Some(match intent.as_ref() {
+                    I::CompleteStep { .. } => PendingObservationRecovery::CompleteStep,
+                    I::MoveOriginal { .. } => PendingObservationRecovery::MoveOriginal,
+                    I::PublishEntry { .. } => PendingObservationRecovery::PublishEntry,
+                    _ => {
+                        return Err(invalid(
+                            "tree recovery attempted effect is not an exact observable outcome",
+                        ));
+                    }
+                });
             }
         }
         let (projection, _, _) = crate::tree_native_storage::initial_layout(
@@ -862,6 +885,128 @@ impl Journal {
                     .map_err(|_| invalid("tree recovery native fullID encoding"))?,
             })
         };
+        let verify_step_metadata = |step_index: usize, file: &fs::File| -> Result<()> {
+            if let Some(metadata) = preparation
+                .steps
+                .get(step_index)
+                .and_then(|step| step.historical_target_entry.as_ref())
+                .and_then(|entry| entry.metadata.as_ref())
+            {
+                let observed = crate::portable_file_metadata::capture(file)?
+                    .ok_or_else(|| invalid("tree recovery portable metadata unavailable"))?;
+                if !metadata.matches_observed(&observed) {
+                    return Err(invalid("tree recovery portable metadata differs"));
+                }
+            }
+            Ok(())
+        };
+        let mut recovered_observation = None;
+        if let Some(recovery) = pending_observation_recovery {
+            let pending = progress
+                .records
+                .last()
+                .ok_or(invalid("tree recovery pending action absent"))?;
+            let TreeNativeActionPayload::Intended { intent } = &pending.payload else {
+                return Err(invalid("tree recovery pending action is not intended"));
+            };
+            match (recovery, intent.as_ref()) {
+                (
+                    PendingObservationRecovery::MoveOriginal,
+                    I::MoveOriginal {
+                        path,
+                        original,
+                        component,
+                        content,
+                        ..
+                    },
+                ) => {
+                    let source = root.join(path.as_str());
+                    absent(&source)?;
+                    let native_path = execution.owner_path.join(component);
+                    let file = LockedFile::open(&native_path)?;
+                    if file.key()? != key(original)? || !file.matches_path(&native_path)? {
+                        return Err(invalid("tree recovery moved original identity differs"));
+                    }
+                    sync_extend_platform_fs::verify_regular_file(file.reader())?;
+                    verify_content(file.reader(), content)?;
+                    let (kind, identity, previous_content) = live
+                        .remove(path.as_str())
+                        .ok_or(invalid("tree recovery moved original source absent"))?;
+                    if kind != EntryKind::File
+                        || identity != *original
+                        || previous_content.as_ref() != Some(content)
+                        || retained
+                            .insert(component.clone(), (original.clone(), content.clone()))
+                            .is_some()
+                    {
+                        return Err(invalid("tree recovery moved original prefix differs"));
+                    }
+                    recovered_observation = Some(O::Moved {
+                        identity: original.clone(),
+                    });
+                }
+                (
+                    PendingObservationRecovery::PublishEntry,
+                    I::PublishEntry {
+                        path,
+                        component,
+                        creator,
+                        kind,
+                        ..
+                    },
+                ) => {
+                    let stage_path = execution.owner_path.join(component);
+                    let destination = root.join(path.as_str());
+                    absent(&stage_path)?;
+                    let (name, stage_kind, stage_identity, content) = staged
+                        .take()
+                        .ok_or(invalid("tree recovery publication creator absent"))?;
+                    if name != *component || stage_kind != *kind || stage_identity != *creator {
+                        return Err(invalid("tree recovery publication creator differs"));
+                    }
+                    match kind {
+                        EntryKind::File => {
+                            let expected_content = content
+                                .as_ref()
+                                .ok_or(invalid("tree recovery published file content absent"))?;
+                            let file = LockedFile::open(&destination)?;
+                            if file.key()? != key(creator)? || !file.matches_path(&destination)? {
+                                return Err(invalid(
+                                    "tree recovery published file identity differs",
+                                ));
+                            }
+                            sync_extend_platform_fs::verify_regular_file(file.reader())?;
+                            verify_content(file.reader(), expected_content)?;
+                        }
+                        EntryKind::Directory => {
+                            if content.is_some() {
+                                return Err(invalid(
+                                    "tree recovery published directory has content",
+                                ));
+                            }
+                            let directory = LockedDirectory::open(&destination)?;
+                            if directory.key()? != key(creator)?
+                                || !directory.matches_path(&destination)?
+                                || fs::read_dir(&destination)?.next().is_some()
+                            {
+                                return Err(invalid("tree recovery published directory differs"));
+                            }
+                        }
+                    }
+                    if live
+                        .insert(path.as_str().to_owned(), (*kind, creator.clone(), content))
+                        .is_some()
+                    {
+                        return Err(invalid("tree recovery publication target already live"));
+                    }
+                    recovered_observation = Some(O::Moved {
+                        identity: creator.clone(),
+                    });
+                }
+                (PendingObservationRecovery::CompleteStep, I::CompleteStep { .. }) => {}
+                _ => return Err(invalid("tree recovery pending action kind changed")),
+            }
+        }
         for (relative, (kind, identity, content)) in live {
             let path = root.join(&relative);
             execution.scope.expected.insert(relative, kind);
@@ -884,20 +1029,20 @@ impl Journal {
             execution.members.insert(path.clone());
             execution.add_file(path, key(&identity)?, content)?;
         }
-        if let Some((component, kind, identity, content)) = staged {
+        if let Some((component, kind, identity, content)) = staged.as_ref() {
             let path = execution.owner_path.join(component);
             execution.members.insert(path.clone());
-            let expected = key(&identity)?;
-            execution.resumed_creator = Some(if kind == EntryKind::File {
-                let content = content.ok_or(invalid(
+            let expected = key(identity)?;
+            execution.resumed_creator = Some(if *kind == EntryKind::File {
+                let content = content.as_ref().ok_or(invalid(
                     "tree recovery unsealed staged file cannot resume writer",
                 ))?;
                 let file = LockedFile::open(&path)?;
                 if file.key()? != expected || !file.matches_path(&path)? {
                     return Err(invalid("tree recovery original staged file fullID changed"));
                 }
-                verify_content(file.reader(), &content)?;
-                ResumedCreator::File(file, expected, content)
+                verify_content(file.reader(), content)?;
+                ResumedCreator::File(file, expected, content.clone())
             } else {
                 // A Created observation retains identity, not the original
                 // live directory creator. No sealing phase has consumed that
@@ -908,8 +1053,104 @@ impl Journal {
                 ));
             });
         }
+        if let Some(recovery) = pending_observation_recovery {
+            let pending = progress
+                .records
+                .last()
+                .ok_or(invalid("tree recovery pending parent intent absent"))?;
+            let TreeNativeActionPayload::Intended { intent } = &pending.payload else {
+                return Err(invalid("tree recovery pending parent is not intended"));
+            };
+            match (recovery, intent.as_ref()) {
+                (
+                    PendingObservationRecovery::MoveOriginal,
+                    I::MoveOriginal { path, parent, .. },
+                ) => {
+                    execution.parent(path, parent)?;
+                }
+                (
+                    PendingObservationRecovery::PublishEntry,
+                    I::PublishEntry {
+                        path,
+                        parent,
+                        kind,
+                        step_index,
+                        ..
+                    },
+                ) => {
+                    execution.parent(path, parent)?;
+                    if *kind == EntryKind::File {
+                        let native_path = root.join(path.as_str());
+                        let file = execution
+                            .scope
+                            .files
+                            .iter()
+                            .find(|file| file.path == native_path)
+                            .ok_or(invalid("tree recovered published file guard absent"))?;
+                        verify_step_metadata(*step_index, file.held.reader())?;
+                    }
+                }
+                _ => {}
+            }
+        }
         execution.verify()?;
-        if progress.records.len() == 10 {
+        if let Some(recovery) = pending_observation_recovery {
+            let intended = progress
+                .records
+                .last()
+                .ok_or(invalid("tree recovery intended action absent"))?;
+            let TreeNativeActionPayload::Intended { intent } = &intended.payload else {
+                return Err(invalid("tree recovery terminal is not an intention"));
+            };
+            let observation = match (recovery, intent.as_ref()) {
+                (
+                    PendingObservationRecovery::CompleteStep,
+                    I::CompleteStep {
+                        original,
+                        published,
+                        ..
+                    },
+                ) => {
+                    if staged.is_some() {
+                        return Err(invalid(
+                            "tree completion recovery has an unconsumed creator",
+                        ));
+                    }
+                    O::StepComplete {
+                        original: original.clone(),
+                        published: published.clone(),
+                    }
+                }
+                (PendingObservationRecovery::MoveOriginal, I::MoveOriginal { .. }) => {
+                    recovered_observation.ok_or(invalid(
+                        "tree move recovery lacks exact post-state observation",
+                    ))?
+                }
+                (PendingObservationRecovery::PublishEntry, I::PublishEntry { .. }) => {
+                    recovered_observation.ok_or(invalid(
+                        "tree publication recovery lacks exact post-state observation",
+                    ))?
+                }
+                _ => return Err(invalid("tree recovery pending action kind changed")),
+            };
+            let raw_attempt: String = self.connection.query_row(
+                "SELECT request FROM main.tree_native_action_attempts
+                 WHERE transaction_id=?1 AND action_ordinal=?2",
+                rusqlite::params![transaction.as_str(), intended.action_ordinal as i64],
+                |row| row.get(0),
+            )?;
+            let attempt: Attempt = serde_json::from_str(&raw_attempt)?;
+            if attempt.action_ordinal != intended.action_ordinal
+                || attempt.intended_record_index != intended.record_index
+                || attempt.intended_record_hash != hash(intended)?
+                || attempt.scope != intended.scope
+            {
+                return Err(invalid("tree recovery durable attempt differs"));
+            }
+            self.tree_owner_observed_in_transaction(attempt, observation, max, || {
+                execution.verify()
+            })?;
+        } else if progress.records.len() == 10 {
             let next = progress
                 .layout
                 .next_intent()
