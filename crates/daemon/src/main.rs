@@ -1643,12 +1643,18 @@ fn run_cli(
 fn read_tree_budgets(
     path: &std::path::Path,
 ) -> Result<sync_extend_reconcile::TreeRestoreBudgets, Box<dyn std::error::Error>> {
-    let file = std::fs::File::open(path)?;
-    let mut bytes = Vec::new();
-    file.take(65537).read_to_end(&mut bytes)?;
-    if bytes.len() > 65536 {
-        return Err("TREE budgets exceed 64 KiB".into());
-    }
+    #[cfg(target_os = "android")]
+    let bytes = config_file::read(path, 65_536)?;
+    #[cfg(not(target_os = "android"))]
+    let bytes = {
+        let file = std::fs::File::open(path)?;
+        let mut bytes = Vec::new();
+        file.take(65_537).read_to_end(&mut bytes)?;
+        if bytes.len() > 65_536 {
+            return Err("TREE budgets exceed 64 KiB".into());
+        }
+        bytes
+    };
     Ok(serde_json::from_slice(&bytes)?)
 }
 
@@ -1656,12 +1662,18 @@ fn read_local_limits(
     path: Option<&std::path::Path>,
 ) -> Result<sync_extend_core_model::limits::LocalLimits, Box<dyn std::error::Error>> {
     let limits: sync_extend_core_model::limits::LocalLimits = if let Some(path) = path {
-        let file = std::fs::File::open(path)?;
-        let mut bytes = Vec::new();
-        file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
-        if bytes.len() > 64 * 1024 {
-            return Err("limits configuration exceeds 64 KiB".into());
-        }
+        #[cfg(target_os = "android")]
+        let bytes = config_file::read(path, 64 * 1024)?;
+        #[cfg(not(target_os = "android"))]
+        let bytes = {
+            let file = std::fs::File::open(path)?;
+            let mut bytes = Vec::new();
+            file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+            if bytes.len() > 64 * 1024 {
+                return Err("limits configuration exceeds 64 KiB".into());
+            }
+            bytes
+        };
         serde_json::from_slice(&bytes)?
     } else {
         Default::default()

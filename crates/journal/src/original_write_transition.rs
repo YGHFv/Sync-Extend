@@ -73,6 +73,17 @@ pub enum OriginalJournalTransitionFailure {
     },
 }
 
+fn effective_original_planner_entries(
+    configured_max_entries: usize,
+    inspection: NodeInspectionBounds,
+) -> Result<usize> {
+    inspection.validate()?;
+    crate::storage_policy::validate(configured_max_entries)?;
+    let effective = configured_max_entries.min(inspection.max_entries);
+    crate::storage_policy::validate(effective)?;
+    Ok(effective)
+}
+
 impl Journal {
     /// Requires a CREATE-issued main handoff retained from original assembly.
     /// Original restored metadata evidence alone cannot enter this branch.
@@ -90,6 +101,22 @@ impl Journal {
         limits: [u64; 3],
         max_write_bytes: u64,
     ) -> std::result::Result<OriginalJournalWriteTransition, OriginalJournalTransitionFailure> {
+        // The configured policy and the inspected archive have distinct
+        // limits. Carry their intersection into the planner before ending the
+        // read-only owner or opening any writer-capable original connection.
+        let configured_max_entries = self.max_storage_entries;
+        let max_entries = match effective_original_planner_entries(configured_max_entries, bounds)
+        {
+            Ok(max_entries) => max_entries,
+            Err(error) => {
+                return Err(OriginalJournalTransitionFailure::Read {
+                    journal: Box::new(self),
+                    wal: Box::new(wal),
+                    rollback: Box::new(rollback),
+                    error,
+                });
+            }
+        };
         let verify = || -> Result<()> {
             self.verify_original_created_image()?;
             if !self.connection.is_autocommit()
@@ -183,7 +210,16 @@ impl Journal {
                 });
             }
         };
-        let max_entries = handoff.max_storage_entries();
+        if handoff.max_storage_entries() != configured_max_entries {
+            return Err(OriginalJournalTransitionFailure::ReadonlyHandoff {
+                handoff: Box::new(handoff),
+                wal: Box::new(wal),
+                rollback: Box::new(rollback),
+                error: JournalError::Invariant(
+                    "original storage policy changed before write handoff",
+                ),
+            });
+        }
         let (main, cas) = match handoff.take_original_write_inputs() {
             Ok(inputs) => inputs,
             Err(error) => {
