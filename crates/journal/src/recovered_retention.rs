@@ -101,8 +101,8 @@ impl RecoveredRetentionMapping {
     }
 }
 
-/// All source GC pin families share the production predicate. Unknown nonempty
-/// families are rejected by the original complete provenance audit beforehand.
+/// Original pin families used by the v1 receipt's historical before/after check.
+/// A new retention request also captures independent recovered owners below.
 pub(crate) fn original_pins(connection: &Connection) -> Result<BTreeSet<ContentId>> {
     let mut statement = connection.prepare(
         "SELECT content_id FROM main.snapshot_objects
@@ -134,6 +134,36 @@ pub(crate) fn original_pins(connection: &Connection) -> Result<BTreeSet<ContentI
         }
     }
     Ok(result)
+}
+
+fn pins_for_new_mapping(
+    connection: &Connection,
+    records: &[RecoveredRetentionAudit],
+) -> Result<BTreeSet<ContentId>> {
+    let mut pins = original_pins(connection)?;
+    let mut add = |id: ContentId| -> Result<()> {
+        pins.insert(id);
+        if pins.len() > MAX_RECOVERED_PINS {
+            return Err(JournalError::Invariant("recovered retention pin set bound"));
+        }
+        Ok(())
+    };
+    for record in records.iter().filter(|record| record.release.is_none()) {
+        for id in &record.mapping.pins {
+            add(id.clone())?;
+        }
+    }
+    for id in crate::unix_recovered_retention::active_pins(connection)? {
+        add(id)?;
+    }
+    let mut chunks = connection.prepare(
+        "SELECT DISTINCT content_id FROM main.native_history_hold_objects
+         WHERE kind='cas_chunk' ORDER BY content_id LIMIT 513",
+    )?;
+    for id in chunks.query_map([], |row| row.get::<_, String>(0))? {
+        add(id?.parse()?)?;
+    }
+    Ok(pins)
 }
 
 pub(crate) fn audit(connection: &Connection) -> Result<Vec<RecoveredRetentionAudit>> {
@@ -221,7 +251,8 @@ fn audit_inner(
         if let Some(release) = &release {
             if release.mapping_digest != mapping_digest
                 || release.pins_digest != mapping.pins_digest()?
-                || release.generation < mapping.generation
+                || release.generation <= mapping.generation
+                || release.session == mapping.session
                 || release.native_keys[..3] != mapping.native_keys[..3]
             {
                 return Err(JournalError::Invariant(
@@ -415,7 +446,7 @@ impl JournalBackupImage {
                     "recovered retention owner or requested pin bound",
                 ));
             }
-            let mut pins = original_pins(connection)?;
+            let mut pins = pins_for_new_mapping(connection, &records)?;
             pins.extend(extra.iter().cloned());
             if pins.is_empty() || pins.len() > MAX_RECOVERED_PINS {
                 return Err(JournalError::Invariant(
@@ -457,7 +488,7 @@ pub(crate) fn insert_mapping(
             "recovered retention distinct bounded owner",
         ));
     }
-    let source = original_pins(connection)?;
+    let source = pins_for_new_mapping(connection, &before)?;
     if !source.is_subset(&mapping.pins) {
         return Err(JournalError::Invariant(
             "recovered retention omitted an original history pin",
