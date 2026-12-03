@@ -17,6 +17,9 @@ mod reacquire;
 pub use reacquire::{ReacquiredOriginalUnixNode, UnixGenerationReacquireFailure, ClosedReacquiredUnixGeneration};
 pub use layout::{ArchiveBounds, ArchiveRole, FramedNodeArchive};
 pub use verifier::VerifiedNodeStateArchive;
+#[path = "node_archive/config_mapping.rs"]
+mod config_mapping;
+pub use config_mapping::ExplicitOriginalConfigMapping;
 mod plan;
 pub use plan::{PreparedUnixNodeRestore, UnixNodeRestoreBounds};
 mod restore;

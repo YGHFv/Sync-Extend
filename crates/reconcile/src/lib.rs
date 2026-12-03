@@ -1793,6 +1793,8 @@ mod original_managed_cas;
 
 #[cfg(windows)]
 pub use node_archive::ExplicitOriginalConfigMapping;
+#[cfg(target_os = "linux")]
+pub use unix_node_archive::ExplicitOriginalConfigMapping;
 
 #[cfg(windows)]
 mod explicit_credential_mapping;

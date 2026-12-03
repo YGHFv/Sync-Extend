@@ -1,6 +1,6 @@
 //! Explicit offline configuration mapping; no credentials, ACL adoption or listener activation.
-use super::portable_source::{path_equal, path_within};
 use super::{ArchiveRole, VerifiedNodeStateArchive};
+use crate::path_comparison::{path_equal, path_within};
 use crate::{ReconcileError, Result};
 use std::path::{Component, Path};
 use sync_extend_core_model::{config::Config, ContentId};
@@ -26,6 +26,24 @@ fn root(path: &Path) -> Result<()> {
             "explicit normalized config root required",
         ));
     }
+    // Path::components normalizes repeated separators and interior `.`. Check
+    // the original Unix spelling before it can be used as mapping evidence.
+    #[cfg(not(windows))]
+    {
+        let spelling = path.to_str().ok_or(ReconcileError::Invariant(
+            "explicit UTF8 normalized config root required",
+        ))?;
+        if spelling.contains(['\\', '\0'])
+            || spelling
+                .split('/')
+                .skip(1)
+                .any(|part| part.is_empty() || matches!(part, "." | ".."))
+        {
+            return Err(ReconcileError::Invariant(
+                "explicit normalized config root required",
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -33,6 +51,8 @@ impl VerifiedNodeStateArchive {
     /// Only an explicitly captured config with no external credentials/TLS
     /// references is accepted here. Secret and ACL mappings require separate
     /// actual protected-object contracts and remain refused by this API.
+    /// The byte bound covers original plus mapped payloads, not peak parsing
+    /// memory. Unix roots must be normalized and targets independent of sources.
     pub fn map_explicit_original_config(
         &self,
         name: &str,
@@ -44,6 +64,22 @@ impl VerifiedNodeStateArchive {
         root(original_data)?;
         root(new_data)?;
         root(new_worktree)?;
+        #[cfg(not(windows))]
+        {
+            root(self.original_worktree())?;
+            if let Some(data) = self.original_config_data() {
+                root(data)?;
+            }
+            if [new_data, new_worktree].iter().any(|target| {
+                [original_data, self.original_worktree()]
+                    .iter()
+                    .any(|source| path_within(target, source) || path_within(source, target))
+            }) {
+                return Err(ReconcileError::Invariant(
+                    "independent original Unix config mapping roots required",
+                ));
+            }
+        }
         if path_within(new_data, new_worktree)
             || path_within(new_worktree, new_data)
             || max_combined_bytes == 0
@@ -75,6 +111,13 @@ impl VerifiedNodeStateArchive {
         let mut config: Config = serde_json::from_slice(source)
             .map_err(|_| ReconcileError::Invariant("original config encoding"))?;
         config.validate()?;
+        #[cfg(not(windows))]
+        {
+            root(&config.data_dir)?;
+            if let Some(worktree) = &config.worktree {
+                root(worktree)?;
+            }
+        }
         if !path_equal(&config.data_dir, original_data)
             || config
                 .worktree
