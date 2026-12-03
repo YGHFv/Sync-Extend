@@ -39,6 +39,8 @@ impl ArchiveBounds {
 pub enum ArchiveRole {
     Journal,
     DeviceSecret,
+    StorageDescriptor,
+    StorageTraffic,
     CasObject { content_id: ContentId },
     PeerApproval { device_id: DeviceId },
     ExplicitConfig { name: String },
@@ -96,6 +98,8 @@ fn validate_roles(
     let mut seen = BTreeSet::new();
     let mut journal = 0;
     let mut secret = 0;
+    let mut storage = 0;
+    let mut traffic = 0;
     for section in sections {
         check_deadline(deadline)?;
         let key = serde_json::to_vec(&section.role)?;
@@ -113,6 +117,18 @@ fn validate_roles(
                 secret += 1;
                 if section.bytes == 0 || section.bytes > 4096 {
                     return Err(ReconcileError::Invariant("node protected identity size"));
+                }
+            }
+            ArchiveRole::StorageDescriptor => {
+                storage += 1;
+                if section.bytes == 0 || section.bytes > 16 * 1024 * 1024 {
+                    return Err(ReconcileError::Invariant("Storage descriptor bound"));
+                }
+            }
+            ArchiveRole::StorageTraffic => {
+                traffic += 1;
+                if section.bytes < 512 || section.bytes > 256 * 1024 * 1024 {
+                    return Err(ReconcileError::Invariant("Storage traffic image bound"));
                 }
             }
             ArchiveRole::CasObject { content_id } => {
@@ -137,6 +153,11 @@ fn validate_roles(
             }
         }
     }
+    if storage != traffic || storage > 1 {
+        return Err(ReconcileError::Invariant(
+            "paired Storage descriptor/traffic roles required",
+        ));
+    }
     if journal != 1 || secret != 1 {
         return Err(ReconcileError::Invariant(
             "one original Journal and protected identity required",
@@ -146,12 +167,64 @@ fn validate_roles(
 }
 
 impl FramedNodeArchive {
+    /// Metadata about a checked Storage frame; no read/write handles or restore authority.
+    pub fn storage_frame_summary(&self) -> Result<StorageFrameSummary> {
+        let mut cas_objects = 0;
+        let mut cas_bytes = 0u64;
+        for section in &self.header.sections {
+            check_deadline(self.execution_deadline)?;
+            match section.role {
+                ArchiveRole::CasObject { .. } => {
+                    cas_objects += 1;
+                    cas_bytes = cas_bytes
+                        .checked_add(section.bytes)
+                        .ok_or(ReconcileError::ResourceLimit("storage frame CAS bytes"))?;
+                }
+                ArchiveRole::PeerApproval { .. } | ArchiveRole::ExplicitConfig { .. } => {
+                    return Err(ReconcileError::Invariant(
+                        "worktree section in storage frame",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let size =
+            |role| {
+                self.section(&role).map(|value| value.len() as u64).ok_or(
+                    ReconcileError::Invariant("required Storage archive section absent"),
+                )
+            };
+        Ok(StorageFrameSummary {
+            digest: self.digest.clone(),
+            space: self.header.space.clone(),
+            device: self.header.device.clone(),
+            source_schema: self.header.source_schema,
+            sections: self.header.sections.len(),
+            journal_bytes: size(ArchiveRole::Journal)?,
+            descriptor_bytes: size(ArchiveRole::StorageDescriptor)?,
+            traffic_bytes: size(ArchiveRole::StorageTraffic)?,
+            cas_objects,
+            cas_bytes,
+        })
+    }
+
     pub(crate) fn assemble(
         space: SpaceId,
         device: DeviceId,
         snapshot: Option<SnapshotId>,
         source_schema: u32,
-        mut sources: Vec<SourceSection>,
+        sources: Vec<SourceSection>,
+        bounds: ArchiveBounds,
+    ) -> Result<Self> {
+        Self::assemble_ref(space, device, snapshot, source_schema, &sources, bounds)
+    }
+
+    pub(crate) fn assemble_ref(
+        space: SpaceId,
+        device: DeviceId,
+        snapshot: Option<SnapshotId>,
+        source_schema: u32,
+        sources: &[SourceSection],
         bounds: ArchiveBounds,
     ) -> Result<Self> {
         bounds.validate()?;
@@ -160,7 +233,7 @@ impl FramedNodeArchive {
         }
         // Order by canonical metadata bytes, never by caller filesystem enumeration.
         let mut keyed = sources
-            .drain(..)
+            .iter()
             .map(|section| Ok((serde_json::to_vec(&section.role)?, section)))
             .collect::<Result<Vec<_>>>()?;
         keyed.sort_by(|left, right| left.0.cmp(&right.0));
@@ -173,6 +246,18 @@ impl FramedNodeArchive {
             })
             .collect();
         validate_roles(&sections, &device, None)?;
+        if snapshot.is_some()
+            && sections.iter().any(|section| {
+                matches!(
+                    section.role,
+                    ArchiveRole::StorageDescriptor | ArchiveRole::StorageTraffic
+                )
+            })
+        {
+            return Err(ReconcileError::Invariant(
+                "worktree-free Storage archive cannot claim a current local snapshot",
+            ));
+        }
         let header = Header {
             format_version: 1,
             space,
@@ -274,6 +359,18 @@ impl FramedNodeArchive {
             ));
         }
         validate_roles(&header.sections, &header.device, deadline)?;
+        if header.snapshot.is_some()
+            && header.sections.iter().any(|section| {
+                matches!(
+                    section.role,
+                    ArchiveRole::StorageDescriptor | ArchiveRole::StorageTraffic
+                )
+            })
+        {
+            return Err(ReconcileError::Invariant(
+                "worktree-free Storage archive snapshot role differs",
+            ));
+        }
         let mut previous = None;
         let mut offset = payload_start;
         let mut section_offsets = BTreeMap::new();
@@ -322,6 +419,20 @@ impl FramedNodeArchive {
         let &(start, end) = self.section_offsets.get(&key)?;
         self.bytes.get(start..end)
     }
+}
+
+#[derive(Serialize)]
+pub struct StorageFrameSummary {
+    digest: ContentId,
+    space: SpaceId,
+    device: DeviceId,
+    source_schema: u32,
+    sections: usize,
+    journal_bytes: u64,
+    descriptor_bytes: u64,
+    traffic_bytes: u64,
+    cas_objects: usize,
+    cas_bytes: u64,
 }
 
 impl FramedNodeArchive {

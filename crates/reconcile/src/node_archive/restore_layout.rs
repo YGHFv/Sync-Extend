@@ -164,7 +164,8 @@ impl VerifiedNodeStateArchive {
             NodeConfigRestoreScope::Ordinary => (
                 None,
                 self.original_worktree(),
-                self.original_config_data().unwrap_or(self.original_worktree()),
+                self.original_config_data()
+                    .unwrap_or(self.original_worktree()),
             ),
             NodeConfigRestoreScope::InspectionOnly => {
                 return Err(ReconcileError::Invariant(
@@ -269,6 +270,11 @@ impl VerifiedNodeStateArchive {
                     "node layout original section byte bound",
                 ))?;
             let file = match role {
+                ArchiveRole::StorageDescriptor | ArchiveRole::StorageTraffic => {
+                    return Err(ReconcileError::Invariant(
+                        "Storage archive cannot issue LocalWorktree restore authority",
+                    ))
+                }
                 ArchiveRole::Journal => NodeRestoreFile::Journal,
                 ArchiveRole::DeviceSecret => NodeRestoreFile::ProtectedDeviceIdentity,
                 ArchiveRole::CasObject { content_id } => {

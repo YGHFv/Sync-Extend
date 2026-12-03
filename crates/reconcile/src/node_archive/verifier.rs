@@ -74,6 +74,16 @@ impl FramedNodeArchive {
                 sync_extend_journal::JournalError::Invariant("node semantic absolute deadline")
             })
         };
+        if self.roles().any(|role| {
+            matches!(
+                role,
+                ArchiveRole::StorageDescriptor | ArchiveRole::StorageTraffic
+            )
+        }) {
+            return Err(ReconcileError::Invariant(
+                "Storage archive requires its worktree-free verifier and native target preparation",
+            ));
+        }
         let bytes = self
             .section(&ArchiveRole::Journal)
             .ok_or(ReconcileError::Invariant("node Journal image absent"))?;
@@ -349,7 +359,8 @@ impl FramedNodeArchive {
                     protected.extend(file.chunks.into_iter().map(|chunk| chunk.content_id));
                 }
                 for (id, length) in JournalBackupImage::recovered_unix_source_chunk_lengths(
-                    audited_rows, inspection.capacity.inventory.max_rows as usize,
+                    audited_rows,
+                    inspection.capacity.inventory.max_rows as usize,
                 )? {
                     check()?;
                     files.add_chunk(id.clone(), length)?;

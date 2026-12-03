@@ -24,6 +24,21 @@ const MAX_HASH: u64 = 64 * 1024 * 1024;
 
 #[derive(Subcommand)]
 pub(super) enum Action {
+    /// Inspect Storage archive framing, content digests, and section sizes offline.
+    InspectStorageFrame {
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long)]
+        digest: ContentId,
+        #[arg(long)]
+        max_bytes: u64,
+        #[arg(long)]
+        max_sections: usize,
+        #[arg(long)]
+        max_metadata_bytes: usize,
+        #[arg(long, default_value_t = 60_000, value_parser = clap::value_parser!(u64).range(1..=60000))]
+        timeout_ms: u64,
+    },
     /// Restore an ordinary archive into fresh empty roots, then close generation0.
     RestoreStopped {
         #[arg(long)]
@@ -134,7 +149,11 @@ struct OperationAndCloseFailure {
 
 impl fmt::Display for OperationAndCloseFailure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}; original resource close: {}", self.first, self.close)
+        write!(
+            out,
+            "{}; original resource close: {}",
+            self.first, self.close
+        )
     }
 }
 
@@ -319,6 +338,47 @@ fn prepare_mapping(request_path: &Path, output: Option<&Path>) -> Result<Prepare
 
 pub(super) fn run(action: &Action) -> Result<()> {
     match action {
+        Action::InspectStorageFrame {
+            archive,
+            digest,
+            max_bytes,
+            max_sections,
+            max_metadata_bytes,
+            timeout_ms,
+        } => {
+            let deadline = Instant::now() + Duration::from_millis(*timeout_ms);
+            normal_absolute(archive)?;
+            let bounds = ArchiveBounds {
+                sections: *max_sections,
+                metadata_bytes: *max_metadata_bytes,
+                archive_bytes: *max_bytes,
+            };
+            bounds.validate()?;
+            let maximum = usize::try_from(*max_bytes)?;
+            let source = UnixProtectedArtifactSource::open_original(archive, maximum, true)?;
+            let work = (|| -> Result<_> {
+                let bytes = source.read_bounded_until(deadline)?;
+                let frame =
+                    FramedNodeArchive::verify_framing_until(bytes, digest, bounds, deadline)?;
+                frame.storage_frame_summary().map_err(Into::into)
+            })();
+            let close = source
+                .close_retaining()
+                .map_err(|failure| failure.close_remaining().retain_and_report());
+            match (work, close) {
+                (Ok(summary), Ok(closed)) => {
+                    remaining(deadline)?;
+                    super::print(
+                        &serde_json::json!({"storage_frame":summary,"input_closed_descriptors":closed.actual_closed_descriptors()}),
+                    )
+                }
+                (Err(error), Ok(_)) => Err(error),
+                (Ok(_), Err(error)) => Err(error.into()),
+                (Err(first), Err(close)) => {
+                    Err(Box::new(OperationAndCloseFailure { first, close }))
+                }
+            }
+        }
         Action::RestoreStopped { request } => super::print(&restore::run(request, None)?),
         Action::ResumeStopped { request, previous } => {
             super::print(&restore::run(request, Some(previous))?)
