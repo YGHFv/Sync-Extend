@@ -4,6 +4,7 @@ use crate::{ReconcileError, Result};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Component, Path, PathBuf},
+    time::Instant,
 };
 use sync_extend_core_model::{ContentId, EntryId, EntryKind, Manifest, PortableEntryMetadata};
 use sync_extend_journal::{JournalBackupImage, NativeHistoryPreparedProjectionEvidence, NodeInspectionBounds};
@@ -84,6 +85,7 @@ pub struct PreparedUnixNodeRestore<'archive> {
     pub(super) bounds: UnixNodeRestoreBounds,
     pub(super) inspection: NodeInspectionBounds,
     pub(super) total_bytes: u64,
+    pub(super) execution_deadline: Option<Instant>,
 }
 
 fn root(path: &Path) -> Result<()> {
@@ -116,7 +118,7 @@ impl VerifiedNodeStateArchive {
         inspection: NodeInspectionBounds,
         bounds: UnixNodeRestoreBounds,
     ) -> Result<PreparedUnixNodeRestore<'archive>> {
-        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, false)
+        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, false, None)
     }
 
     /// Preserve every original native row and hold as inert history while
@@ -129,7 +131,20 @@ impl VerifiedNodeStateArchive {
         inspection: NodeInspectionBounds,
         bounds: UnixNodeRestoreBounds,
     ) -> Result<PreparedUnixNodeRestore<'archive>> {
-        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, true)
+        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, true, None)
+    }
+
+    /// Bound planning and the resulting original restore/close to the caller's
+    /// existing absolute deadline. Filesystem calls are cooperatively checked.
+    pub fn prepare_unix_restore_with_native_history_until<'archive>(
+        &'archive self,
+        data: &Path,
+        worktree: &Path,
+        inspection: NodeInspectionBounds,
+        bounds: UnixNodeRestoreBounds,
+        deadline: Instant,
+    ) -> Result<PreparedUnixNodeRestore<'archive>> {
+        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, true, Some(deadline))
     }
 
     fn prepare_unix_restore_inner<'archive>(
@@ -139,7 +154,9 @@ impl VerifiedNodeStateArchive {
         inspection: NodeInspectionBounds,
         bounds: UnixNodeRestoreBounds,
         native_history: bool,
+        execution_deadline: Option<Instant>,
     ) -> Result<PreparedUnixNodeRestore<'archive>> {
+        check_execution(execution_deadline)?;
         bounds.validate()?;
         inspection.validate()?;
         root(data)?;
@@ -165,26 +182,36 @@ impl VerifiedNodeStateArchive {
                 "Unix node configuration requires separate verified deployment mapping",
             ));
         }
-        let image = JournalBackupImage::from_current_node_image(
-            self.journal_bytes()?.to_vec(),
-            self.journal_digest.as_str(),
-            bounds.maximum_journal_bytes,
-            self.space(),
-            inspection,
-        )?;
+        let image_inspection = remaining_inspection(execution_deadline, inspection)?;
+        let image = inspect_until(execution_deadline, || {
+            Ok(JournalBackupImage::from_current_node_image(
+                self.journal_bytes()?.to_vec(), self.journal_digest.as_str(),
+                bounds.maximum_journal_bytes, self.space(), image_inspection,
+            )?)
+        })?;
+        let projection_inspection = remaining_inspection(execution_deadline, inspection)?;
         let (mapped, native_projection) = if native_history {
-            let (image, evidence) = image.prepare_native_history_projection(
-                self.space(), self.device(), self.original_worktree(), worktree,
-                inspection, bounds.maximum_journal_bytes,
-            )?.into_parts();
+            // These bounds are persisted in canonical native-history evidence.
+            // Tighten actual work through the absolute scope, never its proof.
+            let (image, evidence) = inspect_until(execution_deadline, || {
+                Ok(image.prepare_native_history_projection(
+                    self.space(), self.device(), self.original_worktree(), worktree,
+                    inspection, bounds.maximum_journal_bytes,
+                )?)
+            })?.into_parts();
             (image, Some(evidence))
         } else {
-            (image.mapped_portable_worktree_image(
-                self.space(), self.original_worktree(), worktree, inspection,
-                bounds.maximum_journal_bytes,
-            )?, None)
+            (inspect_until(execution_deadline, || {
+                Ok(image.mapped_portable_worktree_image(
+                    self.space(), self.original_worktree(), worktree,
+                    projection_inspection, bounds.maximum_journal_bytes,
+                )?)
+            })?, None)
         };
-        let manifest = self.current_node_manifest(inspection)?;
+        let manifest_inspection = remaining_inspection(execution_deadline, inspection)?;
+        let manifest = inspect_until(execution_deadline, || {
+            self.current_node_manifest(manifest_inspection)
+        })?;
         let mut directories = BTreeSet::from([
             Slot::new(true, &["cas"]),
             Slot::new(true, &["cas", "objects"]),
@@ -196,6 +223,7 @@ impl VerifiedNodeStateArchive {
         // its entire admitted creator capacity alongside all sidecar bounds.
         let mut total = bounds.maximum_journal_bytes as u64;
         for role in self.archive.roles() {
+            check_execution(execution_deadline)?;
             let slot = match role {
                 ArchiveRole::Journal => continue,
                 ArchiveRole::DeviceSecret => Slot::new(true, &["device.secret"]),
@@ -221,12 +249,13 @@ impl VerifiedNodeStateArchive {
                 PlannedFile {
                     source: Content::Section(role.clone()),
                     bytes: bytes.len() as u64,
-                    digest: ContentId::hash(bytes),
+                    digest: hash_until(bytes, execution_deadline)?,
                     projected: None,
                 },
             );
         }
         for entry in manifest.entries.values() {
+            check_execution(execution_deadline)?;
             let parts: Vec<_> = entry.path.as_str().split('/').map(str::to_owned).collect();
             if parts.first().is_some_and(|name| name == ".sync-extend") {
                 return Err(ReconcileError::Invariant(
@@ -309,6 +338,7 @@ impl VerifiedNodeStateArchive {
             ));
         }
         for slot in files.keys().chain(directories.iter()) {
+            check_execution(execution_deadline)?;
             if slot.parts.is_empty()
                 || slot.parts.len() > 128
                 || slot.parts.iter().any(|part| {
@@ -328,6 +358,7 @@ impl VerifiedNodeStateArchive {
         }
         let mut directories: Vec<_> = directories.into_iter().collect();
         directories.sort_by(|a, b| (a.parts.len(), a).cmp(&(b.parts.len(), b)));
+        check_execution(execution_deadline)?;
         Ok(PreparedUnixNodeRestore {
             archive: self,
             data: data.into(),
@@ -340,11 +371,15 @@ impl VerifiedNodeStateArchive {
             bounds,
             inspection,
             total_bytes: total,
+            execution_deadline,
         })
     }
 }
 
 impl PreparedUnixNodeRestore<'_> {
+    pub(super) fn check_execution(&self) -> Result<()> {
+        check_execution(self.execution_deadline)
+    }
     pub fn native_projection_evidence(&self) -> Option<&NativeHistoryPreparedProjectionEvidence> {
         self.native_projection.as_ref()
     }
@@ -355,7 +390,8 @@ impl PreparedUnixNodeRestore<'_> {
         self.archive.digest()
     }
     pub(super) fn chunks<'a>(&'a self, file: &PlannedFile) -> Result<Vec<&'a [u8]>> {
-        match &file.source {
+        self.check_execution()?;
+        let chunks = match &file.source {
             Content::Section(role) => Ok(vec![self.archive.archive.section(role).ok_or(
                 ReconcileError::Invariant("verified Unix section disappeared"),
             )?]),
@@ -373,6 +409,7 @@ impl PreparedUnixNodeRestore<'_> {
                     .chunks
                     .iter()
                     .map(|chunk| {
+                        self.check_execution()?;
                         self.archive
                             .archive
                             .section(&ArchiveRole::CasObject {
@@ -382,8 +419,57 @@ impl PreparedUnixNodeRestore<'_> {
                                 "verified Unix ordered chunk disappeared",
                             ))
                     })
-                    .collect()
+                    .collect::<Result<Vec<_>>>()
             }
-        }
+        }?;
+        self.check_execution()?;
+        Ok(chunks)
     }
+}
+
+pub(super) fn check_execution(deadline: Option<Instant>) -> Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(ReconcileError::ResourceLimit(
+            "original Unix restore absolute deadline",
+        ));
+    }
+    Ok(())
+}
+fn remaining_inspection(
+    deadline: Option<Instant>,
+    mut bounds: NodeInspectionBounds,
+) -> Result<NodeInspectionBounds> {
+    check_execution(deadline)?;
+    if let Some(end) = deadline {
+        bounds.max_query_time = bounds.max_query_time.min(
+            end.checked_duration_since(Instant::now())
+                .filter(|value| !value.is_zero())
+                .ok_or(ReconcileError::ResourceLimit(
+                    "original Unix restore SQL remaining deadline",
+                ))?,
+        );
+    }
+    bounds.validate()?;
+    Ok(bounds)
+}
+// Only immutable image/manifest preparation passes through this helper. Native
+// owners use their own retained deadline rather than escaping an inspection scope.
+fn inspect_until<T>(deadline: Option<Instant>, work: impl FnOnce() -> Result<T>) -> Result<T> {
+    check_execution(deadline)?;
+    let result = match deadline {
+        Some(end) => JournalBackupImage::with_original_inspection_deadline(end, work),
+        None => work(),
+    }?;
+    check_execution(deadline)?;
+    Ok(result)
+}
+
+pub(super) fn hash_until(bytes: &[u8], deadline: Option<Instant>) -> Result<ContentId> {
+    let mut hash = blake3::Hasher::new();
+    for part in bytes.chunks(64 * 1024) {
+        check_execution(deadline)?;
+        hash.update(part);
+    }
+    check_execution(deadline)?;
+    Ok(ContentId::from_hasher(&hash))
 }

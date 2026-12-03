@@ -54,7 +54,24 @@ pub(crate) fn add(left: u64, right: u64) -> Result<u64> {
         .ok_or(invalid("storage inventory arithmetic overflow"))
 }
 pub(crate) fn hash<T: Serialize>(value: &T) -> Result<ContentId> {
-    Ok(ContentId::hash(&serde_json::to_vec(value)?))
+    struct HashWriter(blake3::Hasher);
+    impl std::io::Write for HashWriter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            for part in bytes.chunks(64 * 1024) {
+                crate::backup_image::inspection_deadline::check().map_err(std::io::Error::other)?;
+                self.0.update(part);
+            }
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    crate::backup_image::inspection_deadline::check()?;
+    let mut writer = HashWriter(blake3::Hasher::new());
+    serde_json::to_writer(&mut writer, value)?;
+    crate::backup_image::inspection_deadline::check()?;
+    Ok(ContentId::from_hasher(&writer.0))
 }
 
 // Every query names main explicitly; TEMP objects must not shadow typed audits.
@@ -75,6 +92,7 @@ pub(crate) fn validate_schema(
     let mut rows = list.query([])?;
     let mut seen = BTreeSet::new();
     while let Some(row) = rows.next()? {
+        crate::backup_image::inspection_deadline::check()?;
         let name: String = row.get(0)?;
         let spec = tables
             .iter()
@@ -94,6 +112,7 @@ pub(crate) fn validate_schema(
         )?;
         let mut columns = info.query([spec.name])?;
         for (index, expected) in spec.columns.iter().enumerate() {
+            crate::backup_image::inspection_deadline::check()?;
             let actual = columns
                 .next()?
                 .ok_or(invalid("storage inventory missing column"))?;
@@ -170,6 +189,7 @@ pub(crate) fn preflight(
     let mut total_bytes = 0;
     let mut tables = Vec::new();
     for table in specs {
+        crate::backup_image::inspection_deadline::check()?;
         let remaining = max_rows as u64 - total_rows;
         // Count and validate in the SAME bounded scalar scan. The previous
         // count query traversed every table again before this identical scan,
@@ -207,12 +227,14 @@ pub(crate) fn preflight(
         let mut actual_rows = 0;
         let mut bytes = 0;
         while let Some(row) = rows.next()? {
+            crate::backup_image::inspection_deadline::check()?;
             actual_rows = add(actual_rows, 1)?;
             total_rows = add(total_rows, 1)?;
             if total_rows > max_rows as u64 {
                 return Err(invalid("storage inventory row limit"));
             }
             for index in 0..table.columns.len() {
+                crate::backup_image::inspection_deadline::check()?;
                 let size = u64::try_from(row.get::<_, i64>(index)?)
                     .map_err(|_| invalid("storage inventory physical value type or bounds"))?;
                 bytes = add(bytes, size)?;
@@ -257,6 +279,7 @@ fn read_row(table: &TableSpec, row: &rusqlite::Row<'_>) -> Result<JournalStoredR
     let mut key = BTreeMap::new();
     let mut bytes = 0;
     for (index, spec) in table.columns.iter().enumerate() {
+        crate::backup_image::inspection_deadline::check()?;
         let (value, size, key_value) = match (spec.kind, row.get_ref(index)?) {
             (ColumnKind::Text(_) | ColumnKind::Utf8 { .. }, ValueRef::Text(raw)) => {
                 let text = validate_text(raw, spec.kind)?.to_owned();
@@ -343,6 +366,7 @@ pub(crate) fn read_table(
     let mut keys = BTreeSet::new();
     let mut bytes = 0;
     while let Some(row) = rows.next()? {
+        crate::backup_image::inspection_deadline::check()?;
         if result.len() as u64 >= expected.rows {
             return Err(invalid("storage inventory extra row"));
         }

@@ -84,6 +84,7 @@ pub(super) fn require_deterministic_policy(rows: &[JournalStoredRow], space: &Sp
     use crate::JournalStorageColumnValue::{Integer, Text};
     let mut latest = (0, 0);
     for row in rows.iter().filter(|row| row.table() == "deletion_retention_policies") {
+        crate::backup_image::inspection_deadline::check()?;
         let column = |name: &str| row.columns().iter().find(|column| column.name == name).map(|column| &column.value);
         let Some(Text(stored_space)) = column("space_id") else {
             return Err(JournalError::Invariant("audited planning retention policy space absent"));
@@ -188,7 +189,7 @@ impl OriginalUnixRestoredJournal<'_> {
             {
                 return Err(JournalError::Invariant("ordinary planning changed protected original history"));
             }
-            let digest = local_commit::rows_digest(&rows);
+            let digest = local_commit::rows_digest_until(&rows)?;
             budget.check()?;
             Ok(PredictedLocalCommit { rows, digest, root })
         })();

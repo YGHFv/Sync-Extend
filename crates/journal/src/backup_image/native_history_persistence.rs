@@ -249,7 +249,10 @@ impl Write for BoundedHashWriter {
             .checked_add(bytes.len() as u64)
             .filter(|value| *value <= self.max)
             .ok_or_else(|| std::io::Error::other("native history encoded byte bound"))?;
-        self.hasher.update(bytes);
+        for part in bytes.chunks(64 * 1024) {
+            super::inspection_deadline::check().map_err(std::io::Error::other)?;
+            self.hasher.update(part);
+        }
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -258,17 +261,19 @@ impl Write for BoundedHashWriter {
 }
 
 pub(crate) fn bounded_digest<T: Serialize>(value: &T, max: u64) -> Result<(ContentId, u64)> {
+    super::inspection_deadline::check()?;
     let mut writer = BoundedHashWriter {
         hasher: blake3::Hasher::new(),
         bytes: 0,
         max,
     };
     serde_json::to_writer(&mut writer, value)?;
+    super::inspection_deadline::check()?;
     Ok((ContentId::from_hasher(&writer.hasher), writer.bytes))
 }
 
 fn hash<T: Serialize>(value: &T) -> Result<ContentId> {
-    Ok(ContentId::hash(&serde_json::to_vec(value)?))
+    crate::storage_inventory::reader::hash(value)
 }
 
 fn reference_kind(value: NativeHistoryReferenceKind) -> &'static str {
@@ -295,7 +300,7 @@ fn source_table_digest(
     rows: u64,
     logical_bytes: u64,
     values: &[&JournalStoredRow],
-) -> ContentId {
+) -> Result<ContentId> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"sync-extend.native-history-original-table.v1");
     hasher.update(&(table.len() as u64).to_le_bytes());
@@ -303,9 +308,11 @@ fn source_table_digest(
     hasher.update(&rows.to_le_bytes());
     hasher.update(&logical_bytes.to_le_bytes());
     for value in values {
+        super::inspection_deadline::check()?;
         hasher.update(value.fingerprint().as_str().as_bytes());
     }
-    ContentId::from_hasher(&hasher)
+    super::inspection_deadline::check()?;
+    Ok(ContentId::from_hasher(&hasher))
 }
 
 fn source_digest(parts: &PersistedNativeHistorySource) -> Result<ContentId> {
@@ -386,6 +393,7 @@ impl Journal {
         let key_ordinals = key_ordinals(registry, &parts.rows)?;
         let row_specs = registry.row_specs();
         for (index, table) in parts.tables.iter().enumerate() {
+            super::inspection_deadline::check()?;
             let spec = row_specs.get(index).ok_or(JournalError::Invariant(
                 "native history persisted table order",
             ))?;
@@ -397,10 +405,11 @@ impl Journal {
         }
         let table_rows = table_row_groups(&parts.tables, &parts.rows)?;
         for (index, table) in parts.tables.iter().enumerate() {
+            super::inspection_deadline::check()?;
             let values = table_rows.get(index).ok_or(JournalError::Invariant(
                 "persisted native history table rows",
             ))?;
-            if source_table_digest(table.table(), table.rows(), table.logical_bytes(), values)
+            if source_table_digest(table.table(), table.rows(), table.logical_bytes(), values)?
                 != *table.digest()
             {
                 return Err(JournalError::Invariant(
@@ -484,6 +493,7 @@ impl Journal {
             ],
         )?;
         for (ordinal, table) in parts.tables.iter().enumerate() {
+            super::inspection_deadline::check()?;
             tx.execute(
                 "INSERT INTO native_history_source_tables(
                     source_digest,ordinal,table_name,row_count,logical_bytes,digest)
@@ -502,6 +512,7 @@ impl Journal {
             )?;
         }
         for (ordinal, row) in parts.rows.iter().enumerate() {
+            super::inspection_deadline::check()?;
             let key = row.primary_key();
             tx.execute(
                 "INSERT INTO native_history_source_rows(
@@ -523,6 +534,7 @@ impl Journal {
             )?;
         }
         for (ordinal, owner) in parts.owners.iter().enumerate() {
+            super::inspection_deadline::check()?;
             tx.execute(
                 "INSERT INTO native_history_holds(
                     source_digest,ordinal,family,anchor_table,anchor_key,row_count,object_count,digest)
@@ -545,6 +557,7 @@ impl Journal {
                 ],
             )?;
             for (hold_row_ordinal, row) in owner.source_rows().iter().enumerate() {
+                super::inspection_deadline::check()?;
                 let row_ordinal = *key_ordinals.get(row).ok_or(JournalError::Invariant(
                     "native history hold source row absent",
                 ))?;
@@ -566,6 +579,7 @@ impl Journal {
                 )?;
             }
             for (object_ordinal, object) in owner.objects().iter().enumerate() {
+                super::inspection_deadline::check()?;
                 let source = NativeHistoryRowKey {
                     table: registry.table(reference_source_table(object))?.table,
                     primary_key: object.source_key().to_vec(),
@@ -598,6 +612,7 @@ impl Journal {
             }
         }
         for (ordinal, key) in parts.projection.portable_rows().iter().enumerate() {
+            super::inspection_deadline::check()?;
             let row_ordinal = *key_ordinals.get(key).ok_or(JournalError::Invariant(
                 "native history projection source row absent",
             ))?;
@@ -616,6 +631,7 @@ impl Journal {
             )?;
         }
         for (ordinal, mapping) in parts.projection.root_columns().iter().enumerate() {
+            super::inspection_deadline::check()?;
             let source = NativeHistoryRowKey {
                 table: registry.table(mapping.table())?.table,
                 primary_key: mapping.primary_key().to_vec(),
@@ -718,6 +734,7 @@ fn key_ordinals(
 ) -> Result<BTreeMap<NativeHistoryRowKey, usize>> {
     let mut result = BTreeMap::new();
     for (ordinal, row) in rows.iter().enumerate() {
+        super::inspection_deadline::check()?;
         let key = NativeHistoryRowKey {
             table: registry.table(row.table())?.table,
             primary_key: row.primary_key().to_vec(),
@@ -738,6 +755,7 @@ fn table_row_groups<'a>(
     let mut result = Vec::with_capacity(tables.len());
     let mut offset = 0usize;
     for table in tables {
+        super::inspection_deadline::check()?;
         let count = usize::try_from(table.rows())
             .map_err(|_| JournalError::Invariant("native history persisted table row count"))?;
         let end = offset
@@ -820,6 +838,7 @@ pub(crate) fn validate_storage_role_owners(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut referenced_sources = BTreeSet::new();
     for (writer_id, source_digest, writer_space, writer_device) in writer_rows {
+        super::inspection_deadline::check()?;
         if writer_space != space.as_str() || writer_device != device.as_str() {
             return Err(JournalError::Invariant(
                 "storage role foreign native history writer identity",
@@ -845,6 +864,7 @@ pub(crate) fn validate_storage_role_owners(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     let mut validated_sources = BTreeSet::new();
     for digest in source_rows {
+        super::inspection_deadline::check()?;
         let digest: ContentId = digest.parse()?;
         if !referenced_sources.contains(&digest) {
             return Err(JournalError::Invariant(
@@ -899,6 +919,7 @@ pub(crate) fn validate_storage_role_owners(
         "native_history_projection_rows",
         "native_history_projection_root_columns",
     ] {
+        super::inspection_deadline::check()?;
         let foreign: bool = connection.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM main.{table}
@@ -915,6 +936,7 @@ pub(crate) fn validate_storage_role_owners(
         }
     }
     for table in ["native_history_hold_rows", "native_history_hold_objects"] {
+        super::inspection_deadline::check()?;
         let foreign: bool = connection.query_row(
             &format!(
                 "SELECT EXISTS(SELECT 1 FROM main.{table}
@@ -1078,7 +1100,7 @@ pub(crate) fn inspect_source(
     let catalog_digest = header.5.parse::<ContentId>()?;
     let expected_rows_digest = header.6.parse::<ContentId>()?;
     let expected_registry_digest = header.7.parse::<ContentId>()?;
-    if ContentId::hash(&header.3) != image_digest {
+    if super::inspection_deadline::hash_bytes(&header.3)? != image_digest {
         return Err(JournalError::Invariant(
             "persisted native history image digest differs",
         ));
@@ -1130,6 +1152,7 @@ pub(crate) fn inspect_source(
     }
     let mut source_tables = Vec::with_capacity(tables.len());
     for (index, (ordinal, name, rows, bytes, digest)) in tables.into_iter().enumerate() {
+        super::inspection_deadline::check()?;
         if ordinal != index as u64 {
             return Err(JournalError::Invariant(
                 "persisted native history table ordinal",
@@ -1175,6 +1198,7 @@ pub(crate) fn inspect_source(
     for (index, (ordinal, table, primary_key, columns, logical_bytes, fingerprint)) in
         rows.into_iter().enumerate()
     {
+        super::inspection_deadline::check()?;
         if ordinal != index as u64 {
             return Err(JournalError::Invariant(
                 "persisted native history row ordinal",
@@ -1202,8 +1226,9 @@ pub(crate) fn inspect_source(
     }
     let grouped = table_row_groups(&source_tables, &source_rows)?;
     for (table, values) in source_tables.iter().zip(&grouped) {
+        super::inspection_deadline::check()?;
         if values.len() as u64 != table.rows()
-            || source_table_digest(table.table(), table.rows(), table.logical_bytes(), values)
+            || source_table_digest(table.table(), table.rows(), table.logical_bytes(), values)?
                 != *table.digest()
         {
             return Err(JournalError::Invariant(
@@ -1226,6 +1251,7 @@ pub(crate) fn inspect_source(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?
     {
+        super::inspection_deadline::check()?;
         let values = hold_rows.entry(row.0).or_default();
         if row.1 != values.len() as u64 {
             return Err(JournalError::Invariant(
@@ -1254,6 +1280,7 @@ pub(crate) fn inspect_source(
         })?
         .collect::<std::result::Result<Vec<_>, _>>()?
     {
+        super::inspection_deadline::check()?;
         let values = hold_objects.entry(row.0).or_default();
         if row.1 != values.len() as u64 {
             return Err(JournalError::Invariant(
@@ -1295,6 +1322,7 @@ pub(crate) fn inspect_source(
     for (index, (ordinal, family, anchor_table, anchor_key, row_count, object_count, digest)) in
         stored_holds.into_iter().enumerate()
     {
+        super::inspection_deadline::check()?;
         if ordinal != index as u64 {
             return Err(JournalError::Invariant(
                 "persisted native history hold ordinal",
@@ -1422,6 +1450,7 @@ pub(crate) fn inspect_source(
     }
     let mut portable_rows = Vec::with_capacity(projection_rows.len());
     for (index, (ordinal, row_ordinal)) in projection_rows.into_iter().enumerate() {
+        super::inspection_deadline::check()?;
         if ordinal != index as u64 {
             return Err(JournalError::Invariant(
                 "persisted native history projection ordinal",
@@ -1473,6 +1502,7 @@ pub(crate) fn inspect_source(
     for (index, (ordinal, row_ordinal, column_name, original, projected)) in
         root_columns.into_iter().enumerate()
     {
+        super::inspection_deadline::check()?;
         if ordinal != index as u64 || column_name.is_empty() || original == projected {
             return Err(JournalError::Invariant(
                 "persisted native history root mapping",

@@ -5,7 +5,14 @@ use super::super::{
 };
 use super::FreshUnixNativeFile;
 use crate::{CapturedFileMetadata, PortableMetadataCapture};
-use std::{io, os::fd::AsRawFd};
+use std::{io, os::fd::AsRawFd, time::Instant};
+
+pub(super) fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|end| Instant::now() >= end) {
+        return Err(refuse("original Unix file absolute deadline"));
+    }
+    Ok(())
+}
 
 pub struct SealedUnixNativeFile<'namespace> {
     pub(super) original: FreshUnixNativeFile<'namespace>,
@@ -39,9 +46,28 @@ impl<'namespace> FreshUnixNativeFile<'namespace> {
     /// Preflight all ordered input lengths before the first write; zero-length
     /// files are valid. Any failed prefix remains attempted on this creator.
     pub fn write_ordered_and_sync(&mut self, chunks: &[&[u8]]) -> io::Result<()> {
+        self.write_ordered_and_sync_inner(chunks, None)
+    }
+
+    /// Cooperative checks use the caller's unchanged absolute end. A failed
+    /// write retains the attempted prefix on this same creator.
+    pub fn write_ordered_and_sync_until(
+        &mut self,
+        chunks: &[&[u8]],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        self.write_ordered_and_sync_inner(chunks, Some(deadline))
+    }
+    fn write_ordered_and_sync_inner(
+        &mut self,
+        chunks: &[&[u8]],
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        check_deadline(deadline)?;
         self.verify()?;
         let mut total = 0u64;
         for chunk in chunks {
+            check_deadline(deadline)?;
             total = total
                 .checked_add(chunk.len() as u64)
                 .filter(|total| *total <= self.maximum)
@@ -53,10 +79,27 @@ impl<'namespace> FreshUnixNativeFile<'namespace> {
         self.original.write_attempted = true;
         let mut offset = 0;
         for chunk in chunks {
-            crate::unix_descriptor_io::write_all(&self.original.file, chunk, offset)?;
-            offset += chunk.len() as u64;
+            check_deadline(deadline)?;
+            for part in chunk.chunks(64 * 1024) {
+                check_deadline(deadline)?;
+                match deadline {
+                    Some(end) => crate::unix_descriptor_io::write_all_until(
+                        &self.original.file,
+                        part,
+                        offset,
+                        end,
+                    )?,
+                    None => {
+                        crate::unix_descriptor_io::write_all(&self.original.file, part, offset)?
+                    }
+                }
+                check_deadline(deadline)?;
+            offset += part.len() as u64;
         }
+        }
+        check_deadline(deadline)?;
         self.original.file.sync_all()?;
+        check_deadline(deadline)?;
         self.original
             .parent
             .directories
@@ -64,27 +107,54 @@ impl<'namespace> FreshUnixNativeFile<'namespace> {
             .expect("actual original parent")
             .file
             .sync_all()?;
-        self.verify_ordered_bytes(chunks)
+        check_deadline(deadline)?;
+        self.verify_ordered_bytes_inner(chunks, deadline)
     }
 
     pub fn verify_ordered_bytes(&self, chunks: &[&[u8]]) -> io::Result<()> {
+        self.verify_ordered_bytes_inner(chunks, None)
+    }
+    pub fn verify_ordered_bytes_until(
+        &self,
+        chunks: &[&[u8]],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        self.verify_ordered_bytes_inner(chunks, Some(deadline))
+    }
+    fn verify_ordered_bytes_inner(
+        &self,
+        chunks: &[&[u8]],
+        deadline: Option<Instant>,
+    ) -> io::Result<()> {
+        check_deadline(deadline)?;
         self.verify()?;
         let before = observe_fd(self.original.file.as_raw_fd())?;
         let mut offset = 0u64;
         let mut buffer = [0u8; 64 * 1024];
         for chunk in chunks {
+            check_deadline(deadline)?;
             for part in chunk.chunks(buffer.len()) {
+                check_deadline(deadline)?;
                 if offset
                     .checked_add(part.len() as u64)
                     .is_none_or(|end| end > self.maximum)
                 {
                     return Err(refuse("bounded original content verification"));
                 }
-                let read = crate::unix_descriptor_io::read_until_eof(
+                let read = match deadline {
+                    Some(end) => crate::unix_descriptor_io::read_until_eof_until(
+                        &self.original.file,
+                        &mut buffer[..part.len()],
+                        offset,
+                        end,
+                    )?,
+                    None => crate::unix_descriptor_io::read_until_eof(
                     &self.original.file,
                     &mut buffer[..part.len()],
                     offset,
-                )?;
+                    )?,
+                };
+                check_deadline(deadline)?;
                 if read != part.len() || buffer[..read] != *part {
                     return Err(refuse("actual original Unix ordered contents differ"));
                 }
@@ -96,7 +166,8 @@ impl<'namespace> FreshUnixNativeFile<'namespace> {
                 "actual original Unix content length/capture changed",
             ));
         }
-        self.verify()
+        self.verify()?;
+        check_deadline(deadline)
     }
 
     pub fn seal_projected_metadata(
@@ -104,21 +175,42 @@ impl<'namespace> FreshUnixNativeFile<'namespace> {
         chunks: &[&[u8]],
         metadata: Option<&CapturedFileMetadata>,
     ) -> Result<SealedUnixNativeFile<'namespace>, UnixNativeFileSealFailure<'namespace>> {
+        self.seal_projected_metadata_inner(chunks, metadata, None)
+    }
+    pub fn seal_projected_metadata_until(
+        self,
+        chunks: &[&[u8]],
+        metadata: Option<&CapturedFileMetadata>,
+        deadline: Instant,
+    ) -> Result<SealedUnixNativeFile<'namespace>, UnixNativeFileSealFailure<'namespace>> {
+        self.seal_projected_metadata_inner(chunks, metadata, Some(deadline))
+    }
+    fn seal_projected_metadata_inner(
+        self,
+        chunks: &[&[u8]],
+        metadata: Option<&CapturedFileMetadata>,
+        deadline: Option<Instant>,
+    ) -> Result<SealedUnixNativeFile<'namespace>, UnixNativeFileSealFailure<'namespace>> {
         let checked = (|| -> io::Result<_> {
+            check_deadline(deadline)?;
             if !self.original.write_attempted {
                 return Err(refuse("original Unix content write was not attempted"));
             }
-            self.verify_ordered_bytes(chunks)?;
+            self.verify_ordered_bytes_inner(chunks, deadline)?;
             if let Some(metadata) = metadata {
+                check_deadline(deadline)?;
                 crate::apply_portable_file_metadata(&self.original.file, metadata)?;
+                check_deadline(deadline)?;
                 self.original.file.sync_all()?;
+                check_deadline(deadline)?;
             }
             let captured = observe_fd(self.original.file.as_raw_fd())?;
             let metadata = crate::capture_portable_file_metadata(&self.original.file)?;
-            self.verify_ordered_bytes(chunks)?;
+            self.verify_ordered_bytes_inner(chunks, deadline)?;
             if observe_fd(self.original.file.as_raw_fd())? != captured {
                 return Err(refuse("original Unix metadata changed while sealing"));
             }
+            check_deadline(deadline)?;
             Ok((captured, metadata))
         })();
         match checked {
@@ -164,6 +256,17 @@ impl SealedUnixNativeFile<'_> {
         self.verify()?;
         self.original.verify_ordered_bytes(chunks)?;
         self.verify()
+    }
+    pub fn verify_ordered_bytes_until(
+        &self,
+        chunks: &[&[u8]],
+        deadline: Instant,
+    ) -> io::Result<()> {
+        check_deadline(Some(deadline))?;
+        self.verify()?;
+        self.original.verify_ordered_bytes_until(chunks, deadline)?;
+        self.verify()?;
+        check_deadline(Some(deadline))
     }
     pub fn key(&self) -> io::Result<UnixProtectedArtifactKey> {
         self.verify()?;

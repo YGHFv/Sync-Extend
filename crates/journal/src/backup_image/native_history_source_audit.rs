@@ -110,6 +110,7 @@ fn catalog(connection: &Connection, registry: NativeHistoryFamilyRegistry) -> Re
     )?;
     let mut rows = query.query([expected_catalog.len() as i64 + 1])?;
     for expected in &expected_catalog {
+        super::inspection_deadline::check()?;
         let row = rows
             .next()?
             .ok_or(invalid("native history original catalog object absent"))?;
@@ -120,6 +121,7 @@ fn catalog(connection: &Connection, registry: NativeHistoryFamilyRegistry) -> Re
             (1, expected.name.as_str()),
             (2, expected.table.as_str()),
         ] {
+            super::inspection_deadline::check()?;
             match row.get_ref(index)? {
                 rusqlite::types::ValueRef::Text(value) if value == expected.as_bytes() => (),
                 _ => return Err(invalid("native history original catalog identity differs")),
@@ -154,6 +156,7 @@ fn column_layout(connection: &Connection, specs: &[TableSpec]) -> Result<()> {
     let mut actual = list.query([])?;
     let mut seen = BTreeSet::new();
     while let Some(row) = actual.next()? {
+        super::inspection_deadline::check()?;
         let name: String = row.get(0)?;
         let spec = specs
             .iter()
@@ -175,6 +178,7 @@ fn column_layout(connection: &Connection, specs: &[TableSpec]) -> Result<()> {
         )?;
         let mut columns = query.query([spec.name])?;
         for (index, expected) in spec.columns.iter().enumerate() {
+            super::inspection_deadline::check()?;
             let row = columns
                 .next()?
                 .ok_or(invalid("native history original physical column absent"))?;
@@ -250,6 +254,7 @@ fn original_identity_source(rows: &[JournalStoredRow], space: &SpaceId) -> Resul
             "remote_rename_headers" | "remote_delete_headers" | "remote_replace_headers"
                 | "native_publication_headers"));
         for row in rows.iter().filter(|row| row.table() == "local_state") {
+            super::inspection_deadline::check()?;
             if text(row, "key")?.starts_with(crate::recovered_retention::RETAIN) {
                 windows_source = true;
             }
@@ -284,6 +289,7 @@ fn original_identity_inner(
     }
     let _: DeviceId = required_state(rows, "device_id")?.parse()?;
     for row in rows {
+        super::inspection_deadline::check()?;
         if row.columns().iter().any(|column| column.name == "space_id")
             && text(row, "space_id")? != space.as_str()
         {
@@ -369,6 +375,7 @@ fn singleton_clocks(rows: &[JournalStoredRow]) -> Result<()> {
         "unix_storage_retirement_native_v1_clock",
         "webdav_native_clock",
     ] {
+        super::inspection_deadline::check()?;
         let clocks: Vec<_> = rows.iter().filter(|row| row.table() == table).collect();
         if clocks.len() > 1
             || (table == "read_lease_clock" && clocks.len() != 1)
@@ -390,6 +397,7 @@ fn publication_anchors(
     // Reuse the original capacity owner's exact typed baseline/source/Final
     // contract. A descriptive state or terminal table is never sufficient.
     for publication in publications {
+        super::inspection_deadline::check()?;
         let intent = &publication.intent;
         let baseline = view
             .retained_snapshot(space, &intent.baseline_root)?
@@ -537,6 +545,7 @@ fn typed_families_inner(
     crate::rename_observation::audit_observation(connection, space, bounds.max_entries)?;
     view.read_leases(space)?;
     for mutation in view.mutations(space)? {
+        super::inspection_deadline::check()?;
         view.verify_mutation_references(&mutation.intent.transaction_id)?;
     }
     let publications = view.publications(space)?;
@@ -630,6 +639,7 @@ pub(crate) fn typed_local_state(
         .map(|value| (value.transaction_id.as_str(), value))
         .collect();
     for row in rows.iter().filter(|row| row.table() == "local_state") {
+        super::inspection_deadline::check()?;
         let name = text(row, "key")?;
         let value = text(row, "value")?;
         match name {
@@ -712,6 +722,7 @@ fn successors(
                 .first()
                 .is_some_and(|key| key.starts_with("original.linux-native.successor.v1."))
     }) {
+        super::inspection_deadline::check()?;
         let json = text(row, "value")?;
         let value: OriginalSuccessorTuple = serde_json::from_str(json)?;
         let name = format!("original.linux-native.successor.v1.{}", value.4);
@@ -734,8 +745,9 @@ fn successors(
             ("original.linux-native.thawed.v1.", &value.6),
             ("original.linux-native.cleaned.v1.", &value.7),
         ] {
+            super::inspection_deadline::check()?;
             let original = required_state(rows, &format!("{prefix}{}", value.4))?;
-            if ContentId::hash(original.as_bytes()) != *digest {
+            if super::inspection_deadline::hash_bytes(original.as_bytes())? != *digest {
                 return Err(invalid(
                     "native history successor immutable parent digest differs",
                 ));
@@ -744,7 +756,10 @@ fn successors(
         if generations
             .entry(value.1)
             .or_default()
-            .insert(value.2, (ContentId::hash(json.as_bytes()), value.9))
+            .insert(value.2, (
+                    super::inspection_deadline::hash_bytes(json.as_bytes())?, value.9,
+                ),
+            )
             .is_some()
         {
             return Err(invalid(
@@ -753,8 +768,10 @@ fn successors(
         }
     }
     for sequence in generations.into_values() {
+        super::inspection_deadline::check()?;
         let mut previous = None;
         for (expected, (ordinal, (digest, parent))) in sequence.into_iter().enumerate() {
+            super::inspection_deadline::check()?;
             if ordinal != expected as u64 || parent != previous {
                 return Err(invalid(
                     "native history original successor sequence skipped",
@@ -855,6 +872,7 @@ fn owner_anchor(
     let mut current = row;
     let mut visited = BTreeSet::new();
     for _ in 0..registry.table_count() {
+        super::inspection_deadline::check()?;
         let current_key = key(current)?;
         if !visited.insert(current_key.clone()) {
             return Err(invalid("native history compiled original owner cycle"));
@@ -931,6 +949,7 @@ impl ReferenceCollector<'_> {
             file.length,
         )?;
         for (index, chunk) in file.chunks.into_iter().enumerate() {
+            super::inspection_deadline::check()?;
             self.push(
                 &format!("{path}/chunks/{index}"),
                 NativeHistoryReferenceKind::CasChunk,
@@ -970,6 +989,7 @@ impl ReferenceCollector<'_> {
                     );
                 }
                 for (name, child) in object {
+                    super::inspection_deadline::check()?;
                     let next = format!("{path}/{}", name.replace('~', "~0").replace('/', "~1"));
                     if matches!(name.as_str(), "original_reservation" | "reservation_json")
                         && child.is_string()
@@ -984,6 +1004,7 @@ impl ReferenceCollector<'_> {
                         let chunks: BTreeMap<ContentId, u32> =
                             serde_json::from_value(child.clone())?;
                         for (id, length) in chunks {
+                            super::inspection_deadline::check()?;
                             self.push(
                                 &format!("{next}/{id}"),
                                 NativeHistoryReferenceKind::CasChunk,
@@ -998,6 +1019,7 @@ impl ReferenceCollector<'_> {
             }
             serde_json::Value::Array(values) => {
                 for (index, child) in values.iter().enumerate() {
+                    super::inspection_deadline::check()?;
                     self.json(child, &format!("{path}/{index}"), depth + 1)?;
                 }
             }
@@ -1060,6 +1082,7 @@ fn references_inner(
     let mut whole_lengths = BTreeMap::new();
     let mut remaining = max;
     for row in rows {
+        super::inspection_deadline::check()?;
         let rule = registry.table(row.table())?;
         if row.table() == "native_history_hold_objects" {
             let kind = match text(row, "kind")? {
@@ -1099,6 +1122,7 @@ fn references_inner(
             }
         }
         for name in embedded {
+            super::inspection_deadline::check()?;
             let original = match column(row, name)? {
                 JournalStorageColumnValue::Null => continue,
                 JournalStorageColumnValue::Text(value) => value,
@@ -1125,6 +1149,7 @@ fn references_inner(
             let value: serde_json::Value = serde_json::from_str(original)?;
             collector.json(&value, "", 0)?;
             for reference in &collector.references {
+                super::inspection_deadline::check()?;
                 let sizes = if reference.kind.is_cas_object() {
                     &mut lengths
                 } else {
@@ -1157,6 +1182,7 @@ fn references_inner(
         view.gc_marks(&required_state(rows, "space_id")?.parse::<SpaceId>()?)?
     };
     for mark in marks {
+        super::inspection_deadline::check()?;
         insert_length(
             &mut lengths,
             mark.intent.content_id,
@@ -1164,6 +1190,7 @@ fn references_inner(
         )?;
     }
     for admission in audit_storage(connection)? {
+        super::inspection_deadline::check()?;
         insert_length(
             &mut lengths,
             admission.request.content_id,
@@ -1171,6 +1198,7 @@ fn references_inner(
         )?;
     }
     for admission in audit_unix(connection)? {
+        super::inspection_deadline::check()?;
         insert_length(
             &mut lengths,
             admission.request.content_id,
@@ -1186,6 +1214,7 @@ fn references_inner(
         crate::unix_recovered_retention::audit(connection)?
     };
     for record in unix_retention {
+        super::inspection_deadline::check()?;
         let source = NativeHistoryRowKey {
             table: "local_state",
             primary_key: vec![format!(
@@ -1193,6 +1222,7 @@ fn references_inner(
             )],
         };
         for (id, length) in record.mapping.pins {
+            super::inspection_deadline::check()?;
             remaining = remaining.checked_sub(1)
                 .ok_or(invalid("native history Unix retained reference count bound"))?;
             insert_length(&mut lengths, id.clone(), u64::from(length))?;
@@ -1206,6 +1236,7 @@ fn references_inner(
         }
     }
     for row in rows {
+        super::inspection_deadline::check()?;
         let rule = registry.table(row.table())?;
         let (kind, name, length_column) = match rule.direct_reference {
             NativeHistoryDirectReference::None => continue,
@@ -1252,6 +1283,7 @@ fn references_inner(
     // Existing recovered holds can list pins as IDs. Their original typed
     // decoder has already verified scope, lineage, release and exact bytes.
     for record in audit_retention(connection)? {
+        super::inspection_deadline::check()?;
         let source = NativeHistoryRowKey {
             table: "local_state",
             primary_key: vec![format!(
@@ -1261,6 +1293,7 @@ fn references_inner(
             )],
         };
         for id in record.mapping.pins {
+            super::inspection_deadline::check()?;
             let length = *lengths.get(&id).ok_or(invalid(
                 "native history recovered pin original chunk length absent",
             ))?;
@@ -1315,6 +1348,7 @@ fn holds(
     }
     let mut owners: BTreeMap<NativeHistoryRowKey, OwnerRows> = BTreeMap::new();
     for row in rows {
+        super::inspection_deadline::check()?;
         let (anchor, family) = owner_anchor(row, &all, registry)?;
         if owners.len() >= bounds.max_entries && !owners.contains_key(&anchor) {
             return Err(invalid(
@@ -1341,6 +1375,7 @@ fn holds(
     let mut result = Vec::new();
     let mut encoded_bytes = 0;
     for (anchor, mut owner) in owners {
+        super::inspection_deadline::check()?;
         owner.rows.sort();
         if !owner.rows.contains(&anchor) {
             return Err(invalid("native history independent owner header omitted"));
@@ -1443,6 +1478,7 @@ fn projection_inner(
     let mut sequences: BTreeMap<(String, String), BTreeSet<u64>> = BTreeMap::new();
     let mut operation_devices: BTreeMap<String, (String, String)> = BTreeMap::new();
     for row in rows.iter().filter(|row| row.table() == "operations") {
+        super::inspection_deadline::check()?;
         match text(row, "state")? {
             "materialized" => {
                 let key = (
@@ -1463,6 +1499,7 @@ fn projection_inner(
     }
     let mut cursors = BTreeMap::new();
     for row in rows.iter().filter(|row| row.table() == "receive_cursors") {
+        super::inspection_deadline::check()?;
         let key = (
             text(row, "space_id")?.to_owned(),
             text(row, "device_id")?.to_owned(),
@@ -1477,6 +1514,7 @@ fn projection_inner(
     let mut projected_cursors = BTreeSet::new();
     let mut unprojected_devices = BTreeSet::new();
     for (key, values) in &sequences {
+        super::inspection_deadline::check()?;
         let last = values.iter().next_back().copied().unwrap_or(0);
         let contiguous =
             last > 0 && values.len() as u64 == last && values.first().copied() == Some(1);
@@ -1496,6 +1534,7 @@ fn projection_inner(
         .collect();
     let mut portable = Vec::new();
     for row in rows {
+        super::inspection_deadline::check()?;
         let rule = registry.table(row.table())?;
         let safe = match row.table() {
             "local_state" => matches!(
@@ -1549,7 +1588,10 @@ impl Write for BoundedHashWriter {
             .checked_add(bytes.len() as u64)
             .filter(|value| *value <= self.max)
             .ok_or_else(|| std::io::Error::other("native history encoded byte bound"))?;
-        self.hasher.update(bytes);
+        for part in bytes.chunks(64 * 1024) {
+            super::inspection_deadline::check().map_err(std::io::Error::other)?;
+            self.hasher.update(part);
+        }
         self.bytes = next;
         Ok(bytes.len())
     }
@@ -1559,12 +1601,14 @@ impl Write for BoundedHashWriter {
 }
 
 fn bounded_digest<T: Serialize>(value: &T, max: u64) -> Result<(ContentId, u64)> {
+    super::inspection_deadline::check()?;
     let mut writer = BoundedHashWriter {
         hasher: blake3::Hasher::new(),
         bytes: 0,
         max,
     };
     serde_json::to_writer(&mut writer, value)?;
+    super::inspection_deadline::check()?;
     Ok((ContentId::from_hasher(&writer.hasher), writer.bytes))
 }
 
@@ -1750,6 +1794,7 @@ fn nested_sources(
     })?;
     budget.reserve(headers.len(), total)?;
     for (digest, _) in headers {
+        super::inspection_deadline::check()?;
         let digest = digest.parse::<ContentId>()?;
         let stored = super::native_history_persistence::inspect_source(database, &digest)?;
         if space.is_some_and(|space| stored.space() != space) {
@@ -1848,6 +1893,7 @@ fn nested_sources_readonly(
     })?;
     budget.reserve(headers.len(), total)?;
     for (digest, _) in headers {
+        super::inspection_deadline::check()?;
         budget.check_time()?;
         let digest = digest.parse::<ContentId>()?;
         let stored = super::native_history_persistence::inspect_source(database, &digest)?;
@@ -2010,7 +2056,7 @@ fn audit_purpose_inner(
             "native history bounded standalone original image required",
         ));
     }
-    let image_digest = ContentId::hash(&image);
+    let image_digest = super::inspection_deadline::hash_bytes(&image)?;
     if image_digest.as_str() != expected_digest {
         return Err(invalid("native history original image digest differs"));
     }
@@ -2069,6 +2115,7 @@ fn audit_purpose_inner(
     let mut tables = Vec::new();
     let mut total_bytes = 0;
     for (spec, count) in specs.iter().zip(&table_counts) {
+        super::inspection_deadline::check()?;
         let values = read_table(&database, spec, count)?;
         total_bytes = add(total_bytes, count.logical_bytes)?;
         let mut hasher = blake3::Hasher::new();
@@ -2078,6 +2125,7 @@ fn audit_purpose_inner(
         hasher.update(&count.rows.to_le_bytes());
         hasher.update(&count.logical_bytes.to_le_bytes());
         for value in &values {
+            super::inspection_deadline::check()?;
             hasher.update(value.fingerprint().as_str().as_bytes());
         }
         tables.push(NativeHistorySourceTable {
@@ -2169,7 +2217,7 @@ fn audit_purpose_inner(
     if database.total_changes() != before_changes
         || catalog(&database, registry)? != catalog_digest
         || database.pragma_query_value(None, "query_only", |row| row.get::<_, i64>(0))? != 1
-        || ContentId::hash(&image) != image_digest
+        || super::inspection_deadline::hash_bytes(&image)? != image_digest
     {
         return Err(invalid(
             "native history original source changed during pure inspection",
@@ -2419,6 +2467,7 @@ fn read_complete_rows(
     )?;
     let mut rows = Vec::new();
     for (spec, count) in specs.iter().zip(&counts) {
+        super::inspection_deadline::check()?;
         rows.extend(read_table(connection, spec, count)?);
     }
     if rows.len() as u64 > bounds.capacity.max_rows {
@@ -2567,6 +2616,7 @@ fn migrate_registered_catalog(
     )?;
     let result = (|| {
         for (category, maximum) in sql_limits {
+            super::inspection_deadline::check()?;
             database.set_limit(category, maximum)?;
             if database.limit(category)? > maximum {
                 return Err(invalid("retention migration SQL limit not applied"));
@@ -2668,6 +2718,7 @@ fn migrate_registered_catalog(
             // writers before its first projection supplies the local identity.
             // nested_sources above has already re-audited every source/chain.
             for row in &before {
+                super::inspection_deadline::check()?;
                 let pristine_clock = row.table() == "read_lease_clock"
                     && row.primary_key() == ["1"]
                     && integer(row, "observed_at_ms")? == 0;

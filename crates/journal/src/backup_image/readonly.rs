@@ -123,8 +123,9 @@ impl super::JournalBackupImage {
                 || !expected_digest.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
                 || bytes.get(..16) != Some(b"SQLite format 3\0")
                 || bytes.get(18..20) != Some(&[1, 1])
-                || blake3::hash(bytes).to_hex().as_str() != expected_digest {
-                return Err(JournalError::Invariant("registered original image header or digest differs"));
+                || super::inspection_deadline::hash_bytes(bytes)?.as_str() != expected_digest {
+                return Err(JournalError::Invariant("registered original image header or digest differs",
+                ));
             }
             super::inspection_deadline::check()?;
             let output = super::native_history_source_audit::inspect_source_platform(bytes.to_vec(), expected_digest,
@@ -190,7 +191,7 @@ impl super::JournalBackupImage {
             || !expected_digest
                 .bytes()
                 .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-            || blake3::hash(bytes).to_hex().as_str() != expected_digest
+            || super::inspection_deadline::hash_bytes(bytes)?.as_str() != expected_digest
             || bytes.get(..16) != Some(b"SQLite format 3\0")
             || bytes.get(18..20) != Some(&[1, 1])
         {

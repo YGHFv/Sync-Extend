@@ -39,6 +39,7 @@ impl OriginalUnixRestoredNode<'_, '_> {
             .try_reserve_exact(count)
             .map_err(|_| ReconcileError::ResourceLimit("Unix generation member allocation"))?;
         for (slot, directory) in &self.directories {
+            self.plan.check_execution()?;
             objects.push(budget::Object {
                 role: if slot.data {
                     "data_directory"
@@ -55,6 +56,7 @@ impl OriginalUnixRestoredNode<'_, '_> {
             });
         }
         for (slot, file) in &self.files {
+            self.plan.check_execution()?;
             let planned = &self.plan.files[slot];
             objects.push(budget::Object {
                 role: if slot.data { "data_file" } else { "work_file" }.into(),
@@ -72,6 +74,7 @@ impl OriginalUnixRestoredNode<'_, '_> {
             ));
         }
         for (index, lock) in self.locks.iter().enumerate() {
+            self.plan.check_execution()?;
             objects.push(budget::Object {
                 role: if index == 0 { "data_lock" } else { "work_lock" }.into(),
                 path: if index == 0 {
@@ -103,7 +106,8 @@ impl OriginalUnixRestoredNode<'_, '_> {
                 "original generation data parent differs",
             ));
         }
-        Ok(budget::Record {
+        self.plan.check_execution()?;
+        let record = budget::Record {
             version: 1,
             sequence: 0,
             phase: "close_intended".into(),
@@ -127,7 +131,9 @@ impl OriginalUnixRestoredNode<'_, '_> {
             database: std::array::from_fn(|index| budget::Key::observed(observed.keys[index + 2])),
             objects,
             runtime_closed_descriptors: None,
-        })
+        };
+        self.plan.check_execution()?;
+        Ok(record)
     }
 }
 
@@ -155,7 +161,9 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
                     "Unix generation creator reserved before effects",
                 ));
             }
+            self.plan.check_execution()?;
             let intended = budget::encode(&record)?;
+            self.plan.check_execution()?;
             let first = completion_frames::intended(budget::HEADER, &intended)?;
             record.sequence = 1;
             record.phase = "runtime_closed".into();
@@ -165,8 +173,11 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
                 &Slot::new(true, &[NAME]),
                 completion_frames::MAX_FRAME_BYTES as u64,
             )?;
-            self.generation_frames = Some(
-                match OriginalUnixCloseFrames::begin(creator, &first, maximum) {
+            let begun = match self.plan.execution_deadline {
+                Some(end) => OriginalUnixCloseFrames::begin_until(creator, &first, maximum, end),
+                None => OriginalUnixCloseFrames::begin(creator, &first, maximum),
+            };
+            self.generation_frames = Some(match begun {
                     Ok(frames) => frames,
                     Err(mut failure) => {
                         let error = share_native_io(&mut failure.error);
@@ -175,8 +186,8 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
                         }
                         return Err(error);
                     }
-                },
-            );
+                });
+            self.plan.check_execution()?;
             Ok((record, intended, first))
         })();
         let (mut record, intended, first) = match result {
@@ -205,24 +216,32 @@ impl<'archive, 'namespace> OriginalUnixRestoredNode<'archive, 'namespace> {
                     error: ReconcileError::Io(error),
                     original: Some(self),
                     original_close: Some(original_close),
-                })
+                });
             }
         };
         record.runtime_closed_descriptors = Some(closed.actual_closed_descriptors() as u64);
         let mut completed = UnixOriginalCloseAttempt::new();
         completed.append_result(Ok(closed));
         let append = (|| -> Result<ContentId> {
+            self.plan.check_execution()?;
             let terminal = completion_frames::terminal(&intended, &budget::encode(&record)?)?;
             let mut bytes = first;
             bytes.extend_from_slice(&terminal);
             budget::decode(&bytes)?;
+            self.plan.check_execution()?;
             self.generation_frames
                 .as_mut()
                 .expect("same generation creator")
                 .append_terminal_and_sync(&terminal)?;
-            Ok(ContentId::hash(&bytes))
+            super::super::plan::hash_until(&bytes, self.plan.execution_deadline)
         })();
         self.close_resources(&mut completed);
+        let append = match (append, self.plan.check_execution()) {
+            (Ok(digest), Ok(())) => Ok(digest),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(error), Ok(())) => Err(error),
+            (Err(first), Err(later)) => Err(append_terminal(first, later)),
+        };
         match (append, completed.finish()) {
             (Ok(digest), Ok(resources)) => Ok(ClosedOriginalUnixRestore {
                 resources,

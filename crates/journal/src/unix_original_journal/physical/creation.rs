@@ -61,6 +61,8 @@ impl OriginalUnixRestoredJournal<'_> {
         device: &DeviceId,
         timestamp: u64,
     ) -> Result<()> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
         let started = Instant::now();
         let budget = planner::planning_budget(started, self.bounds)?;
         let checked = budget.with_scope(|| -> Result<()> {

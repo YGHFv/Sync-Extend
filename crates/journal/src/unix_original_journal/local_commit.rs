@@ -33,6 +33,18 @@ pub(super) fn rows_digest(rows: &[JournalStoredRow]) -> ContentId {
     ContentId::from_hasher(&hash)
 }
 
+pub(super) fn rows_digest_until(rows: &[JournalStoredRow]) -> Result<ContentId> {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"sync-extend.actual-unix-session-complete-rows.v1");
+    hash.update(&(rows.len() as u64).to_le_bytes());
+    for row in rows {
+        crate::backup_image::inspection_deadline::check()?;
+        hash.update(row.fingerprint().as_str().as_bytes());
+    }
+    crate::backup_image::inspection_deadline::check()?;
+    Ok(ContentId::from_hasher(&hash))
+}
+
 pub(super) fn mutable_table(table: &str) -> bool {
     matches!(
         table,
@@ -112,7 +124,10 @@ fn set_trusted_schema(journal: &mut Journal, enabled: bool) -> Result<()> {
 fn configure_cache_spill(context: AuthContext<'_>) -> Authorization {
     match context.action {
         AuthAction::Pragma { pragma_name, .. }
-            if pragma_name.eq_ignore_ascii_case("cache_spill") => Authorization::Allow,
+            if pragma_name.eq_ignore_ascii_case("cache_spill") =>
+        {
+            Authorization::Allow
+        }
         _ => restricted(context),
     }
 }
@@ -208,9 +223,12 @@ impl OriginalUnixRestoredJournal<'_> {
         operations: &[Operation],
         timestamp: u64,
     ) -> Result<PreparedOriginalUnixLocalCommit> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
         let started = Instant::now();
         if self.poisoned {
-            return Err(JournalError::Invariant("original Unix Journal failed mutation retained"));
+            return Err(JournalError::Invariant("original Unix Journal failed mutation retained",
+            ));
         }
         self.poisoned = true;
         let result = (|| -> Result<PreparedOriginalUnixLocalCommit> {
@@ -230,6 +248,7 @@ impl OriginalUnixRestoredJournal<'_> {
             ));
         }
         for operation in operations {
+            self.check_execution()?;
             operation.validate()?;
         }
         let (input, bytes) = crate::backup_image::native_history_persistence::bounded_digest(
@@ -256,7 +275,7 @@ impl OriginalUnixRestoredJournal<'_> {
         let keys = loan
             .observed_keys()?
             .map(|key| (key.device, key.inode, key.uid));
-        let before = rows_digest(&self.expected);
+        let before = rows_digest_until(&self.expected)?;
         // Fixed-size identities/digests only; complete potentially large inputs
         // were streamed through the bounded hash before any clone or effect.
         let intent = serde_json::to_vec(&(
@@ -300,6 +319,8 @@ impl OriginalUnixRestoredJournal<'_> {
         prepared: PreparedOriginalUnixLocalCommit,
         intent: &SealedUnixNativeFile<'_>,
     ) -> Result<SnapshotId> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
         let started = Instant::now();
         let committed = (|| -> Result<_> {
         let budget = planner::planning_budget(started, self.bounds)?;
@@ -315,12 +336,13 @@ impl OriginalUnixRestoredJournal<'_> {
             .session_loan()?;
         loan.verify_binding(&prepared.binding)?;
         loan.verify_durable_intent(intent, &prepared.intent)?;
-        if prepared.turn != self.next_local_turn || rows_digest(&self.expected) != prepared.before {
+        if prepared.turn != self.next_local_turn || rows_digest_until(&self.expected)? != prepared.before {
             return Err(JournalError::Invariant(
                 "original Unix local baseline changed",
             ));
         }
-        self.require_local_physical(&prepared.manifest, &prepared.operations, &prepared.prediction.rows)?;
+        self.require_local_physical(&prepared.manifest, &prepared.operations, &prepared.prediction.rows,
+                )?;
         budget.check()?;
         let call = LocalCall::begin(
             self.journal
@@ -338,7 +360,7 @@ impl OriginalUnixRestoredJournal<'_> {
         let actual = self.audit_rows()?;
         if root != prepared.prediction.root
             || actual != prepared.prediction.rows
-            || rows_digest(&actual) != prepared.prediction.digest
+            || rows_digest_until(&actual)? != prepared.prediction.digest
         {
             return Err(JournalError::Invariant(
                 "actual original ordinary commit differs from complete planning prediction",
@@ -347,16 +369,23 @@ impl OriginalUnixRestoredJournal<'_> {
         // Full provenance audit above covers every row. Additionally require
         // byte-for-byte preservation of every family outside the fixed live
         // commit set, including all original source/hold/fresh-writer records.
-        if actual
+                let mut protected_actual = actual
             .iter()
-            .filter(|row| !mutable_table(row.table()))
-            .map(JournalStoredRow::fingerprint)
-            .ne(self
+            .filter(|row| !mutable_table(row.table()));
+                let mut protected_expected = self
                 .expected
                 .iter()
-                .filter(|row| !mutable_table(row.table()))
-                .map(JournalStoredRow::fingerprint))
-        {
+                .filter(|row| !mutable_table(row.table()));
+                let differs = loop {
+                    self.check_execution()?;
+                    match (protected_actual.next(), protected_expected.next()) {
+                        (None, None) => break false,
+                        (Some(actual), Some(expected))
+                            if actual.fingerprint() == expected.fingerprint() => {}
+                        _ => break true,
+                    }
+                };
+                if differs {
             return Err(JournalError::Invariant(
                 "original Unix local commit changed protected history",
             ));

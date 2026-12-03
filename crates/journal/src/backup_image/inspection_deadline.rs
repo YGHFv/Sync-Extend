@@ -124,9 +124,22 @@ impl OriginalStorageControlBudget {
         })
     }
 }
-struct Scope {
+pub(crate) struct Scope {
     previous: Option<Instant>,
     _same_thread: PhantomData<Rc<()>>,
+}
+/// Native original owners retain the same end in their state and enter it only
+/// for one synchronous operation. No work result is cancelled or discarded.
+pub(crate) fn enter(deadline: Instant) -> Scope {
+    let previous = CURRENT.with(|current| {
+        let previous = current.get();
+        current.set(Some(previous.map_or(deadline, |outer| outer.min(deadline))));
+        previous
+    });
+    Scope {
+        previous,
+        _same_thread: PhantomData,
+    }
 }
 impl Drop for Scope {
     fn drop(&mut self) {
@@ -265,4 +278,15 @@ impl super::JournalBackupImage {
             }
         }
     }
+}
+
+/// Preserve canonical bytes while making a large immutable hash cooperative.
+pub(crate) fn hash_bytes(bytes: &[u8]) -> Result<sync_extend_core_model::ContentId> {
+    let mut hash = blake3::Hasher::new();
+    for part in bytes.chunks(64 * 1024) {
+        check()?;
+        hash.update(part);
+    }
+    check()?;
+    Ok(sync_extend_core_model::ContentId::from_hasher(&hash))
 }

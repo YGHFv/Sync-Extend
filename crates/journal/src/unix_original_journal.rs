@@ -76,10 +76,14 @@ impl<'a> OriginalInspectionCall<'a> {
         connection: &'a mut crate::journal_connection_owner::JournalConnectionOwner,
         bounds: NodeInspectionBounds,
     ) -> Result<Self> {
+        crate::backup_image::inspection_deadline::check()?;
         let started = Instant::now();
-        let duration = bounds.max_query_time;
+        let duration =
+            crate::backup_image::inspection_deadline::cap(started + bounds.max_query_time)
+                .saturating_duration_since(started);
         let mut remaining = bounds.max_vm_instructions;
-        let mut call = Self { connection, started, duration, cleared: false, finished: false };
+        let mut call = Self { connection, started, duration, cleared: false, finished: false,
+        };
         let setup = call.connection.progress_handler(
             1000,
             Some(move || {
@@ -87,7 +91,9 @@ impl<'a> OriginalInspectionCall<'a> {
                 let local = crate::backup_image::inspection_deadline::charge_local(&mut remaining);
                 scoped || local || started.elapsed() >= duration
             }),
-        );
+            )
+            .map_err(JournalError::from)
+            .and_then(|()| crate::backup_image::inspection_deadline::check());
         match setup {
             Ok(()) => Ok(call),
             Err(error) => match call.finish::<()>(Err(error.into())) {
@@ -129,6 +135,7 @@ pub struct OriginalUnixRestoredJournal<'namespace> {
     bounds: NodeInspectionBounds,
     poisoned: bool,
     next_local_turn: u32,
+    execution_deadline: Option<Instant>,
 }
 
 /// An audited observation of the current original session. Numeric keys and
@@ -306,7 +313,35 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
-        Self::open_original_binding(io, Some(image), None, space, bounds)
+        Self::open_original_binding(io, Some(image), None, space, bounds, None)
+    }
+
+    /// Retain one invocation deadline across opening and every subsequent
+    /// synchronous operation. This does not preempt an in-flight native syscall.
+    pub fn open_original_until(
+        io: FreshUnixNativeSqliteIo<'namespace>,
+        image: &JournalBackupImage,
+        space: &SpaceId,
+        bounds: NodeInspectionBounds,
+        deadline: Instant,
+    ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
+        Self::open_original_binding(io, Some(image), None, space, bounds, Some(deadline))
+    }
+
+    fn execution_scope(&self) -> Option<crate::backup_image::inspection_deadline::Scope> {
+        self.execution_deadline
+            .map(crate::backup_image::inspection_deadline::enter)
+    }
+    fn check_execution(&self) -> Result<()> {
+        if self
+            .execution_deadline
+            .is_some_and(|end| Instant::now() >= end)
+        {
+            return Err(JournalError::Invariant(
+                "original Unix Journal absolute deadline",
+            ));
+        }
+        crate::backup_image::inspection_deadline::check()
     }
 
     /// Reopen independently acquired original IO. The complete current row
@@ -324,6 +359,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             Some((expected_rows, expected_root)),
             space,
             bounds,
+            None,
         )
     }
 
@@ -336,6 +372,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         )>,
         space: &SpaceId,
         bounds: NodeInspectionBounds,
+        execution_deadline: Option<Instant>,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
         let mut original = Self {
             journal: None,
@@ -347,8 +384,11 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             bounds,
             poisoned: false,
             next_local_turn: 0,
+            execution_deadline,
         };
         let checked = (|| -> Result<()> {
+            let _execution_scope = original.execution_scope();
+            original.check_execution()?;
             bounds.validate()?;
             if let Some(image) = image {
                 original.expected = JournalBackupImage::inspect_current_node_image_with_audit_rows(
@@ -361,6 +401,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 )?
                 .1;
             }
+            original.check_execution()?;
             let io = original.io.as_ref().expect("actual original Unix IO owner");
             io.verify()?;
             let scope = io.single_open_scope()?;
@@ -368,6 +409,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 .map_err(|_| JournalError::Invariant("original Unix SQLite path encoding"))?;
             let name = std::ffi::CString::new(scope.vfs_name()?)
                 .map_err(|_| JournalError::Invariant("original Unix SQLite VFS encoding"))?;
+            crate::backup_image::inspection_deadline::check()?;
             let opened = crate::raw_open::open_retaining(&path, &name);
             drop(scope);
             match opened {
@@ -382,19 +424,38 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 .unprepared
                 .as_mut()
                 .expect("same original connection");
-            connection.execute_batch("PRAGMA temp_store=MEMORY;PRAGMA mmap_size=0;PRAGMA synchronous=FULL;PRAGMA locking_mode=EXCLUSIVE;PRAGMA journal_mode=WAL;PRAGMA trusted_schema=OFF;")?;
-            let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
-            if mode != "wal" {
-                return Err(JournalError::Invariant(
-                    "original Unix Journal WAL mode required",
-                ));
+            if execution_deadline.is_some() {
+                let call = OriginalInspectionCall::begin(connection, bounds)?;
+                let configured = (|| -> Result<()> {
+                    call.connection.execute_batch("PRAGMA temp_store=MEMORY;PRAGMA mmap_size=0;PRAGMA synchronous=FULL;PRAGMA locking_mode=EXCLUSIVE;PRAGMA journal_mode=WAL;PRAGMA trusted_schema=OFF;")?;
+                    let mode: String =
+                        call.connection
+                            .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+                    if mode != "wal" {
+                        return Err(JournalError::Invariant(
+                            "original Unix Journal WAL mode required",
+                        ));
+                    }
+                    Ok(())
+                })();
+                call.finish(configured)?;
+            } else {
+                connection.execute_batch("PRAGMA temp_store=MEMORY;PRAGMA mmap_size=0;PRAGMA synchronous=FULL;PRAGMA locking_mode=EXCLUSIVE;PRAGMA journal_mode=WAL;PRAGMA trusted_schema=OFF;")?;
+                let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+                if mode != "wal" {
+                    return Err(JournalError::Invariant(
+                        "original Unix Journal WAL mode required",
+                    ));
+                }
             }
+            crate::backup_image::inspection_deadline::check()?;
             for (category, maximum) in [
                 (Limit::SQLITE_LIMIT_LENGTH, 32 * 1024 * 1024),
                 (Limit::SQLITE_LIMIT_SQL_LENGTH, 1024 * 1024),
                 (Limit::SQLITE_LIMIT_ATTACHED, 0),
                 (Limit::SQLITE_LIMIT_WORKER_THREADS, 0),
             ] {
+                crate::backup_image::inspection_deadline::check()?;
                 connection.set_limit(category, maximum)?;
                 if connection.limit(category)? > maximum {
                     return Err(JournalError::Invariant(
@@ -416,9 +477,10 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 Err(error) => Err(error.into()),
                 Ok(()) => {
                     let connection = original.unprepared.take().expect("same actual opened connection");
-                    match Journal::from_original_planning_connection_owner_retaining(connection, path, bounds.max_entries) {
-                        Ok(journal) => { original.journal = Some(journal); Ok(()) },
-                        Err((connection, error)) => { original.unprepared = Some(connection); Err(error) },
+                    match Journal::from_original_planning_connection_owner_retaining(connection, path, bounds.max_entries,
+                    ) {
+                        Ok(journal) => { original.journal = Some(journal); Ok(()) }
+                        Err((connection, error)) => { original.unprepared = Some(connection); Err(error) }
                     }
                 }
             };
@@ -458,11 +520,13 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                     original_io: None,
                     later_original_io: Vec::new(),
                 })
-            },
+            }
         }
     }
 
     pub fn verify(&mut self) -> Result<()> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
         if self.poisoned {
             return Err(JournalError::Invariant(
                 "original Unix Journal failed mutation retained",
@@ -474,6 +538,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
     // Internal post-audits run while the enclosing public operation is gated.
     // They never clear poison or admit another preparation/inspection/mutation.
     fn verify_rows(&mut self) -> Result<()> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
         let actual = match self.audit_rows() {
             Ok(actual) => actual,
             Err(error) => {
@@ -481,12 +547,18 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 return Err(error);
             }
         };
-        if actual.len() != self.expected.len()
-            || actual
+        let mut differs = actual.len() != self.expected.len();
+        for (a, b) in actual
                 .iter()
-                .zip(&self.expected)
-                .any(|(a, b)| a.fingerprint() != b.fingerprint())
-        {
+                .zip(&self.expected) {
+            self.check_execution()?;
+            if a.fingerprint() != b.fingerprint() {
+                differs = true;
+                break;
+            }
+        }
+        self.check_execution()?;
+        if differs {
             self.poisoned = true;
             return Err(JournalError::Invariant(
                 "actual original Unix Journal mapped rows differ",
@@ -496,6 +568,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
     }
 
     pub fn observe_original_session(&mut self) -> Result<OriginalUnixJournalObservation> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
         self.verify()?;
         self.poisoned = true;
         let result = (|| -> Result<OriginalUnixJournalObservation> {
@@ -544,10 +618,12 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 return Err(error.into());
             }
         };
-        Ok(OriginalUnixJournalObservation {
+            let rows = local_commit::rows_digest_until(&self.expected)?;
+            self.check_execution()?;
+            Ok(OriginalUnixJournalObservation {
             keys,
             root,
-            rows: local_commit::rows_digest(&self.expected),
+            rows,
             local_turns: self.next_local_turn,
         })
         })();
@@ -556,6 +632,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
     }
 
     pub fn current_original_manifest(&mut self) -> Result<sync_extend_core_model::Manifest> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
         self.verify()?;
         self.poisoned = true;
         let result = (|| -> Result<sync_extend_core_model::Manifest> {
@@ -597,6 +675,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         source: &sync_extend_core_model::ContentId,
         image: &sync_extend_core_model::ContentId,
     ) -> Result<()> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
         self.verify()?;
         self.poisoned = true;
         let result = (|| -> Result<()> {
@@ -631,6 +711,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
     }
 
     fn audit_rows(&mut self) -> Result<Vec<JournalStoredRow>> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
         let result = (|| -> Result<Vec<JournalStoredRow>> {
             self.bounds.validate()?;
             let io = self
@@ -739,7 +821,11 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             .io
             .take()
             .expect("original IO retained until connection terminal");
-        match io.close_retaining() {
+        let closed = io.close_retaining();
+        if let Err(error) = self.check_execution() {
+            push_journal_error(&mut first, &mut later_errors, error);
+        }
+        match closed {
             Ok(closed) if first.is_none() && later_errors.is_empty() => Ok(closed),
             Ok(closed) => Err(OriginalUnixRestoredJournalFailure {
                 error: first.take().expect("earlier original failure"),
@@ -754,8 +840,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 push_journal_error(
                     &mut first,
                     &mut later_errors,
-                    JournalError::Io(reported),
-                );
+                    JournalError::Io(reported));
                 Err(OriginalUnixRestoredJournalFailure {
                     error: first.take().expect("original IO close failure recorded"),
                     later_errors,

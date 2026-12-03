@@ -114,7 +114,7 @@ impl JournalBackupImage {
         let original = normalized_root(original_worktree)?;
         let projected = normalized_root(projected_worktree)?;
         if original == projected { return Err(JournalError::Invariant("independent prepared projection root")); }
-        let expected_image = ContentId::hash(self.bytes());
+        let expected_image = super::inspection_deadline::hash_bytes(self.bytes())?;
         let expected_manifest = self.with_audited_readonly(space, bounds, |connection| {
             crate::JournalReadView { connection, dav_read_charge_cache: None }.current(space)
         })?;
@@ -134,6 +134,7 @@ impl JournalBackupImage {
         let maximum_pages = maximum_image_bytes / 4096;
         if maximum_pages == 0 { return Err(JournalError::Invariant("prepared projection page budget")); }
         for schema in ["main", "temp"] {
+            check_deadline()?;
             connection.pragma_update(Some(schema), "max_page_count", crate::sql_integer(maximum_pages as u64)?)?;
             let applied = connection.pragma_query_value(Some(schema), "max_page_count", |row| crate::sql_u64(row, 0))?;
             if applied > maximum_pages as u64 { return Err(JournalError::Invariant("prepared projection page limit differs")); }
@@ -151,6 +152,7 @@ impl JournalBackupImage {
         // deadline is checked at each completed phase. No aggregate VM or peak
         // allocator bound across those independent connections is claimed.
         for schema in ["main", "temp"] {
+            check_deadline()?;
             let pages = memory.connection.pragma_query_value(Some(schema), "page_count", |row| crate::sql_u64(row, 0))?;
             let limit = memory.connection.pragma_query_value(Some(schema), "max_page_count", |row| crate::sql_u64(row, 0))?;
             if pages > maximum_pages as u64 || limit > maximum_pages as u64 {
@@ -182,7 +184,7 @@ impl JournalBackupImage {
         check_deadline()?;
         let source = memory.inspect_native_history_source(source_digest.clone())?;
         if source.source_image_digest() != &expected_image
-            || ContentId::hash(source.source_image()) != expected_image
+            || super::inspection_deadline::hash_bytes(source.source_image())? != expected_image
             || source.projection().digest() != &projection_digest
             || source.owners().len() != inert_owner_count
             || !memory.observe_native_history_authority(source_digest.clone())?.all_refused()
@@ -194,7 +196,7 @@ impl JournalBackupImage {
         check_deadline()?;
         // Reaudit the final owned image, including every persisted source, hold
         // and preparation event, with the ordinary complete current audit.
-        let image_digest = ContentId::hash(image.bytes());
+        let image_digest = super::inspection_deadline::hash_bytes(image.bytes())?;
         let image = Self::from_current_node_image(image.into_bytes(), image_digest.as_str(),
             maximum_image_bytes, space, bounds)?;
         check_deadline()?;

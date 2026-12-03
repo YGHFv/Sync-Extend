@@ -1,7 +1,7 @@
 //! Bounded append-only close evidence on one retained actual creator.
 use super::super::{refuse, ClosedUnixOriginalResources, UnixOriginalResourceCloseFailure};
 use super::{FreshUnixNativeFile, SealedUnixNativeFile, UnixNativeFileSealFailure};
-use std::io;
+use std::{io, time::Instant};
 
 const MAX_FRAME_BYTES: usize = 1024 * 1024;
 
@@ -12,6 +12,7 @@ pub struct OriginalUnixCloseFrames<'namespace> {
     attempted: bool,
     completed: bool,
     maximum_terminal: usize,
+    deadline: Option<Instant>,
 }
 
 pub struct OriginalUnixCloseFramesFailure<'namespace> {
@@ -38,10 +39,33 @@ impl<'n> OriginalUnixCloseFrames<'n> {
     /// The complete maximum terminal size is reserved before the intent write.
     /// Bytes are descriptive; this object grants no runtime/Journal authority.
     pub fn begin(
-        mut original: FreshUnixNativeFile<'n>,
+        original: FreshUnixNativeFile<'n>,
         intended: &[u8],
         maximum_terminal: usize,
     ) -> Result<Self, OriginalUnixCloseFramesFailure<'n>> {
+        Self::begin_inner(original, intended, maximum_terminal, None)
+    }
+    /// Retain the invocation's unchanged end through terminal append and seal.
+    pub fn begin_until(
+        original: FreshUnixNativeFile<'n>,
+        intended: &[u8],
+        maximum_terminal: usize,
+        deadline: Instant,
+    ) -> Result<Self, OriginalUnixCloseFramesFailure<'n>> {
+        Self::begin_inner(original, intended, maximum_terminal, Some(deadline))
+    }
+    fn begin_inner(
+        mut original: FreshUnixNativeFile<'n>,
+        intended: &[u8],
+        maximum_terminal: usize,
+        deadline: Option<Instant>,
+    ) -> Result<Self, OriginalUnixCloseFramesFailure<'n>> {
+        if let Err(error) = check_deadline(deadline) {
+            return Err(OriginalUnixCloseFramesFailure {
+                error,
+                original: Some(original),
+            });
+        }
         let total = intended.len().checked_add(maximum_terminal);
         if intended.is_empty()
             || maximum_terminal == 0
@@ -63,7 +87,11 @@ impl<'n> OriginalUnixCloseFrames<'n> {
             });
         }
         intended_bytes.extend_from_slice(intended);
-        if let Err(error) = original.write_ordered_and_sync(&[intended]) {
+        let written = match deadline {
+            Some(end) => original.write_ordered_and_sync_until(&[intended], end),
+            None => original.write_ordered_and_sync(&[intended]),
+        };
+        if let Err(error) = written {
             return Err(OriginalUnixCloseFramesFailure {
                 error,
                 original: Some(original),
@@ -76,6 +104,7 @@ impl<'n> OriginalUnixCloseFrames<'n> {
             attempted: false,
             completed: false,
             maximum_terminal,
+            deadline,
         })
     }
 
@@ -85,10 +114,16 @@ impl<'n> OriginalUnixCloseFrames<'n> {
                 "original Unix close frame has an incomplete terminal attempt",
             ));
         }
-        self.original
+        check_deadline(self.deadline)?;
+        let original = self.original
             .as_ref()
-            .ok_or_else(|| refuse("original Unix close frames ended"))?
-            .verify_ordered_bytes(&[&self.intended, &self.terminal])
+            .ok_or_else(|| refuse("original Unix close frames ended"))?;
+        match self.deadline {
+            Some(end) => {
+                original.verify_ordered_bytes_until(&[&self.intended, &self.terminal], end)
+            }
+            None => original.verify_ordered_bytes(&[&self.intended, &self.terminal]),
+        }
     }
 
     /// This append is permitted once, after the caller's typed runtime terminal.
@@ -104,12 +139,26 @@ impl<'n> OriginalUnixCloseFrames<'n> {
             .original
             .as_ref()
             .expect("verified original frame creator");
-        crate::unix_descriptor_io::write_all(
-            &original.original.file,
-            &self.terminal,
-            self.intended.len() as u64,
-        )?;
+        let mut offset = self.intended.len() as u64;
+        for part in self.terminal.chunks(64 * 1024) {
+            check_deadline(self.deadline)?;
+            match self.deadline {
+                Some(end) => crate::unix_descriptor_io::write_all_until(
+                    &original.original.file,
+                    part,
+                    offset,
+                    end,
+                )?,
+                None => {
+                    crate::unix_descriptor_io::write_all(
+            &original.original.file, part, offset)?
+                }
+            }
+            offset += part.len() as u64;
+        }
+        check_deadline(self.deadline)?;
         original.original.file.sync_all()?;
+        check_deadline(self.deadline)?;
         original
             .original
             .parent
@@ -118,7 +167,14 @@ impl<'n> OriginalUnixCloseFrames<'n> {
             .expect("original frame parent")
             .file
             .sync_all()?;
-        original.verify_ordered_bytes(&[&self.intended, &self.terminal])?;
+        check_deadline(self.deadline)?;
+        match self.deadline {
+            Some(end) => {
+                original.verify_ordered_bytes_until(&[&self.intended, &self.terminal], end)?
+            }
+            None => original.verify_ordered_bytes(&[&self.intended, &self.terminal])?,
+        }
+        check_deadline(self.deadline)?;
         self.completed = true;
         self.verify()
     }
@@ -131,7 +187,12 @@ impl<'n> OriginalUnixCloseFrames<'n> {
                 original: Some(original),
             });
         }
-        original.seal_projected_metadata(&[&self.intended, &self.terminal], None)
+        match self.deadline {
+            Some(end) => {
+                original.seal_projected_metadata_until(&[&self.intended, &self.terminal], None, end)
+            }
+            None => original.seal_projected_metadata(&[&self.intended, &self.terminal], None),
+        }
     }
 
     pub fn close_retaining(

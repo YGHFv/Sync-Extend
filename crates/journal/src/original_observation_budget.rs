@@ -31,6 +31,9 @@ pub(crate) struct OriginalObservationScope {
 
 impl OriginalObservationBudget {
     pub(crate) fn new(bounds: NodeInspectionBounds) -> Self {
+        let started = Instant::now();
+        let max_query_time = crate::backup_image::inspection_deadline::cap(started + bounds.max_query_time)
+            .saturating_duration_since(started);
         Self {
             state: Arc::new(Mutex::new(BudgetState {
                 current: QueryBudget {
@@ -41,7 +44,7 @@ impl OriginalObservationBudget {
                 observing: false,
             })),
             max_vm_instructions: bounds.max_vm_instructions,
-            max_query_time: bounds.max_query_time,
+            max_query_time,
         }
     }
 
