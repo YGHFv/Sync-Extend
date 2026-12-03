@@ -1,4 +1,4 @@
-use crate::{JournalError, MAX_OPERATION_BYTES, Result, SCHEMA_VERSION};
+use crate::{JournalError, MAX_OPERATION_BYTES, Result};
 use rusqlite::{Connection, types::ValueRef};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -98,7 +98,7 @@ pub(crate) fn validate_schema(
     namespace: Namespace,
 ) -> Result<()> {
     let version: u32 = connection.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version != SCHEMA_VERSION {
+    if version != crate::recovery_schema() {
         return Err(invalid("storage inventory schema version"));
     }
     let mut list = connection.prepare_cached(&format!(

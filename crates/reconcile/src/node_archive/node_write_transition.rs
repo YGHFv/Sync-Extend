@@ -2298,6 +2298,9 @@ impl super::VerifiedNodeStateArchive {
         let (classification, completion) = self.classify_original_node_restart_inner(
             restore_ledger, ledger_bounds, bounds, separated_configs,
         )?;
+        if let super::OriginalNodeRestartClassification::RefusedEvidence { reason } = &classification {
+            return Err(std::io::Error::other(format!("original restore ledger evidence refused: {reason}")).into());
+        }
         if !matches!(classification, super::OriginalNodeRestartClassification::CompletedEvidence {
             completion_digest, .. } if completion_digest == scope.completion)
         {

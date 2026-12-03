@@ -9,6 +9,26 @@ const MAX_OPERATION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_OPS: u64 = 10_000;
 const SCHEMA_VERSION: u32 = 77;
 
+#[cfg(windows)]
+thread_local! { static RECOVERED_SCHEMA: std::cell::Cell<u32> = const { std::cell::Cell::new(SCHEMA_VERSION) }; }
+
+pub(crate) fn recovery_schema() -> u32 {
+    #[cfg(windows)]
+    { RECOVERED_SCHEMA.get() }
+    #[cfg(not(windows))]
+    { SCHEMA_VERSION }
+}
+
+/// The caller has checked the archive framing. Each SQLite image and planning
+/// catalog is independently verified against this same historical version.
+#[cfg(windows)]
+pub fn with_recovered_schema76<T>(operation: impl FnOnce() -> T) -> T {
+    struct Restore(u32);
+    impl Drop for Restore { fn drop(&mut self) { RECOVERED_SCHEMA.set(self.0); } }
+    let _restore = Restore(RECOVERED_SCHEMA.replace(76));
+    operation()
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
     #[cfg(unix)]
@@ -4084,7 +4104,7 @@ impl Journal {
             storage_policy::validate(max_storage_entries)?;
             let version: u32 =
                 connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-            if version != SCHEMA_VERSION {
+            if version != recovery_schema() {
                 return Err(JournalError::Invariant("original planning current schema"));
             }
             backup_image::native_history_persistence::schema::validate(&connection)?;

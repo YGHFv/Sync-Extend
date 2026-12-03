@@ -249,14 +249,14 @@ pub(crate) const TABLES: &[TableSpec] = &[
 
 pub(crate) fn validate(connection: &rusqlite::Connection) -> crate::Result<()> {
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != crate::SCHEMA_VERSION {
+    if version != crate::recovery_schema() {
         return Err(crate::JournalError::Invariant(
             "native history persistence schema version",
         ));
     }
     crate::storage_inventory::reader::validate_schema(
         connection,
-        &[TABLES,&crate::native_history_retirement::schema::TABLES[..1]].concat(),
+        &[TABLES,if version >= 77 { &crate::native_history_retirement::schema::TABLES[..1] } else { &[] }].concat(),
         crate::storage_inventory::reader::Namespace::NativeHistory,
     )
 }

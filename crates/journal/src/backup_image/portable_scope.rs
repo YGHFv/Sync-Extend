@@ -260,7 +260,7 @@ impl JournalBackupImage {
         inspect: impl FnOnce(&rusqlite::Connection) -> Result<T>,
     ) -> Result<T> {
         self.require_portable_source_schema()?;
-        if self.schema_version() == crate::SCHEMA_VERSION {
+        if self.schema_version() == crate::recovery_schema() {
             return self.with_audited_readonly(space, bounds, inspect);
         }
         let (schema, value) = Self::inspect_registered_node_image(
@@ -274,7 +274,7 @@ impl JournalBackupImage {
         inspect: impl FnOnce(&rusqlite::Connection, &[JournalStoredRow]) -> Result<T>,
     ) -> Result<T> {
         self.require_portable_source_schema()?;
-        if self.schema_version() == crate::SCHEMA_VERSION {
+        if self.schema_version() == crate::recovery_schema() {
             return Self::inspect_current_node_image_with_audit_rows(
                 self.bytes(), self.digest(), self.bytes().len(), space, bounds,
                 |database, rows, _| inspect(database, rows)).map(|(_, result)| result);

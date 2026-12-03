@@ -39,7 +39,7 @@ impl JournalBackupImage {
                 .filter(|value| !value.is_zero()).ok_or(JournalError::Invariant("portable original copy deadline elapsed"))?;
             Ok(NodeInspectionBounds { max_query_time: remaining.min(bounds.max_query_time), ..bounds })
         };
-        if self.schema_version() == crate::SCHEMA_VERSION {
+        if self.schema_version() == crate::recovery_schema() {
             return Self::from_current_node_image(self.bytes().to_vec(), self.digest(), max_image_bytes, space, remaining_bounds()?);
         }
         if !matches!(self.schema_version(), 74..=76) || crate::SCHEMA_VERSION != 77 {
@@ -157,7 +157,7 @@ impl JournalBackupImage {
         bounds: NodeInspectionBounds, max_image_bytes: usize, expected_hold: Option<&ContentId>,
         deadline: std::time::Instant,
     ) -> Result<Self> {
-        if self.schema_version() != crate::SCHEMA_VERSION {
+        if self.schema_version() != crate::recovery_schema() {
             let current = self.portable_current_copy(space, bounds, max_image_bytes, expected_hold)?;
             let remaining = deadline.checked_duration_since(std::time::Instant::now()).filter(|value| !value.is_zero())
                 .ok_or(JournalError::Invariant("portable mapping original deadline elapsed"))?;

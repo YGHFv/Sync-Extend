@@ -1,6 +1,6 @@
 //! Exact persisted values, not future capacity or native execution authority.
 use crate::{
-    Journal, Result, SCHEMA_VERSION, TreeRestoreInventoryLimits, TreeRestoreLegacyBudget,
+    Journal, Result, TreeRestoreInventoryLimits, TreeRestoreLegacyBudget,
     TreeRestorePreparation, storage_metadata_budget_usage,
 };
 use rusqlite::{Transaction, TransactionBehavior};
@@ -151,7 +151,7 @@ pub(crate) fn tables() -> Vec<TableSpec> {
         crate::conflict_resolution::schema::TABLES,
         crate::conflict_resolution::native_future_schema::TABLES,
         crate::backup_image::native_history_persistence::schema::TABLES,
-        crate::native_history_retirement::schema::TABLES,
+        if crate::recovery_schema() >= 77 { crate::native_history_retirement::schema::TABLES } else { &[] },
     ]
     .concat()
 }
@@ -233,7 +233,7 @@ impl Journal {
         let hashes: Vec<_> = rows.iter().map(|r| &r.fingerprint).collect();
         let fingerprint = hash(&(
             "sync-extend.actual-journal-inventory.v1",
-            SCHEMA_VERSION,
+            crate::recovery_schema(),
             space,
             &tables,
             &hashes,
@@ -243,7 +243,7 @@ impl Journal {
         Ok((
             JournalStorageInventory {
                 accounting: "actual-main-user-column-values-v1;null=0;text=utf8;integer=8",
-                schema_version: SCHEMA_VERSION,
+                schema_version: crate::recovery_schema(),
                 space_id: space.clone(),
                 rows,
                 tables,

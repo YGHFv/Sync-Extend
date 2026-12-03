@@ -51,7 +51,7 @@ impl crate::ReadOnlyJournal {
             super::readonly::configure_inspection(&mut self.connection, bounds)?;
             self.verify_readonly_files()?;
             let tx = self.connection.unchecked_transaction()?;
-            if super::validate(&tx)? != crate::SCHEMA_VERSION {
+            if super::validate(&tx)? != crate::recovery_schema() {
                 return Err(JournalError::Invariant("readonly prepared projection current catalog"));
             }
             let phase = crate::webdav_native::VerifiedDavReadChargePhase::read_archived(&self.connection)?;

@@ -253,7 +253,7 @@ impl Journal {
             wal,
             rollback,
             image.bytes(),
-            crate::SCHEMA_VERSION,
+            image.schema_version(),
             limits,
             max_write_bytes,
         ) {
@@ -846,7 +846,7 @@ fn original_planning_memory(
             }
         }
     }
-    tx.pragma_update(None, "user_version", crate::SCHEMA_VERSION)?;
+    tx.pragma_update(None, "user_version", crate::recovery_schema())?;
     tx.commit()?;
     bounds.configure_planning_connection(&mut memory)?;
     memory.pragma_update(None, "query_only", false)?;

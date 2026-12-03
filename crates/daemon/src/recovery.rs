@@ -422,9 +422,7 @@ fn require_digest(
     Ok(())
 }
 
-fn load_archive(
-    descriptor: &Descriptor,
-) -> Result<VerifiedNodeStateArchive, Box<dyn std::error::Error>> {
+fn load_frame(descriptor: &Descriptor) -> Result<FramedNodeArchive, Box<dyn std::error::Error>> {
     descriptor.validate_paths()?;
     let bytes = read_bounded(&descriptor.archive, descriptor.archive_bounds.archive_bytes)?;
     let framed = FramedNodeArchive::verify_framing(
@@ -432,6 +430,10 @@ fn load_archive(
         &descriptor.archive_digest,
         descriptor.archive_bounds,
     )?;
+    Ok(framed)
+}
+
+fn verify_archive(framed: FramedNodeArchive, descriptor: &Descriptor) -> Result<VerifiedNodeStateArchive, Box<dyn std::error::Error>> {
     let verified = framed.verify_node_state(
         descriptor.archive_bounds,
         descriptor.inspection(),
@@ -653,7 +655,14 @@ pub(crate) fn with_prepared_original_node_restore_result<T>(
 
 pub fn run(descriptor_path: &Path, action: Action) -> Result<(), Box<dyn std::error::Error>> {
     let descriptor = load_descriptor(descriptor_path)?;
-    let archive = load_archive(&descriptor)?;
+    let framed = load_frame(&descriptor)?;
+    let legacy = descriptor.generation > 0 && framed.source_schema() == 76 && !matches!(action, Action::Capture { .. });
+    let run = || run_on_archive(descriptor, framed, action);
+    if legacy { sync_extend_journal::with_recovered_schema76(run) } else { run() }
+}
+
+fn run_on_archive(descriptor: Descriptor, framed: FramedNodeArchive, action: Action) -> Result<(), Box<dyn std::error::Error>> {
+    let archive = verify_archive(framed, &descriptor)?;
     let replace_action = matches!(&action, Action::Replace { .. });
     match action {
         Action::Capture {

@@ -204,7 +204,7 @@ impl super::JournalBackupImage {
         database.deserialize_read_exact(MAIN_DB, std::io::Cursor::new(bytes), bytes.len(), true)?;
         configure_inspection(&mut database, bounds)?;
         let version = super::validate(&database)?;
-        if version != crate::SCHEMA_VERSION {
+        if version != crate::recovery_schema() {
             return Err(JournalError::Invariant(
                 "node audit requires actual current schema",
             ));

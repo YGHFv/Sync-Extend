@@ -442,7 +442,7 @@ impl FramedNodeArchive {
     pub(super) fn device_id(&self) -> &DeviceId {
         &self.header.device
     }
-    pub(super) fn source_schema(&self) -> u32 {
+    pub fn source_schema(&self) -> u32 {
         self.header.source_schema
     }
     pub(super) fn snapshot_id(&self) -> Option<&SnapshotId> {

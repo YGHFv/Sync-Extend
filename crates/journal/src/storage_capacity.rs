@@ -1,6 +1,6 @@
 //! Actual Journal liabilities, not configured writer or native execution authority.
 use crate::{
-    Journal, JournalStoredRow, Result, SCHEMA_VERSION, TreeRestoreInventoryLimits,
+    Journal, JournalStoredRow, Result, TreeRestoreInventoryLimits,
     storage_inventory::reader::{
         Namespace, add, hash, invalid, preflight, read_table, validate_schema,
     },
@@ -344,7 +344,7 @@ impl crate::JournalReadView<'_> {
         let row_hashes: Vec<_> = rows.iter().map(JournalStoredRow::fingerprint).collect();
         let physical_inventory_hash = hash(&(
             "sync-extend.journal-capacity-physical-values.v1",
-            SCHEMA_VERSION,
+            crate::recovery_schema(),
             space,
             &tables,
             &row_hashes,
@@ -504,7 +504,7 @@ impl crate::JournalReadView<'_> {
         let fingerprint = hash(&(
             "sync-extend.journal-capacity-ledger.v1",
             ACCOUNTING,
-            SCHEMA_VERSION,
+            crate::recovery_schema(),
             space,
             bounds,
             &physical_inventory_hash,
@@ -518,7 +518,7 @@ impl crate::JournalReadView<'_> {
         ))?;
         let report = JournalStorageCapacity {
             accounting: ACCOUNTING,
-            schema_version: SCHEMA_VERSION,
+            schema_version: crate::recovery_schema(),
             space_id: space.clone(),
             limits: bounds,
             physical_inventory_hash,
