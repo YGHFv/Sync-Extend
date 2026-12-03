@@ -48,6 +48,7 @@ pub fn check(path: &Path, describe_webdav: bool) -> Result<serde_json::Value> {
         let listener = &runtime.listener;
         let mut summary = serde_json::json!({
             "enabled": listener.enabled,
+            "remote_backup_complete": false,
             "exports": listener.exports.iter().map(|export| serde_json::json!({
                 "name": export.name,
                 "url": format!("{}://{}/{}/", runtime.scheme(), listener.address, export.name),
