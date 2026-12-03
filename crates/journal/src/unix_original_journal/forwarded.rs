@@ -664,6 +664,9 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 "Unix forwarded complete bounded independent page",
             ));
         }
+        let loan = self.io.as_ref().ok_or(JournalError::Invariant("actual physical IO absent"))?.session_loan()?;
+        let [(_, main_maximum), ..] = loan.file_extents()?;
+        Self::check_forwarded_operations_extent(page.operations.len() - start, main_maximum)?;
         let baseline = self.current_original_manifest()?;
         let before = local_commit::rows_digest(&self.expected);
         let bounds = self.bounds;

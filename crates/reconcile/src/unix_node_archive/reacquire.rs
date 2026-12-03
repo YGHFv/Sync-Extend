@@ -292,6 +292,9 @@ impl VerifiedNodeStateArchive {
                         "initial Unix generation manifest differs",
                     ));
                 }
+                if let Some(request) = forwarded_request {
+                    request.check_closed_extent(&record, &manifest, &bounds)?;
+                }
                 super::plan::check_execution(execution_deadline)?;
                 Ok((record, manifest, archive_root))
             })()

@@ -23,6 +23,10 @@ fn count(n: usize) -> Result<u64> {
 }
 fn check() -> Result<()> { crate::backup_image::inspection_deadline::check() }
 
+fn balancing_pages(passes: u64, depth: u64) -> Result<u64> {
+    mul(mul(5, passes)?, add(add(depth, passes)?, 1)?)
+}
+
 // One complete table record bounds every actual non-expression subset index:
 // 9-byte header-length varint, <=9-byte serial type per column, actual data;
 // plus a rowid serial type and <=8-byte integer (17) for an index payload.
@@ -230,7 +234,7 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
         // Each pass raises depth at most one; count allocations, not net growth,
         // including temporary new pages subsequently freed/reused.
         let passes = mul(change.kind.passes(), change.events)?;
-        let split = mul(mul(5, passes)?, add(add(depth, passes)?, 1)?)?;
+        let split = balancing_pages(passes, depth)?;
         let overflow = if change.record > MIN_LOCAL { change.record.div_ceil(PAGE - 4) } else { 0 };
         growth = add(growth, add(split, mul(passes, overflow)?)?)?;
     }
@@ -263,6 +267,20 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
 }
 
 impl OriginalUnixRestoredJournal<'_> {
+    /// The complete admission below counts every mutable B-tree. Even one
+    /// operations tree with the minimum depth must fit the same held main file.
+    pub fn check_forwarded_operations_extent(operations: usize, maximum: u64) -> Result<()> {
+        check()?;
+        let passes = mul(count(operations)?, MutationKind::Upsert.passes())?;
+        let main_floor = mul(balancing_pages(passes, 1)?, PAGE)?;
+        if main_floor > maximum {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!(
+                "original SQLite forwarded operations capacity exceeded: slot=main minimum_planned={main_floor} admitted={maximum}"
+            )).into());
+        }
+        Ok(())
+    }
+
     pub(super) fn require_local_physical(&mut self, manifest: &Manifest, operations: &[Operation],
         predicted: &[JournalStoredRow]) -> Result<()> {
         check()?;

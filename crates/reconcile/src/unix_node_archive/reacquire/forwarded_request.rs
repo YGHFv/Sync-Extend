@@ -198,6 +198,24 @@ impl<'request> OriginalUnixForwardedRequest<'request> {
         Ok(())
     }
 
+    pub(super) fn check_closed_extent(&self, record: &budget::Record, archive_manifest: &Manifest,
+        bounds: &UnixNodeRestoreBounds) -> Result<()> {
+        if self.subtree.is_some() { return Ok(()); }
+        let page = &self.envelope.signed_page.page;
+        let remaining = if let Some(pending) = &record.pending_forwarded {
+            page.operations.len().checked_sub(pending.completed)
+        } else if record.generation == 0 && archive_manifest.version_vector.get(&page.origin_device) == page.after_sequence {
+            Some(page.operations.len())
+        } else {
+            // A completed replay can issue its receipt without another SQL mutation.
+            None
+        };
+        if let Some(count) = remaining {
+            OriginalUnixRestoredJournal::check_forwarded_operations_extent(count, bounds.maximum_journal_bytes as u64)?;
+        }
+        Ok(())
+    }
+
     /// Reacquire, apply the bounded actual suffix, and close its same owner.
     /// No failure path drops retained native resources into a plain error.
     pub fn apply<'archive, 'namespace>(
