@@ -433,6 +433,47 @@ impl JournalBackupImage {
             Ok(())
         })
     }
+
+    pub fn inspect_recovered_gc_mark(
+        &self,
+        space: &SpaceId,
+        mark_id: &EntryId,
+        now: u64,
+        bounds: NodeInspectionBounds,
+    ) -> Result<crate::GcMark> {
+        self.with_audited_readonly(space, bounds, |connection| {
+            no_pending(connection, space, bounds)?;
+            let view = crate::JournalReadView {
+                connection,
+                dav_read_charge_cache: None,
+            };
+            let audit = view
+                .gc_marks(space)?
+                .into_iter()
+                .find(|mark| mark.intent.mark_id == *mark_id)
+                .ok_or(JournalError::Invariant("unknown recovered GC mark"))?;
+            let observed: i64 = connection.query_row(
+                "SELECT observed_at_ms FROM gc_clock WHERE singleton=1",
+                [],
+                |row| row.get(0),
+            )?;
+            if audit.state != crate::GcState::Marked
+                || view.gc_protected(&audit.intent.content_id)?
+            {
+                return Err(JournalError::Invariant(
+                    "recovered GC mark is terminal or referenced",
+                ));
+            }
+            if now < audit.intent.grace_until_ms
+                || u64::try_from(observed).map_or(true, |clock| now < clock)
+            {
+                return Err(JournalError::Invariant(
+                    "recovered GC inspection grace or clock bound",
+                ));
+            }
+            Ok(audit.intent)
+        })
+    }
     pub fn preflight_recovered_retain(
         &self,
         space: &SpaceId,

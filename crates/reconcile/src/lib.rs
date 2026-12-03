@@ -2168,6 +2168,15 @@ impl RecoveredLocalSpace {
         self.session.admit_recovered_gc_mark(content, grace_secs)
     }
 
+    pub fn inspect_history_gc(
+        &self,
+        mark: &EntryId,
+        max_bytes: u32,
+    ) -> Result<sync_extend_journal::GcMark> {
+        self.verify()?;
+        self.session.inspect_gc_mark(mark, max_bytes)
+    }
+
     /// Return bounded summaries for every named original main table.
     pub fn main_tables(&self) -> Result<sync_extend_journal::RecoveredMainTables> {
         self.verify()?;

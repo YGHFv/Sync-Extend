@@ -23,6 +23,10 @@ pub enum RecoveredHistoryOperation<'a> {
     Retain(&'a [ContentId]),
     Release(&'a RecoveredRetentionMapping),
     GcMark(&'a ContentId),
+    InspectGcMark {
+        mark: &'a EntryId,
+        max_object_bytes: u32,
+    },
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -774,6 +778,14 @@ fn held_content<'a>(
     read: &'a ReacquiredClosedNodeLockedReadScope,
     id: &ContentId,
 ) -> Result<&'a ReacquiredFile> {
+    held_content_bounded(read, id, 4 * 1024 * 1024)
+}
+
+fn held_content_bounded<'a>(
+    read: &'a ReacquiredClosedNodeLockedReadScope,
+    id: &ContentId,
+    max_bytes: u32,
+) -> Result<&'a ReacquiredFile> {
     let path = object_path(&read.read.data, id);
     let file = read
         .read
@@ -786,7 +798,7 @@ fn held_content<'a>(
     file.file.verify()?;
     if file.digest != *id
         || !file.file.matches_path(&path)?
-        || !(1..=4 * 1024 * 1024).contains(&file.bytes)
+        || !(1..=u64::from(max_bytes)).contains(&file.bytes)
         || ContentId::hash(&file.file.exact_bytes(file.bytes)?) != *id
     {
         return Err(ReconcileError::Invariant(
@@ -794,6 +806,53 @@ fn held_content<'a>(
         ));
     }
     Ok(file)
+}
+
+fn gc_observation(
+    read: &ReacquiredClosedNodeLockedReadScope,
+    id: &ContentId,
+    max_bytes: u32,
+) -> Result<sync_extend_journal::GcObservation> {
+    let file = held_content_bounded(read, id, max_bytes)?;
+    let path = object_path(&read.read.data, id);
+    let metadata = std::fs::symlink_metadata(&path)?;
+    let modified_at_ns = metadata
+        .modified()?
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| ReconcileError::Invariant("recovered GC modification before epoch"))?
+        .as_nanos()
+        .try_into()
+        .map_err(|_| ReconcileError::ResourceLimit("recovered GC modification bound"))?;
+    Ok(sync_extend_journal::GcObservation {
+        physical_identity: crate::filesystem::physical_identity(&path)?,
+        length: file
+            .bytes
+            .try_into()
+            .map_err(|_| ReconcileError::ResourceLimit("recovered GC object length"))?,
+        modified_at_ns,
+    })
+}
+
+fn inspect_gc_mark(
+    image: &JournalBackupImage,
+    space: &SpaceId,
+    read: &ReacquiredClosedNodeLockedReadScope,
+    mark_id: &EntryId,
+    max_bytes: u32,
+    bounds: NodeInspectionBounds,
+) -> Result<sync_extend_journal::GcMark> {
+    let mark = image.inspect_recovered_gc_mark(space, mark_id, crate::now_ms()?, bounds)?;
+    if !(1..=4 * 1024 * 1024).contains(&max_bytes) || mark.observation.length > max_bytes {
+        return Err(ReconcileError::ResourceLimit(
+            "recovered GC inspection object byte bound",
+        ));
+    }
+    if gc_observation(read, &mark.content_id, max_bytes)? != mark.observation {
+        return Err(ReconcileError::Invariant(
+            "recovered GC marked original observation differs",
+        ));
+    }
+    Ok(mark)
 }
 
 pub(super) fn preflight_operation(
@@ -840,6 +899,12 @@ pub(super) fn preflight_operation(
             image.preflight_recovered_gc(archive.space(), id, bounds)?;
             require_new_gc_mark(image, archive.space(), id, bounds)?;
             held_content(read, id)?;
+        }
+        RecoveredHistoryOperation::InspectGcMark {
+            mark,
+            max_object_bytes,
+        } => {
+            inspect_gc_mark(image, archive.space(), read, mark, max_object_bytes, bounds)?;
         }
     }
     Ok(())
@@ -1294,24 +1359,7 @@ impl FreshRecoveredNodeWalV2Session {
         let image = self.recovered_local_query_image()?;
         image.preflight_recovered_gc(&self.space, id, self.bounds)?;
         require_new_gc_mark(&image, &self.space, id, self.bounds)?;
-        let file = held_content(&self.read, id)?;
-        let path = object_path(&self.read.read.data, id);
-        let metadata = std::fs::symlink_metadata(&path)?;
-        let modified_at_ns = metadata
-            .modified()?
-            .duration_since(UNIX_EPOCH)
-            .map_err(|_| ReconcileError::Invariant("recovered GC modification before epoch"))?
-            .as_nanos()
-            .try_into()
-            .map_err(|_| ReconcileError::ResourceLimit("recovered GC modification bound"))?;
-        let observed = sync_extend_journal::GcObservation {
-            physical_identity: crate::filesystem::physical_identity(&path)?,
-            length: file
-                .bytes
-                .try_into()
-                .map_err(|_| ReconcileError::ResourceLimit("recovered GC object length"))?,
-            modified_at_ns,
-        };
+        let observed = gc_observation(&self.read, id, 4 * 1024 * 1024)?;
         let now = crate::now_ms()?;
         let mark = sync_extend_journal::GcMark {
             format_version: sync_extend_core_model::FORMAT_VERSION,
@@ -1330,5 +1378,21 @@ impl FreshRecoveredNodeWalV2Session {
             RecoveredMetadataOutcome::GcMark(audit) => Ok(audit),
             _ => Err(ReconcileError::Invariant("GC mark outcome family")),
         }
+    }
+
+    pub fn inspect_gc_mark(
+        &self,
+        mark: &EntryId,
+        max_bytes: u32,
+    ) -> Result<sync_extend_journal::GcMark> {
+        self.require_metadata_boundary()?;
+        inspect_gc_mark(
+            &self.recovered_local_query_image()?,
+            &self.space,
+            &self.read,
+            mark,
+            max_bytes,
+            self.bounds,
+        )
     }
 }
