@@ -99,6 +99,18 @@ pub struct LinuxNamespaceCapability {
 }
 
 impl LinuxNamespaceCapability {
+    pub(crate) fn complete_daemon_startup(
+        &mut self,
+        parent: LinuxStorageCloseBudget,
+    ) -> io::Result<()> {
+        let startup = self
+            .close_budget
+            .ok_or_else(|| refusal("bounded daemon startup required"))?;
+        check_parent_budget(startup.tighten(parent))?;
+        self.close_budget = None;
+        Ok(())
+    }
+
     /// Runs before this owner starts threads. The explicit image is already
     /// formatted ext4 and unmounted; this function never launches a formatter.
     /// A foreign outstanding open fails F_WRLCK before any loop/mount effect.

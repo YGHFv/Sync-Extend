@@ -603,6 +603,59 @@ pub struct LinuxMetadataBudget {
 }
 
 impl LinuxMetadataBudget {
+    /// Initialize the ordinary daemon's metadata under its namespace acquisition deadline.
+    pub fn prepare_daemon_startup(
+        owner: &LinuxNamespaceCapability,
+        directory: &Path,
+        limits: LinuxMetadataLimits,
+        initialize: bool,
+        parent: crate::LinuxStorageCloseBudget,
+    ) -> io::Result<Self> {
+        if initialize {
+            Self::prepare_new_impl(
+                owner,
+                directory,
+                "journal.sqlite",
+                limits,
+                None,
+                Some(parent),
+            )
+        } else {
+            Self::reopen_existing_impl(
+                owner,
+                directory,
+                "journal.sqlite",
+                limits,
+                None,
+                Some(parent),
+            )
+        }
+    }
+
+    /// Transfer the complete, exclusively held startup graph to the long-running daemon.
+    pub fn complete_daemon_startup(
+        &mut self,
+        owner: &mut LinuxNamespaceCapability,
+        epoch: &crate::LinuxPublicationEpoch,
+    ) -> io::Result<()> {
+        if self.storage_only || epoch.sequence() != 0 {
+            return Err(refuse("ordinary daemon initial publication epoch required"));
+        }
+        epoch.verify_owner(owner)?;
+        self.validate_namespace_owner(owner)?;
+        let state = Arc::get_mut(&mut self.state)
+            .ok_or_else(|| refuse("metadata already loaned before daemon startup"))?;
+        let parent = state
+            .invocation_budget
+            .ok_or_else(|| refuse("bounded metadata startup required"))?;
+        owner.complete_daemon_startup(parent)?;
+        state.invocation_budget = None;
+        for slot in &mut state.files {
+            slot.lease.complete_daemon_startup();
+        }
+        Ok(())
+    }
+
     /// Fixed storage role; the complete original acquisition remains required.
     /// The role selects SQLite bootstrap accounting, never native authority.
     pub fn prepare_new_storage_only(
@@ -1497,7 +1550,7 @@ impl LinuxMetadataBudget {
     }
 
     fn close_original_impl(
-        self,
+        mut self,
         parent: Option<crate::LinuxStorageCloseBudget>,
     ) -> io::Result<LinuxMetadataReceipt> {
         let parent = match (self.state.invocation_budget, parent) {
@@ -1506,10 +1559,17 @@ impl LinuxMetadataBudget {
             (None, parent) => parent,
         };
         let mut errors = Vec::new();
-        if let Err(error) = crate::linux_write_lease::check_optional_storage_budget(parent) {
-            errors.push(error);
-        }
-        let checkpoint = match self.checkpoint_closed() {
+        let checkpoint = (|| {
+            crate::linux_write_lease::check_optional_storage_budget(parent)?;
+            if let Some(parent) = parent {
+                let state = Arc::get_mut(&mut self.state).ok_or_else(|| {
+                    refuse("actual metadata VFS/context loans remain at bounded close")
+                })?;
+                state.invocation_budget = Some(parent);
+            }
+            self.checkpoint_closed()
+        })();
+        let checkpoint = match checkpoint {
             Ok(receipt) => Some(receipt),
             Err(error) => {
                 errors.push(error);

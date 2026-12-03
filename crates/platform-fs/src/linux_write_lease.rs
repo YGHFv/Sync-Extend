@@ -136,6 +136,10 @@ pub(crate) struct OriginalWriteLease {
 }
 
 impl OriginalWriteLease {
+    pub(crate) fn complete_daemon_startup(&mut self) {
+        self.invocation_budget = None;
+    }
+
     pub(crate) fn acquire(original: &File) -> io::Result<Self> {
         let mut lease = Self::acquire_until(original, LinuxStorageCloseBudget::compatibility())?;
         lease.invocation_budget = None;

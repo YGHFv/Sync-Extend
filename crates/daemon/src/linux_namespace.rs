@@ -11,7 +11,8 @@ use std::{
 use sync_extend_core_model::{limits::LocalLimits, ContentId};
 use sync_extend_platform_fs::{
     LinuxMetadataBudget, LinuxMetadataLimits, LinuxNamespaceCapability, LinuxPublicationEpoch,
-    OriginalPairTerminalRelease, OutsideHelperProgram, OutsideHelperSession, PinnedProgram,
+    LinuxStorageCloseBudget, OriginalPairTerminalRelease, OutsideHelperProgram,
+    OutsideHelperSession, PinnedProgram,
 };
 use sync_extend_reconcile::LocalSpace;
 
@@ -209,52 +210,34 @@ pub fn prepare(cli: &Cli) -> Result<Option<LinuxDaemonOwner>> {
         return Err("helper image differs from the explicitly accepted content identity".into());
     }
     let helper = OutsideHelperProgram::from_accepted_image(&pinned, &accepted)?;
-    let owner = Arc::new(LinuxNamespaceCapability::acquire_private_ext4_image(
+    let startup = daemon_lifecycle_budget();
+    let mut owner = LinuxNamespaceCapability::acquire_private_ext4_image_retaining(
         &config.backing_image,
         &config.mount_root,
-    )?);
+        startup,
+    )
+    .map_err(|failure| {
+        failure
+            .close_remaining_with_budget(startup)
+            .retain_and_report()
+    })?;
     // Every ordinary command prepares its namespace and metadata without
     // starting a native watchdog. Only an actual Publish/DAV transaction
     // launches the accepted helpers immediately before its native ARM.
     let delayed = matches!(&cli.command, Command::Publish { .. }) || webdav_gateway.is_some();
-    let initial_epoch = owner.initial_publication_epoch()?;
-    let mut helpers: Option<OutsideHelperSession> = None;
-    let prepared = PreparedHelperEvidence::default();
-    let metadata_limits = config.metadata_limits.into();
-    let budget = if initialize {
-        LinuxMetadataBudget::prepare_new(
-            &owner,
-            &config.metadata_root,
-            "journal.sqlite",
-            metadata_limits,
-        )
-    } else {
-        LinuxMetadataBudget::reopen_existing(
-            &owner,
-            &config.metadata_root,
-            "journal.sqlite",
-            metadata_limits,
-        )
-    };
-    let budget = match budget {
-        Ok(budget) => Arc::new(budget),
-        Err(error) => {
-            let terminal = helpers
-                .take()
-                .map(OutsideHelperSession::finish_unarmed)
-                .transpose()?;
-            let owner =
-                Arc::try_unwrap(owner).map_err(|_| "refused Linux owner remains borrowed")?;
-            if let Some(terminal) = terminal {
-                owner.release_mount_after_helpers(terminal)?;
-            } else {
-                owner.release_unarmed_mount()?;
-            }
-            return Err(error.into());
-        }
-    };
     let worktree = config.mount_root.join(&config.worktree_directory);
-    let worktree_prepared = (|| -> Result<()> {
+    let mut metadata = None;
+    let prepared = (|| -> std::io::Result<_> {
+        let epoch = owner.initial_publication_epoch()?;
+        metadata = Some(LinuxMetadataBudget::prepare_daemon_startup(
+            &owner,
+            &config.metadata_root,
+            config.metadata_limits.into(),
+            initialize,
+            startup,
+        )?);
+        let budget = metadata.as_mut().expect("acquired daemon metadata");
+        budget.validate_namespace_owner(&owner)?;
         if initialize && !worktree.try_exists()? {
             fs::DirBuilder::new().mode(0o700).create(&worktree)?;
             fs::File::open(&config.mount_root)?.sync_all()?;
@@ -263,30 +246,34 @@ pub fn prepare(cli: &Cli) -> Result<Option<LinuxDaemonOwner>> {
             .volume()
             .directory(Path::new(&config.worktree_directory))?
             .verify()?;
-        Ok(())
+        budget.complete_daemon_startup(&mut owner, &epoch)?;
+        Ok(epoch)
     })();
-    if let Err(error) = worktree_prepared {
-        let terminal = helpers
-            .take()
-            .map(OutsideHelperSession::finish_unarmed)
-            .transpose()?;
-        let closed = budget.checkpoint_closed();
-        drop(budget);
-        let owner =
-            Arc::try_unwrap(owner).map_err(|_| "refused Linux worktree owner remains borrowed")?;
-        let release = if let Some(terminal) = terminal {
-            owner.release_mount_after_helpers(terminal)
-        } else {
-            owner.release_unarmed_mount()
-        };
-        closed?;
-        release?;
-        return Err(error);
-    }
+    let initial_epoch = match prepared {
+        Ok(epoch) => epoch,
+        Err(first) => {
+            let mut later = Vec::new();
+            let close = metadata
+                .map(|budget| budget.close_original_until(startup))
+                .transpose();
+            if let Err(error) = close {
+                later.push(error.into());
+                // A consumed child without its close receipt cannot authorize parent release.
+                std::mem::forget(owner);
+            } else if let Err(failure) = owner.release_unarmed_mount_retaining(startup) {
+                later.push(failure.retain_and_report().into());
+            }
+            return Err(sync_extend_reconcile::ReconcileError::Terminal {
+                first: Box::new(first.into()),
+                later,
+            }
+            .into());
+        }
+    };
     Ok(Some(LinuxDaemonOwner {
-        owner,
-        budget,
-        helpers: Mutex::new(helpers),
+        owner: Arc::new(owner),
+        budget: Arc::new(metadata.expect("transferred daemon metadata")),
+        helpers: Mutex::new(None),
         metadata_root: config.metadata_root,
         worktree,
         terminal: Mutex::new(None),
@@ -298,9 +285,17 @@ pub fn prepare(cli: &Cli) -> Result<Option<LinuxDaemonOwner>> {
             last_terminal_diagnostic: None,
         }),
         terminal_receipt_output: config.terminal_receipt_output,
-        prepared: Mutex::new(prepared),
+        prepared: Mutex::new(PreparedHelperEvidence::default()),
         delayed_helper_program: if delayed { Some(helper) } else { None },
     }))
+}
+
+fn daemon_lifecycle_budget() -> LinuxStorageCloseBudget {
+    use std::time::{Duration, Instant};
+    LinuxStorageCloseBudget::from_deadline(
+        Instant::now() + Duration::from_secs(60),
+        Duration::from_millis(40),
+    )
 }
 
 // Capture exact births only while the two original PREPARED pidfds are live.
@@ -613,6 +608,7 @@ impl LinuxDaemonOwner {
     }
 
     pub fn finish(self) -> Result<()> {
+        let stop = daemon_lifecycle_budget();
         let Self {
             owner,
             budget,
@@ -681,7 +677,21 @@ impl LinuxDaemonOwner {
         }
         // A partial unarmed publication preparation is cancelled while its
         // original pidfds are live, before a potentially slow checkpoint.
-        let metadata = budget.checkpoint_closed()?;
+        let budget = match Arc::try_unwrap(budget) {
+            Ok(budget) => budget,
+            Err(budget) => {
+                let _ = Arc::into_raw(budget);
+                let _ = Arc::into_raw(owner);
+                return Err("original Linux metadata remains borrowed".into());
+            }
+        };
+        let metadata = match budget.close_original_until(stop) {
+            Ok(metadata) => metadata,
+            Err(error) => {
+                let _ = Arc::into_raw(owner);
+                return Err(error.into());
+            }
+        };
         let helper_terminal = terminal
             .as_ref()
             .map(terminal_diagnostic)
@@ -706,13 +716,18 @@ impl LinuxDaemonOwner {
         let generation = owner.owner_generation();
         let namespace = owner.namespace_key();
         let image = owner.backing_image_key();
-        drop(budget);
-        let owner =
-            Arc::try_unwrap(owner).map_err(|_| "original Linux namespace remains borrowed")?;
+        let owner = Arc::try_unwrap(owner).map_err(|owner| {
+            let _ = Arc::into_raw(owner);
+            "original Linux namespace remains borrowed"
+        })?;
         if let Some(terminal) = terminal {
-            owner.release_mount_after_helpers(terminal)?;
+            owner
+                .release_mount_after_helpers_retaining(terminal, stop)
+                .map_err(|failure| failure.retain_and_report())?;
         } else {
-            owner.release_unarmed_mount()?;
+            owner
+                .release_unarmed_mount_retaining(stop)
+                .map_err(|failure| failure.retain_and_report())?;
         }
         if let Some(path) = terminal_receipt_output {
             let value = serde_json::json!({
