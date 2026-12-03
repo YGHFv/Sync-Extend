@@ -86,12 +86,20 @@ fn bounded_unix_input<T: serde::de::DeserializeOwned>(
     path: &Path,
     parent: sync_extend_platform_fs::LinuxStorageCloseBudget,
 ) -> Result<T, Box<dyn std::error::Error>> {
-    use std::io::Read;
+    use std::{fs::OpenOptions, io::Read, os::unix::fs::OpenOptionsExt};
     let limit =
         sync_extend_core_model::storage_retirement_unix::UNIX_STORAGE_RETIREMENT_REQUEST_BYTES;
     let mut bytes = Vec::new();
     check_owner_invocation(parent)?;
-    let mut reader = std::fs::File::open(path)?.take(limit as u64 + 1);
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY)
+        .open(path)?;
+    let opened = file.metadata()?;
+    if !opened.is_file() || opened.len() > limit as u64 {
+        return Err("bounded regular Unix retirement input required".into());
+    }
+    let mut reader = file.take(limit as u64 + 1);
     let mut chunk = [0u8; 8192];
     loop {
         check_owner_invocation(parent)?;

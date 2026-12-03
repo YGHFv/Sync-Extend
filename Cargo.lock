@@ -1067,6 +1067,7 @@ dependencies = [
  "blake3",
  "clap",
  "fs2",
+ "libc",
  "quick-xml",
  "rustls",
  "serde",
