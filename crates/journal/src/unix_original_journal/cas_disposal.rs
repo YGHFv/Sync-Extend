@@ -164,6 +164,13 @@ impl<'n> CollectedOriginalUnixSnapshot<'n>{
             for content in ids{
                 budget.check()?;
                 if self.pending.get(&content).is_some_and(|p|p.complete){continue;}
+                if let Some(completion) = original.recovery.as_ref().and_then(|prefix| prefix.completed.get(&content)) {
+                    if completion.retirement != record.digest()? || protected(&original.journal.as_ref().ok_or(invalid("actual disposal Journal closed"))?.connection, &content)? { return Err(invalid("recovered completed CAS protection differs")); }
+                    let mut intent = completion.clone();
+                    intent.stage = "intent".into();
+                    self.pending.insert(content, PendingDisposal { intent, completion: None, complete: true });
+                    continue;
+                }
                 if !self.pending.contains_key(&content){
                     original.verify_rows()?;
                     let connection=&original.journal.as_ref().ok_or(invalid("actual disposal Journal closed"))?.connection;

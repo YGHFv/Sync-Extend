@@ -160,7 +160,12 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                     OriginalUnixRetainedMember::Observed(original)
                 } else if let Some(original) = self.created.remove(&slot) {
                     OriginalUnixRetainedMember::Created(original)
-                } else { return Err(ReconcileError::Invariant("original CAS custody is absent")); };
+                } else {
+                    let key = object.original.described();
+                    let parent = object.parent.described();
+                    if self.journal.as_ref().expect("same actual Journal").recovered_completed_cas(&id, object.bytes, (key.device,key.inode,key.uid), (parent.device,parent.inode,parent.uid))? { continue; }
+                    return Err(ReconcileError::Invariant("original CAS custody is absent"));
+                };
                 self.history_pending.insert(id, member);
             }
             let token = self.journal.as_mut().ok_or(ReconcileError::Invariant("original retention Journal absent"))?

@@ -60,6 +60,7 @@ pub struct OriginalUnixHistoryRetention<'n> {
     member_keys: BTreeMap<ContentId, (records::NativeKey, records::NativeKey)>,
     members: BTreeMap<ContentId, OriginalUnixRetainedMember<'n>>,
     disposal_members: BTreeMap<ContentId, OriginalUnixCasDisposalMember<'n>>,
+    completed: BTreeSet<ContentId>,
     closed: BTreeMap<ContentId, ClosedUnixOriginalResources>,
     failures: BTreeMap<ContentId, UnixOriginalResourceCloseFailure>,
     active: bool,
@@ -108,7 +109,7 @@ impl<'n> OriginalUnixHistoryRetention<'n> {
             return Err(invalid("snapshot pruning needs this same Journal's actual released member custody"));
         }
         if self.has_transferred_disposal_custody() {
-            if !self.closed.is_empty() || self.disposal_members.keys().ne(self.mapping.pins.keys()) {
+            if !self.closed.is_empty() || self.disposal_members.keys().ne(self.mapping.pins.keys().filter(|id| !self.completed.contains(*id))) {
                 return Err(invalid("snapshot pruning transferred original member coverage differs"));
             }
             for member in self.disposal_members.values() { member.verify_named(loan)?; }
@@ -122,7 +123,7 @@ impl<'n> OriginalUnixHistoryRetention<'n> {
         if self.transfer_cleanup_started || self.pending_transfer.is_some() || !self.has_transferred_disposal_custody()
             || self.active || !self.released || !self.members.is_empty()
             || !self.closed.is_empty() || !self.failures.is_empty()
-            || self.disposal_members.keys().ne(self.mapping.pins.keys())
+            || self.disposal_members.keys().ne(self.mapping.pins.keys().filter(|id| !self.completed.contains(*id)))
         { return Err(invalid("source retirement requires same actual released v3 disposal owner")); }
         Ok((self.mapping.clone(), self.release.as_ref().expect("validated v3 release retained").clone()))
     }
@@ -431,6 +432,16 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
                 pins.insert(id.clone(), length);
                 member_keys.insert(id.clone(), (original, parent));
             }
+            let mut completed = BTreeSet::new();
+            if let Some(prefix) = &self.recovery {
+                for (id, record) in &prefix.completed {
+                    budget.check()?;
+                    let path = format!("cas/objects/{}/{}", &id.as_str()[..2], id);
+                    if pins.insert(id.clone(), record.bytes).is_some() || !generation.objects.iter().any(|object| object.role == "data_file" && object.path == path && object.digest.as_ref() == Some(id) && object.original.tuple() == record.original && object.parent.tuple() == record.parent && object.bytes == u64::from(record.bytes)) { return Err(invalid("completed CAS original generation member differs")); }
+                    member_keys.insert(id.clone(), (record.original, record.parent));
+                    completed.insert(id.clone());
+                }
+            }
             let device = crate::JournalReadView { connection, dav_read_charge_cache: None }.state("device_id")?
                 .ok_or(invalid("retention device absent"))?.parse()?;
             let mut mapping = Mapping {
@@ -458,7 +469,7 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
             Ok(OriginalUnixHistoryRetention { binding, generation: mapping.generation,
                 generation_record: mapping.generation_record.clone(), mapping, member_keys,
                 members: std::mem::take(members), closed: BTreeMap::new(), failures: BTreeMap::new(),
-                active: false, released: false, release: None, disposal_members: BTreeMap::new(), pending_transfer: None, transfer_cleanup_started: false })
+                active: false, released: false, release: None, disposal_members: BTreeMap::new(), completed, pending_transfer: None, transfer_cleanup_started: false })
         })
     }
 
@@ -793,7 +804,7 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
                 return Err(invalid("pending transfer actual member disposition differs"));
             }
             if token.disposal_members.is_empty() {
-                if token.members.keys().ne(token.mapping.pins.keys()) {
+                if token.members.keys().ne(token.mapping.pins.keys().filter(|id| !token.completed.contains(*id))) {
                     return Err(invalid("original transfer-release member coverage differs"));
                 }
                 let loan = self.io.as_ref().ok_or(invalid("original transfer-release IO absent"))?.session_loan()?;
@@ -826,7 +837,7 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
                 }
             }
             let loan = self.io.as_ref().ok_or(invalid("original transfer-release IO absent"))?.session_loan()?;
-            if !token.members.is_empty() || token.disposal_members.keys().ne(token.mapping.pins.keys()) {
+            if !token.members.is_empty() || token.disposal_members.keys().ne(token.mapping.pins.keys().filter(|id| !token.completed.contains(*id))) {
                 return Err(invalid("actual transferred member coverage differs"));
             }
             for member in token.disposal_members.values() { budget.check()?; member.verify_named(&loan)?; }

@@ -448,6 +448,14 @@ impl VerifiedNodeStateArchive {
                     "exact original data and worktree lock slots",
                 ));
             }
+            let cas = node.acquire_writable(&Slot::new(true, &["cas.lock"]), node.record.database[4].described(), 4096)?;
+            let cas = cas.lock_exclusive().map_err(|mut failure| {
+                let error = share_native_io(&mut failure.error);
+                if let Some(file) = failure.original.take() { node.pending.push(file); }
+                error
+            })?;
+            node.locks.push(cas);
+            let mut absent_cas = Vec::new();
             for object in node
                 .record
                 .objects
@@ -471,7 +479,15 @@ impl VerifiedNodeStateArchive {
                             "recorded Unix file parent absent",
                         ))?
                         .observe_file(slot.name(), maximum, slot.data)
-                }?;
+                };
+                let observed = match observed {
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound && retirement.is_some()
+                        && object.role == "data_file" && object.digest.as_ref().is_some_and(|id| object.path == format!("cas/objects/{}/{}", &id.as_str()[..2], id)) => {
+                        absent_cas.push(object);
+                        continue;
+                    }
+                    result => result?,
+                };
                 node.observed.insert(slot.clone(), observed);
                 let observed = &node.observed[&slot];
                 let same = observed.key()? == object.original.described()
@@ -497,20 +513,6 @@ impl VerifiedNodeStateArchive {
                 }
             }
             node.verify_predecessors(&archive_root)?;
-            let cas = node.acquire_writable(
-                &Slot::new(true, &["cas.lock"]),
-                node.record.database[4].described(),
-                4096,
-            )?;
-            let cas = cas.lock_exclusive().map_err(|mut f| {
-                let e = share_native_io(&mut f.error);
-                if let Some(v) = f.original.take() {
-                    node.pending.push(v);
-                }
-                e
-            })?;
-            // Keep CAS in locks until all four resources are acquired successfully.
-            node.locks.push(cas);
             for (index, name) in [
                 "journal.sqlite",
                 "journal.sqlite-wal",
@@ -565,6 +567,17 @@ impl VerifiedNodeStateArchive {
                 ReconcileError::Journal(error)
             })?;
             node.journal = Some(journal);
+            for object in absent_cas {
+                let id = object.digest.as_ref().expect("exact CAS path checked");
+                let key = object.original.described();
+                let parent = object.parent.described();
+                let slot = slot(&object)?;
+                let directory = node.directories.get(&slot.parent()).ok_or(ReconcileError::Invariant("completed CAS parent absent"))?;
+                if directory.key()? != parent || !matches!(directory.child_is_directory(slot.name()), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+                    || !node.journal.as_ref().expect("reopened Journal").recovered_completed_cas(id, object.bytes, (key.device,key.inode,key.uid), (parent.device,parent.inode,parent.uid))? {
+                    return Err(ReconcileError::Invariant("absent predecessor CAS lacks matching durable completion"));
+                }
+            }
             if let Some(source) = &node.record.source {
                 let image = super::plan::hash_until(node.archive.journal_bytes()?, node.execution_deadline)?;
                 node.journal

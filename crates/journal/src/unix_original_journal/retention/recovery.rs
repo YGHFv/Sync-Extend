@@ -5,6 +5,7 @@ pub(in crate::unix_original_journal) struct RetirementPrefix {
     pub(super) mapping: Mapping,
     pub(super) release: Option<Release>,
     pub(super) members: BTreeMap<ContentId, (records::NativeKey, records::NativeKey)>,
+    pub(in crate::unix_original_journal) completed: BTreeMap<ContentId, maintenance::DisposalRecord>,
     pub(in crate::unix_original_journal) pruning: Option<(crate::SnapshotPruning, Vec<JournalStoredRow>, Vec<JournalStoredRow>)>,
     pub(in crate::unix_original_journal) retirement: Option<maintenance::RetirementRecord>,
 }
@@ -36,7 +37,7 @@ impl OriginalUnixRestoredJournal<'_> {
         if owner.release.as_ref().is_some_and(|release| !release.custody_transferred || &release.generation_record != frame) {
             return Err(invalid("interrupted retirement has different release custody"));
         }
-        let mut prefix = RetirementPrefix { mapping: owner.mapping, release: owner.release, members: suffix[0].members.clone(), pruning: None, retirement: None };
+        let mut prefix = RetirementPrefix { mapping: owner.mapping, release: owner.release, members: suffix[0].members.clone(), completed: BTreeMap::new(), pruning: None, retirement: None };
         if local_commit::rows_digest(actual) == endpoint { return Ok(prefix); }
         if prefix.release.is_none() { return Err(invalid("interrupted retention endpoint differs")); }
         let pruning = crate::snapshot_pruning::pruning(connection, &self.space, &request.snapshot)?.ok_or(invalid("interrupted pruning intent absent"))?;
@@ -63,10 +64,21 @@ impl OriginalUnixRestoredJournal<'_> {
                     } else {
                         for effect in &step.transition.inserted {
                             if effect.row.table != "unix_original_cas_disposals" || after.remove(&(effect.row.table.clone(), effect.row.primary_key.clone())) != Some(effect.row.columns.clone()) { return Err(invalid("interrupted disposal effect differs")); }
+                            if step.action == "gc_complete" {
+                                let json = effect.row.columns.iter().find_map(|column| match (&column.value, column.name.as_str()) { (Value::Text(value), "record_json") => Some(value), _ => None }).ok_or(invalid("completed disposal payload absent"))?;
+                                let record: maintenance::DisposalRecord = serde_json::from_str(json)?;
+                                if record.retirement != step.retirement || record.stage != "complete" || prefix.completed.insert(record.content.clone(), record).is_some() { return Err(invalid("interrupted completed disposal differs")); }
+                            }
                         }
                         if !step.transition.removed.is_empty() { return Err(invalid("unexpected interrupted disposal removal")); }
                     }
                 }
+            }
+        }
+        if !prefix.completed.is_empty() {
+            let hash = prefix.retirement.as_ref().ok_or(invalid("completed disposal retirement absent"))?.digest()?;
+            for record in prefix.completed.values() {
+                if record.retirement != hash || prefix.members.get(&record.content) != Some(&(record.original, record.parent)) || prefix.mapping.pins.get(&record.content) != Some(&record.bytes) { return Err(invalid("completed disposal owner differs")); }
             }
         }
         let mut before = after.clone();
@@ -82,5 +94,12 @@ impl OriginalUnixRestoredJournal<'_> {
         if local_commit::rows_digest(&before) != endpoint { return Err(invalid("interrupted pruning changes unrelated complete rows")); }
         prefix.pruning = Some((pruning, before, super::super::cas_disposal::materialize(&after)?));
         Ok(prefix)
+    }
+
+    pub fn recovered_completed_cas(&self, content: &ContentId, bytes: u64, original: (u64,u64,u32), parent: (u64,u64,u32)) -> Result<bool> {
+        self.check_execution()?;
+        let Some(record) = self.recovery.as_ref().and_then(|prefix| prefix.completed.get(content)) else { return Ok(false); };
+        if u64::from(record.bytes) != bytes || record.original != original || record.parent != parent { return Err(invalid("completed CAS predecessor differs")); }
+        Ok(true)
     }
 }
