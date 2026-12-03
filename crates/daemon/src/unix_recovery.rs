@@ -28,6 +28,13 @@ pub(super) enum Action {
         #[arg(long)]
         request: PathBuf,
     },
+    /// Reacquire the stopped generation from its verified receipt and close its successor.
+    ResumeStopped {
+        #[arg(long)]
+        request: PathBuf,
+        #[command(flatten)]
+        previous: restore::PreviousGeneration,
+    },
     /// Capture an ordinary, clean stopped node without modifying source state.
     CaptureStopped {
         #[arg(long)]
@@ -272,7 +279,10 @@ fn preview(request_path: &Path) -> Result<Preview> {
 
 pub(super) fn run(action: &Action) -> Result<()> {
     match action {
-        Action::RestoreStopped { request } => super::print(&restore::run(request)?),
+        Action::RestoreStopped { request } => super::print(&restore::run(request, None)?),
+        Action::ResumeStopped { request, previous } => {
+            super::print(&restore::run(request, Some(previous))?)
+        }
         Action::CaptureStopped { request, output } => super::print(&capture::run(request, output)?),
         Action::MapConfigPreview { request } => super::print(&preview(request)?),
     }

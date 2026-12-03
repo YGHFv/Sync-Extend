@@ -6,11 +6,22 @@ use sync_extend_platform_fs::{
     UnixOriginalResourceCloseFailure,
 };
 use sync_extend_reconcile::{
-    ClosedOriginalUnixRestore, OriginalUnixRestoreFailure, ReconcileError, UnixNodeRestoreBounds,
+    ClosedOriginalUnixRestore, ClosedReacquiredUnixGeneration, OriginalUnixRestoreFailure,
+    ReconcileError, UnixGenerationReacquireFailure, UnixNodeRestoreBounds,
 };
 
 const MAX_RESTORE_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_CREATIONS: usize = 4096;
+
+#[derive(clap::Args)]
+pub(crate) struct PreviousGeneration {
+    #[arg(long)]
+    request_digest: ContentId,
+    #[arg(long)]
+    generation: u32,
+    #[arg(long)]
+    generation_record_digest: ContentId,
+}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,6 +77,9 @@ struct RestoreRequest {
 #[derive(Serialize)]
 pub(super) struct RestoreResult {
     format_version: u32,
+    request_digest: ContentId,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    previous_generation_record_digest: Option<ContentId>,
     archive_digest: ContentId,
     archive_bytes: usize,
     generation: u32,
@@ -210,7 +224,7 @@ impl Error for InputFailure {
 struct FinalFailure {
     first: Box<dyn Error>,
     later: Vec<Box<dyn Error>>,
-    runtime: Option<ClosedOriginalUnixRestore>,
+    runtime: Option<Closed>,
     inputs: Option<ClosedUnixOriginalResources>,
     namespace: Option<ClosedUnixOriginalResources>,
 }
@@ -225,7 +239,7 @@ impl fmt::Display for FinalFailure {
             "; actual Closed prefixes: runtime={}, inputs={}, namespace={}",
             self.runtime
                 .as_ref()
-                .map_or(0, ClosedOriginalUnixRestore::actual_closed_descriptors),
+                .map_or(0, Closed::actual_closed_descriptors),
             self.inputs
                 .as_ref()
                 .map_or(0, ClosedUnixOriginalResources::actual_closed_descriptors),
@@ -275,14 +289,70 @@ fn revalidate(inputs: &Inputs, request: &[u8], archive: &[u8], deadline: Instant
     Ok(())
 }
 
-fn runtime_failure(
+enum Closed {
+    Initial(ClosedOriginalUnixRestore),
+    Resumed(ClosedReacquiredUnixGeneration),
+    Resources(ClosedUnixOriginalResources),
+}
+impl Closed {
+    fn actual_closed_descriptors(&self) -> usize {
+        match self {
+            Self::Initial(c) => c.actual_closed_descriptors(),
+            Self::Resumed(c) => c.actual_closed_descriptors(),
+            Self::Resources(c) => c.actual_closed_descriptors(),
+        }
+    }
+    fn record(&self) -> Option<(u32, &Path, &ContentId)> {
+        match self {
+            Self::Initial(c) => c
+                .generation_record()
+                .map(|(path, digest)| (0, path, digest)),
+            Self::Resumed(c) => Some((c.generation(), c.path(), c.digest())),
+            Self::Resources(_) => None,
+        }
+    }
+}
+
+fn restore_failure(
     failure: OriginalUnixRestoreFailure<'_, '_>,
     prefix: Option<Box<dyn Error>>,
     inputs: &mut Inputs,
 ) -> Box<dyn Error> {
     let mut failure = failure.close_remaining();
-    let actual_closed_descriptors = failure.actual_closed_descriptors();
-    if failure.has_retained_originals() {
+    runtime_failure(
+        failure.actual_closed_descriptors(),
+        failure.has_retained_originals(),
+        &mut failure.error,
+        &mut failure.original_close,
+        prefix,
+        inputs,
+    )
+}
+fn resume_failure(
+    failure: UnixGenerationReacquireFailure<'_, '_>,
+    prefix: Option<Box<dyn Error>>,
+    inputs: &mut Inputs,
+) -> Box<dyn Error> {
+    let mut failure = failure.close_remaining();
+    runtime_failure(
+        failure.actual_closed_descriptors(),
+        failure.has_retained_originals(),
+        &mut failure.error,
+        &mut failure.original_close,
+        prefix,
+        inputs,
+    )
+}
+
+fn runtime_failure(
+    actual_closed_descriptors: usize,
+    retained: bool,
+    error: &mut ReconcileError,
+    original_close: &mut Option<UnixOriginalResourceCloseFailure>,
+    prefix: Option<Box<dyn Error>>,
+    inputs: &mut Inputs,
+) -> Box<dyn Error> {
+    if retained {
         // This branch does not escape a borrow as a static fake close. The
         // failure, archive and namespace remain live on the caller's stack.
         // Independent original inputs still receive both actual typed closes.
@@ -290,7 +360,7 @@ fn runtime_failure(
         if let Some(first) = &prefix {
             eprintln!("syncd: restore refused: {first}");
         }
-        eprintln!("syncd: restore retained failure: {}; runtime_actual_closed_descriptors={actual_closed_descriptors}; runtime_retained=true; namespace_retained=true; namespace_closed=false", failure.error);
+        eprintln!("syncd: restore retained failure: {error}; runtime_actual_closed_descriptors={actual_closed_descriptors}; runtime_retained=true; namespace_retained=true; namespace_closed=false");
         match &input_close {
             Ok(closed) => eprintln!(
                 "syncd: restore input actual_closed_descriptors={}",
@@ -308,13 +378,10 @@ fn runtime_failure(
         std::process::exit(1);
     }
     let error = std::mem::replace(
-        &mut failure.error,
+        error,
         ReconcileError::Invariant("consumed drained restore diagnostic slot"),
     );
-    let original_close = failure.original_close.take();
-    // The getter proved there are no actual borrowed owners in this shell.
-    // Its first/later diagnostics and typed Closed prefixes remain in error.
-    drop(failure);
+    let original_close = original_close.take();
     let runtime: Box<dyn Error> = Box::new(DrainedRuntimeFailure {
         error,
         actual_closed_descriptors,
@@ -329,7 +396,7 @@ fn runtime_failure(
     }
 }
 
-pub(super) fn run(path: &Path) -> Result<RestoreResult> {
+pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>) -> Result<RestoreResult> {
     normal_absolute(path)?;
     let started = Instant::now();
     let mut deadline = started + Duration::from_millis(60_000);
@@ -340,13 +407,17 @@ pub(super) fn run(path: &Path) -> Result<RestoreResult> {
         true,
     )?);
     let mut namespace = None;
-    let operation = (|| -> Result<(RestoreResult, ClosedOriginalUnixRestore)> {
+    let operation = (|| -> Result<(RestoreResult, Closed)> {
         let descriptor_bytes = inputs
             .request
             .as_ref()
             .ok_or("actual restore request absent")?
             .read_bounded_until(deadline)?;
         remaining(deadline)?;
+        let request_digest = ContentId::hash(&descriptor_bytes);
+        if previous.is_some_and(|prior| prior.request_digest != request_digest) {
+            return Err("original restore request digest mismatch".into());
+        }
         let request: RestoreRequest = serde_json::from_slice(&descriptor_bytes)
             .map_err(|_| "invalid stopped restore request encoding")?;
         if request.format_version != 1
@@ -412,64 +483,105 @@ pub(super) fn run(path: &Path) -> Result<RestoreResult> {
             return Err("restore archive space/device mismatch".into());
         }
         // Config remains refused by immutable planning before namespace/roots.
-        let plan = archive.prepare_unix_restore_with_native_history_until(
-            &request.new_data,
-            &request.new_worktree,
-            inspection,
-            restore_bounds,
-            deadline,
-        )?;
+        let plan = if previous.is_none() {
+            Some(archive.prepare_unix_restore_with_native_history_until(
+                &request.new_data,
+                &request.new_worktree,
+                inspection,
+                restore_bounds,
+                deadline,
+            )?)
+        } else {
+            None
+        };
         revalidate(&inputs, &descriptor_bytes, &archive_bytes, deadline)?;
         namespace = Some(OriginalUnixNamespace::acquire_current()?);
         let owner = namespace
             .as_ref()
             .ok_or("actual restore namespace absent")?;
         remaining(deadline)?;
-        let restored = match plan.restore_originals(owner) {
-            Ok(restored) => restored,
-            Err(failure) => return Err(runtime_failure(failure, None, &mut inputs)),
-        };
-        let revalidated = revalidate(&inputs, &descriptor_bytes, &archive_bytes, deadline)
-            .and_then(|()| {
+        let check_inputs = |inputs: &Inputs| {
+            revalidate(inputs, &descriptor_bytes, &archive_bytes, deadline).and_then(|()| {
                 owner.verify_current()?;
                 remaining(deadline)?;
                 Ok(())
-            });
-        if let Err(first) = revalidated {
-            return match restored.close_retaining() {
-                Ok(closed) => Err(Box::new(FinalFailure {
-                    first,
-                    later: Vec::new(),
-                    runtime: Some(closed),
-                    inputs: None,
-                    namespace: None,
-                })),
-                Err(failure) => Err(runtime_failure(failure, Some(first), &mut inputs)),
-            };
-        }
-        let closed = match restored.close_with_generation_record() {
-            Ok(closed) => closed,
-            Err(failure) => return Err(runtime_failure(failure, None, &mut inputs)),
+            })
+        };
+        let closed = if let Some(prior) = previous {
+            let resumed = archive
+                .reacquire_unix_generation_until(
+                    owner,
+                    &request.new_data,
+                    &request.new_worktree,
+                    prior.generation,
+                    &prior.generation_record_digest,
+                    inspection,
+                    restore_bounds,
+                    deadline,
+                )
+                .map_err(|failure| resume_failure(failure, None, &mut inputs))?;
+            if let Err(first) = check_inputs(&inputs) {
+                return match resumed.close_retaining() {
+                    Ok(closed) => Err(Box::new(FinalFailure {
+                        first,
+                        later: Vec::new(),
+                        runtime: Some(Closed::Resources(closed)),
+                        inputs: None,
+                        namespace: None,
+                    })),
+                    Err(failure) => Err(resume_failure(failure, Some(first), &mut inputs)),
+                };
+            }
+            Closed::Resumed(
+                resumed
+                    .close_next_generation()
+                    .map_err(|failure| resume_failure(failure, None, &mut inputs))?,
+            )
+        } else {
+            let restored = plan
+                .ok_or("initial restore plan absent")?
+                .restore_originals(owner)
+                .map_err(|failure| restore_failure(failure, None, &mut inputs))?;
+            if let Err(first) = check_inputs(&inputs) {
+                return match restored.close_retaining() {
+                    Ok(closed) => Err(Box::new(FinalFailure {
+                        first,
+                        later: Vec::new(),
+                        runtime: Some(Closed::Initial(closed)),
+                        inputs: None,
+                        namespace: None,
+                    })),
+                    Err(failure) => Err(restore_failure(failure, Some(first), &mut inputs)),
+                };
+            }
+            Closed::Initial(
+                restored
+                    .close_with_generation_record()
+                    .map_err(|failure| restore_failure(failure, None, &mut inputs))?,
+            )
         };
         let observed = (|| -> Result<RestoreResult> {
             revalidate(&inputs, &descriptor_bytes, &archive_bytes, deadline)?;
             owner.verify_current()?;
-            let (record, digest) = closed
-                .generation_record()
+            let (generation, record, digest) = closed
+                .record()
                 .ok_or("actual closed generation record absent")?;
             remaining(deadline)?;
             Ok(RestoreResult {
                 format_version: 1,
-                archive_digest: closed.archive_digest().clone(),
+                request_digest,
+                previous_generation_record_digest: previous
+                    .map(|prior| prior.generation_record_digest.clone()),
+                archive_digest: archive.digest().clone(),
                 archive_bytes: archive_bytes.len(),
-                generation: 0,
+                generation,
                 generation_record: record.into(),
                 generation_record_digest: digest.clone(),
                 runtime_closed_descriptors: closed.actual_closed_descriptors(),
                 input_closed_descriptors: 0,
                 namespace_closed_descriptors: 0,
-                target_created: true,
-                restore_performed: true,
+                target_created: previous.is_none(),
+                restore_performed: previous.is_none(),
                 namespace_verified: true,
                 config_installed: false,
                 service_started: false,
