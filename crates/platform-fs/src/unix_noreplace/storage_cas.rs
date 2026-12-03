@@ -9,7 +9,7 @@ use std::{
     collections::BTreeSet,
     ffi::CString,
     fs::{File, Metadata},
-    io::{self, Read, Write},
+    io::{self, Read},
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::fs::{FileExt, MetadataExt},
@@ -371,10 +371,6 @@ fn close_original(file: File) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
-}
-
-fn create_directory(parent: &File, component: &str) -> io::Result<File> {
-    create_directory_with_budget(parent, component, None)
 }
 
 fn create_directory_with_budget(

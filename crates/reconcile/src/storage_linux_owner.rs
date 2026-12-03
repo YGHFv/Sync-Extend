@@ -21,7 +21,7 @@ use sync_extend_journal::{
 use sync_extend_platform_fs::{
     LinuxMetadataBudget, LinuxMetadataLimits, LinuxMetadataReceipt, LinuxNamespaceCapability,
     LinuxStorageCas, LinuxStorageCasCoordination, LinuxStorageCasExpectedLayout,
-    LinuxStorageCasLimits, LinuxStorageRetirementInventoryContext, UnixFileKey,
+    LinuxStorageCasLimits, LinuxStorageCloseBudget, LinuxStorageRetirementInventoryContext, UnixFileKey,
 };
 
 mod custody;

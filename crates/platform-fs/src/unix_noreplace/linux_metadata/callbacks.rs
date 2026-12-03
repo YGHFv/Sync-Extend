@@ -4,7 +4,7 @@ use std::{
     collections::BTreeMap,
     ffi::{c_char, c_int, c_void, CStr},
     io,
-    os::{fd::AsRawFd, unix::fs::FileExt},
+    os::fd::AsRawFd,
     panic::{catch_unwind, AssertUnwindSafe},
     ptr,
     sync::{atomic::Ordering, Arc},

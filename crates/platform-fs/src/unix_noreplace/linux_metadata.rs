@@ -7,7 +7,7 @@ use std::{
     collections::BTreeMap,
     ffi::CString,
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io,
     os::{
         fd::{AsRawFd, FromRawFd, IntoRawFd},
         unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
