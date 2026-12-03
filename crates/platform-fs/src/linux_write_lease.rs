@@ -78,8 +78,12 @@ pub(crate) struct OriginalWriteLease {
 
 impl OriginalWriteLease {
     pub(crate) fn acquire(original: &File) -> io::Result<Self> {
-        Self::acquire_retaining(original, LinuxStorageCloseBudget::compatibility())
-            .map_err(OriginalWriteLeaseAcquireFailure::retain_and_report)
+        let budget = LinuxStorageCloseBudget::compatibility();
+        Self::acquire_retaining(original, budget).map_err(|failure| {
+            failure
+                .close_remaining_with_budget(budget)
+                .retain_and_report()
+        })
     }
 
     /// Retain every acquired descriptor and the actual watcher task on refusal.
