@@ -253,3 +253,8 @@ pub use linux_guardian::{
 
 #[cfg(windows)]
 pub use windows::{execute_fresh_planned_history, execute_fresh_retention_metadata};
+
+#[cfg(target_os = "linux")]
+pub use unix_noreplace::{
+    ClosedLinuxNamespaceResources, LinuxNamespaceAcquireFailure, LinuxNamespaceCloseFailure,
+};

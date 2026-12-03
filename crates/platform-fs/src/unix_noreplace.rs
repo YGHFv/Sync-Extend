@@ -495,3 +495,8 @@ pub use storage_cas::{
     LinuxStorageRetirementMoveObservation, LinuxStorageRetirementPayloadSlot,
     LinuxStorageRetirementUnlinkObservation,
 };
+
+#[cfg(target_os = "linux")]
+pub use held_volume::{
+    ClosedLinuxNamespaceResources, LinuxNamespaceAcquireFailure, LinuxNamespaceCloseFailure,
+};

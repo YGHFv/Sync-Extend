@@ -277,3 +277,7 @@ pub use mount_observation::OriginalPrivateMountTopologyObservation;
 
 mod exclusive_namespace;
 pub use exclusive_namespace::{LinuxNamespaceCapability, LinuxNativeAttempt};
+
+pub use exclusive_namespace::{
+    ClosedLinuxNamespaceResources, LinuxNamespaceAcquireFailure, LinuxNamespaceCloseFailure,
+};

@@ -3,7 +3,12 @@
 //! Privileged administrators remain trusted. Other UID peers cannot enter the
 //! nondumpable owner process or open the private image during an admitted attempt.
 use super::{mount_id, private, HeldPrivateDirectory, HeldPrivateVolume};
-use crate::{linux_write_lease::OriginalWriteLease, OutsidePreparationPair, UnixFileKey};
+use crate::{
+    linux_write_lease::{
+        OriginalWriteLease, OriginalWriteLeaseAcquireFailure, OriginalWriteLeaseCloseFailure,
+    },
+    LinuxStorageCloseBudget, OutsidePreparationPair, UnixFileKey,
+};
 use std::{
     ffi::CString,
     fs::{File, OpenOptions},
@@ -58,6 +63,17 @@ fn terminated(path: &Path) -> io::Result<CString> {
     CString::new(path.as_os_str().as_bytes()).map_err(|_| refusal("NUL in owner path"))
 }
 
+fn check_parent_budget(budget: LinuxStorageCloseBudget) -> io::Result<()> {
+    if budget.remaining().is_zero() {
+        Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "original namespace parent budget exhausted",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Owns acquired mount, image lease, namespace and fresh owner generation.
 /// It has no Clone/Deserialize/public fields or observation-based constructor.
 pub struct LinuxNamespaceCapability {
@@ -78,6 +94,8 @@ pub struct LinuxNamespaceCapability {
     owner_pid: u32,
     pub(crate) publication: std::sync::Mutex<crate::publication_epoch::PublicationCursor>,
     released: AtomicBool,
+    close_budget: Option<LinuxStorageCloseBudget>,
+    acquisition_closed_descriptors: usize,
 }
 
 impl LinuxNamespaceCapability {
@@ -85,203 +103,318 @@ impl LinuxNamespaceCapability {
     /// formatted ext4 and unmounted; this function never launches a formatter.
     /// A foreign outstanding open fails F_WRLCK before any loop/mount effect.
     pub fn acquire_private_ext4_image(image_path: &Path, mount_path: &Path) -> io::Result<Self> {
-        Self::acquire_private_ext4_image_impl(image_path, mount_path, None)
+        Self::acquire_compatibility(image_path, mount_path, None)
     }
 
-    /// Storage-only admission validates the final unique original image FD,
-    /// while its early mandatory lease is held and before unshare/loop/mount.
-    /// That same descriptor is passed to LOOP_CONFIGURE; a preflight pathname
-    /// or observation cannot substitute a different image after admission.
+    /// Compatibility entry point. New Storage owners pass their absolute
+    /// parent budget to the retaining entry point instead.
     pub fn acquire_storage_only_private_ext4_image(
         image_path: &Path,
         mount_path: &Path,
         expected_image: UnixFileKey,
     ) -> io::Result<Self> {
-        Self::acquire_private_ext4_image_impl(image_path, mount_path, Some(expected_image))
+        Self::acquire_compatibility(image_path, mount_path, Some(expected_image))
+    }
+
+    fn acquire_compatibility(
+        image_path: &Path,
+        mount_path: &Path,
+        expected: Option<UnixFileKey>,
+    ) -> io::Result<Self> {
+        let budget = LinuxStorageCloseBudget::compatibility();
+        match Self::acquire_private_ext4_image_impl(image_path, mount_path, expected, budget) {
+            Ok(mut owner) => {
+                // A legacy caller has no actor lifetime budget. This startup
+                // budget is not a deadline for a future independent release.
+                owner.close_budget = None;
+                Ok(owner)
+            }
+            Err(failure) => Err(failure
+                .close_remaining_with_budget(budget)
+                .retain_and_report()),
+        }
+    }
+
+    /// Retains every acquired original and actual lease startup prefix on
+    /// refusal. A later retry can tighten, but never renew, this parent budget.
+    pub fn acquire_private_ext4_image_retaining(
+        image_path: &Path,
+        mount_path: &Path,
+        budget: LinuxStorageCloseBudget,
+    ) -> Result<Self, LinuxNamespaceAcquireFailure> {
+        Self::acquire_private_ext4_image_impl(image_path, mount_path, None, budget)
+    }
+
+    pub fn acquire_storage_only_private_ext4_image_retaining(
+        image_path: &Path,
+        mount_path: &Path,
+        expected_image: UnixFileKey,
+        budget: LinuxStorageCloseBudget,
+    ) -> Result<Self, LinuxNamespaceAcquireFailure> {
+        Self::acquire_private_ext4_image_impl(image_path, mount_path, Some(expected_image), budget)
     }
 
     fn acquire_private_ext4_image_impl(
         image_path: &Path,
         mount_path: &Path,
         storage_original: Option<UnixFileKey>,
-    ) -> io::Result<Self> {
-        if !image_path.is_absolute() || !mount_path.is_absolute() {
-            return Err(refusal("absolute image and mount roots required"));
-        }
-        // SAFETY: uid query has no pointers.
-        if unsafe { libc::geteuid() } != 0 || std::fs::read_dir("/proc/self/task")?.count() != 1 {
-            return Err(refusal(
-                "dedicated single-thread privileged Linux owner required",
-            ));
-        }
-        let image_parent_path = image_path
-            .parent()
-            .ok_or_else(|| refusal("image parent absent"))?;
-        let image_parent = super::super::UnixDirectory::open(image_parent_path)?.file;
-        private(&image_parent, true)?;
-        let image_parent_key = super::super::key(&image_parent)?;
-        let mount_parent = super::super::UnixDirectory::open(
-            mount_path
-                .parent()
-                .ok_or_else(|| refusal("mount parent absent"))?,
-        )?;
-        private(&mount_parent.file, true)?;
-        let mount_slot = super::super::UnixDirectory::open(mount_path)?;
-        private(&mount_slot.file, true)?;
-        if std::fs::read_dir(mount_path)?.next().is_some() {
-            return Err(refusal("empty original owner mount slot required"));
-        }
-        let image = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(image_path)?;
-        private(&image, false)?;
-        let image_key = super::super::key(&image)?;
-        let image_length = image.metadata()?.len();
-        if !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(&image_length) {
-            return Err(refusal("bounded preformatted private ext4 image required"));
-        }
-        let storage_image_lease = if let Some(expected) = storage_original {
-            if image_key != expected {
+        budget: LinuxStorageCloseBudget,
+    ) -> Result<Self, LinuxNamespaceAcquireFailure> {
+        let mut prefix = NamespacePrefix::new(mount_path.to_owned(), budget);
+        let result = (|| -> io::Result<Self> {
+            prefix.check_budget()?;
+            if !image_path.is_absolute() || !mount_path.is_absolute() {
+                return Err(refusal("absolute image and mount roots required"));
+            }
+            // SAFETY: uid query has no pointers.
+            if unsafe { libc::geteuid() } != 0 || std::fs::read_dir("/proc/self/task")?.count() != 1
+            {
                 return Err(refusal(
-                    "storage original image was substituted before mount",
+                    "dedicated single-thread privileged Linux owner required",
                 ));
             }
-            let lease = OriginalWriteLease::acquire(&image)?;
-            super::super::linux_metadata::LinuxMetadataBudget::preflight_storage_only_image(
-                &image,
-            )?;
-            lease.verify()?;
-            Some(lease)
-        } else {
-            None
-        };
-        let initial_namespace = File::open("/proc/self/ns/mnt")?;
-        // SAFETY: nondumpable setting blocks unprivileged proc/root/fd access.
-        if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        // SAFETY: explicit dedicated owner acquires its new mount namespace.
-        if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let slash = CString::new("/").expect("fixed root");
-        // SAFETY: fixed existing root, private recursive flags, no data pointer.
-        if unsafe {
-            libc::mount(
-                std::ptr::null(),
-                slash.as_ptr(),
-                std::ptr::null(),
-                libc::MS_PRIVATE | libc::MS_REC,
-                std::ptr::null(),
-            )
-        } != 0
-        {
-            return Err(io::Error::last_os_error());
-        }
-        let namespace = File::open("/proc/self/ns/mnt")?;
-        let namespace_key = super::super::key(&namespace)?;
-        if namespace_key == super::super::key(&initial_namespace)? {
-            return Err(refusal("new owner namespace was not acquired"));
-        }
-        let image_lease = match storage_image_lease {
-            Some(lease) => lease,
-            None => OriginalWriteLease::acquire(&image)?,
-        };
-        let control = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open("/dev/loop-control")?;
-        // SAFETY: loop control ioctl has no pointer argument.
-        let loop_number = unsafe { libc::ioctl(control.as_raw_fd(), LOOP_CTL_GET_FREE) };
-        let loop_number = u32::try_from(loop_number).map_err(|_| io::Error::last_os_error())?;
-        let loop_path = PathBuf::from(format!("/dev/loop{loop_number}"));
-        let loop_device = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
-            .open(&loop_path)?;
-        if !loop_device.metadata()?.file_type().is_block_device() {
-            return Err(refusal("original Linux loop block descriptor required"));
-        }
-        let mut generation = [0u8; 16];
-        getrandom::fill(&mut generation)
-            .map_err(|_| io::Error::other("owner generation randomness unavailable"))?;
-        let mut info = LoopInfo {
-            device: 0,
-            inode: 0,
-            rdevice: 0,
-            offset: 0,
-            size_limit: image_length,
-            number: loop_number,
-            encrypt_type: 0,
-            encrypt_key_size: 0,
-            flags: LO_FLAGS_AUTOCLEAR,
-            file_name: [0; 64],
-            crypt_name: [0; 64],
-            encrypt_key: [0; 32],
-            init: [0; 2],
-        };
-        info.file_name[..17].copy_from_slice(b"sync-extend.r02.1");
-        info.file_name[17..33].copy_from_slice(&generation);
-        let config = LoopConfig {
-            fd: u32::try_from(image.as_raw_fd()).map_err(|_| refusal("image fd invalid"))?,
-            block_size: 4096,
-            info,
-            reserved: [0; 8],
-        };
-        image_lease.verify()?;
-        // SAFETY: atomic unused-loop claim through the exact original image fd.
-        if unsafe { libc::ioctl(loop_device.as_raw_fd(), LOOP_CONFIGURE, &config) } != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        let source = terminated(&loop_path)?;
-        let target = terminated(mount_path)?;
-        let filesystem = CString::new("ext4").expect("fixed filesystem");
-        let options = CString::new("errors=remount-ro").expect("fixed options");
-        // SAFETY: newly owned loop, original empty slot, fixed filesystem/mount policy.
-        if unsafe {
-            libc::mount(
-                source.as_ptr(),
-                target.as_ptr(),
-                filesystem.as_ptr(),
-                libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC,
-                options.as_ptr().cast(),
-            )
-        } != 0
-        {
-            let error = io::Error::last_os_error();
-            // SAFETY: clear only this just-configured still-unmounted loop.
-            unsafe { libc::ioctl(loop_device.as_raw_fd(), LOOP_CLR_FD, 0) };
-            return Err(error);
-        }
-        std::fs::set_permissions(mount_path, std::fs::Permissions::from_mode(0o700))?;
-        let volume = HeldPrivateVolume::open(mount_path)?;
-        let capability = Self {
-            volume,
-            image,
-            image_lease,
-            image_path: image_path.to_owned(),
-            image_key,
-            image_parent,
-            image_parent_key,
-            initial_namespace,
-            namespace,
-            namespace_key,
-            loop_rdev: loop_device.metadata()?.rdev(),
-            loop_device,
-            loop_number,
-            generation,
-            owner_pid: std::process::id(),
-            publication: std::sync::Mutex::new(
-                crate::publication_epoch::PublicationCursor::initial(generation),
-            ),
-            released: AtomicBool::new(false),
-        };
-        capability.verify()?;
-        Ok(capability)
+            let image_parent_path = image_path
+                .parent()
+                .ok_or_else(|| refusal("image parent absent"))?;
+            prefix.image_parent = Some(prefix.open_directory(image_parent_path)?);
+            private(prefix.image_parent.as_ref().expect("original parent"), true)?;
+            let image_parent_key =
+                super::super::key(prefix.image_parent.as_ref().expect("original parent"))?;
+            prefix.mount_parent = Some(
+                prefix.open_directory(
+                    mount_path
+                        .parent()
+                        .ok_or_else(|| refusal("mount parent absent"))?,
+                )?,
+            );
+            private(prefix.mount_parent.as_ref().expect("mount parent"), true)?;
+            prefix.mount_slot = Some(prefix.open_directory(mount_path)?);
+            private(prefix.mount_slot.as_ref().expect("mount slot"), true)?;
+            if std::fs::read_dir(mount_path)?.next().is_some() {
+                return Err(refusal("empty original owner mount slot required"));
+            }
+            prefix.check_budget()?;
+            prefix.image = Some(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                    .open(image_path)?,
+            );
+            private(prefix.image(), false)?;
+            let image_key = super::super::key(prefix.image())?;
+            let image_length = prefix.image().metadata()?.len();
+            if !(16 * 1024 * 1024..=16 * 1024 * 1024 * 1024).contains(&image_length) {
+                return Err(refusal("bounded preformatted private ext4 image required"));
+            }
+            if let Some(expected) = storage_original {
+                if image_key != expected {
+                    return Err(refusal(
+                        "storage original image was substituted before mount",
+                    ));
+                }
+                prefix.acquire_lease()?;
+                super::super::linux_metadata::LinuxMetadataBudget::preflight_storage_only_image(
+                    prefix.image(),
+                )?;
+                prefix.lease()?.verify()?;
+            }
+            prefix.check_budget()?;
+            prefix.initial_namespace = Some(File::open("/proc/self/ns/mnt")?);
+            prefix.check_budget()?;
+            // SAFETY: nondumpable setting blocks unprivileged proc/root/fd access.
+            if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            prefix.nondumpable_acquired = true;
+            prefix.check_budget()?;
+            // SAFETY: explicit dedicated owner acquires its new mount namespace.
+            if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+            prefix.namespace_changed = true;
+            let slash = CString::new("/").expect("fixed root");
+            prefix.check_budget()?;
+            // SAFETY: fixed root, private recursive flags, no data pointer.
+            if unsafe {
+                libc::mount(
+                    std::ptr::null(),
+                    slash.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_PRIVATE | libc::MS_REC,
+                    std::ptr::null(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            prefix.check_budget()?;
+            prefix.namespace = Some(File::open("/proc/self/ns/mnt")?);
+            let namespace_key =
+                super::super::key(prefix.namespace.as_ref().expect("new namespace"))?;
+            if namespace_key
+                == super::super::key(
+                    prefix
+                        .initial_namespace
+                        .as_ref()
+                        .expect("initial namespace"),
+                )?
+            {
+                return Err(refusal("new owner namespace was not acquired"));
+            }
+            if prefix.lease.is_none() {
+                prefix.acquire_lease()?;
+            }
+            prefix.check_budget()?;
+            prefix.control = Some(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                    .open("/dev/loop-control")?,
+            );
+            prefix.check_budget()?;
+            // SAFETY: loop control ioctl has no pointer argument.
+            let loop_number = unsafe {
+                libc::ioctl(
+                    prefix.control.as_ref().expect("loop control").as_raw_fd(),
+                    LOOP_CTL_GET_FREE,
+                )
+            };
+            let loop_number = u32::try_from(loop_number).map_err(|_| io::Error::last_os_error())?;
+            let loop_path = PathBuf::from(format!("/dev/loop{loop_number}"));
+            prefix.check_budget()?;
+            prefix.loop_device = Some(
+                OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
+                    .open(&loop_path)?,
+            );
+            if !prefix
+                .loop_device
+                .as_ref()
+                .expect("loop device")
+                .metadata()?
+                .file_type()
+                .is_block_device()
+            {
+                return Err(refusal("original Linux loop block descriptor required"));
+            }
+            let mut generation = [0u8; 16];
+            prefix.check_budget()?;
+            getrandom::fill(&mut generation)
+                .map_err(|_| io::Error::other("owner generation randomness unavailable"))?;
+            let mut info = LoopInfo {
+                device: 0,
+                inode: 0,
+                rdevice: 0,
+                offset: 0,
+                size_limit: image_length,
+                number: loop_number,
+                encrypt_type: 0,
+                encrypt_key_size: 0,
+                flags: LO_FLAGS_AUTOCLEAR,
+                file_name: [0; 64],
+                crypt_name: [0; 64],
+                encrypt_key: [0; 32],
+                init: [0; 2],
+            };
+            info.file_name[..17].copy_from_slice(b"sync-extend.r02.1");
+            info.file_name[17..33].copy_from_slice(&generation);
+            let config = LoopConfig {
+                fd: u32::try_from(prefix.image().as_raw_fd())
+                    .map_err(|_| refusal("image fd invalid"))?,
+                block_size: 4096,
+                info,
+                reserved: [0; 8],
+            };
+            prefix.lease()?.verify()?;
+            prefix.check_budget()?;
+            // SAFETY: claim only the exact retained loop and original image.
+            if unsafe {
+                libc::ioctl(
+                    prefix
+                        .loop_device
+                        .as_ref()
+                        .expect("loop device")
+                        .as_raw_fd(),
+                    LOOP_CONFIGURE,
+                    &config,
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            prefix.loop_configured = true;
+            let source = terminated(&loop_path)?;
+            let target = terminated(mount_path)?;
+            let filesystem = CString::new("ext4").expect("fixed filesystem");
+            let options = CString::new("errors=remount-ro").expect("fixed options");
+            prefix.check_budget()?;
+            // SAFETY: newly owned loop and original empty slot, fixed mount policy.
+            if unsafe {
+                libc::mount(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    filesystem.as_ptr(),
+                    libc::MS_NODEV | libc::MS_NOSUID | libc::MS_NOEXEC,
+                    options.as_ptr().cast(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            prefix.mounted = true;
+            prefix.check_budget()?;
+            std::fs::set_permissions(mount_path, std::fs::Permissions::from_mode(0o700))?;
+            prefix.acquire_volume()?;
+            let loop_rdev = prefix
+                .loop_device
+                .as_ref()
+                .expect("loop device")
+                .metadata()?
+                .rdev();
+            // Temporary original admission FDs are explicitly ended once.
+            prefix.close_temporary()?;
+            let capability = Self {
+                volume: prefix.volume.take().expect("acquired volume"),
+                image: prefix.image.take().expect("original image"),
+                image_lease: match prefix.lease.take().expect("acquired lease") {
+                    LeaseChild::Live(lease) => lease,
+                    _ => unreachable!("startup succeeded"),
+                },
+                image_path: image_path.to_owned(),
+                image_key,
+                image_parent: prefix.image_parent.take().expect("image parent"),
+                image_parent_key,
+                initial_namespace: prefix.initial_namespace.take().expect("initial namespace"),
+                namespace: prefix.namespace.take().expect("new namespace"),
+                namespace_key,
+                loop_device: prefix.loop_device.take().expect("loop device"),
+                loop_number,
+                loop_rdev,
+                generation,
+                owner_pid: std::process::id(),
+                publication: std::sync::Mutex::new(
+                    crate::publication_epoch::PublicationCursor::initial(generation),
+                ),
+                released: AtomicBool::new(false),
+                close_budget: Some(budget),
+                acquisition_closed_descriptors: prefix.closed_descriptors,
+            };
+            let verified = capability
+                .verify()
+                .and_then(|_| check_parent_budget(budget));
+            if let Err(error) = verified {
+                prefix = NamespacePrefix::from_capability(capability, budget);
+                return Err(error);
+            }
+            Ok(capability)
+        })();
+        result.map_err(|error| LinuxNamespaceAcquireFailure {
+            terminal: LinuxNamespaceCloseFailure::new(error, prefix),
+        })
     }
 
     pub fn verify(&self) -> io::Result<()> {
@@ -425,7 +558,21 @@ impl LinuxNamespaceCapability {
     /// Release only an unarmed acquired mount. This deletes no persistent
     /// image, journal, worktree object, directory or unfamiliar residue.
     pub fn release_unarmed_mount(self) -> io::Result<()> {
+        let budget = LinuxStorageCloseBudget::compatibility();
+        self.release_unarmed_mount_retaining(budget)
+            .map(|_| ())
+            .map_err(LinuxNamespaceCloseFailure::retain_and_report)
+    }
+
+    pub fn release_unarmed_mount_retaining(
+        self,
+        budget: LinuxStorageCloseBudget,
+    ) -> Result<ClosedLinuxNamespaceResources, LinuxNamespaceCloseFailure> {
+        let budget = self
+            .close_budget
+            .map_or(budget, |original| original.tighten(budget));
         let original_gate = (|| {
+            check_parent_budget(budget)?;
             self.verify()?;
             let cursor = self
                 .publication
@@ -441,23 +588,38 @@ impl LinuxNamespaceCapability {
                     "started helpers require their retained original terminal release",
                 ));
             }
-            Ok(())
+            check_parent_budget(budget)
         })();
-        self.release_owned_mount(original_gate)
+        self.release_owned_mount(original_gate, budget, None)
     }
 
-    /// The token is issued only after the two exact originally armed helpers
-    /// successfully exit and the guardian's committed thaw is authenticated.
+    /// Terminal release is still issued only by the two exact original helpers.
     pub fn release_mount_after_helpers(
         self,
         terminal: crate::OriginalPairTerminalRelease,
     ) -> io::Result<()> {
+        let budget = LinuxStorageCloseBudget::compatibility();
+        self.release_mount_after_helpers_retaining(terminal, budget)
+            .map(|_| ())
+            .map_err(LinuxNamespaceCloseFailure::retain_and_report)
+    }
+
+    pub fn release_mount_after_helpers_retaining(
+        self,
+        terminal: crate::OriginalPairTerminalRelease,
+        budget: LinuxStorageCloseBudget,
+    ) -> Result<ClosedLinuxNamespaceResources, LinuxNamespaceCloseFailure> {
+        let budget = self
+            .close_budget
+            .map_or(budget, |original| original.tighten(budget));
         let original_gate = (|| {
+            check_parent_budget(budget)?;
             self.verify()?;
             terminal.verify_owner(&self)?;
-            self.verify_original_terminal(&terminal)
+            self.verify_original_terminal(&terminal)?;
+            check_parent_budget(budget)
         })();
-        self.release_owned_mount(original_gate)
+        self.release_owned_mount(original_gate, budget, Some(terminal))
     }
 
     pub(crate) fn verify_original_terminal(
@@ -476,72 +638,42 @@ impl LinuxNamespaceCapability {
         terminal.verify_attempt_state(scope.as_ref())
     }
 
-    fn release_owned_mount(self, original_gate: io::Result<()>) -> io::Result<()> {
-        let mut failure = original_gate.err();
-        let target = if failure.is_none() {
-            match terminated(&self.volume.path) {
-                Ok(target) => Some(target),
-                Err(error) => {
-                    failure.get_or_insert(error);
-                    None
-                }
-            }
-        } else {
-            None
+    fn release_owned_mount(
+        self,
+        original_gate: io::Result<()>,
+        budget: LinuxStorageCloseBudget,
+        helper_terminal: Option<crate::OriginalPairTerminalRelease>,
+    ) -> Result<ClosedLinuxNamespaceResources, LinuxNamespaceCloseFailure> {
+        let mut prefix = NamespacePrefix::from_capability(self, budget);
+        prefix.release_authorized = original_gate.is_ok();
+        prefix._helper_terminal = helper_terminal;
+        let mut terminal = LinuxNamespaceCloseFailure {
+            first: original_gate.err(),
+            later: Vec::new(),
+            prefix: Some(prefix),
         };
-        let Self {
-            volume,
-            loop_device,
-            image,
-            image_lease,
-            image_parent,
-            initial_namespace,
-            namespace,
-            ..
-        } = self;
-        // A failed original gate grants no unmount or loop-detach operation.
-        // Closing exclusively owned original FDs always remains permissible.
-        let original_root = volume.root.file;
-        // SAFETY: release only the cooperative flock on this original root.
-        if unsafe { libc::flock(original_root.as_raw_fd(), libc::LOCK_UN) } != 0 {
-            failure.get_or_insert_with(io::Error::last_os_error);
+        terminal.advance();
+        if let Err(error) = terminal
+            .prefix
+            .as_ref()
+            .expect("original prefix")
+            .check_budget()
+        {
+            terminal.note(error);
         }
-        if let Err(error) = close_original(original_root) {
-            failure.get_or_insert(error);
+        if terminal.first.is_none() && !terminal.actual_closed() {
+            terminal.note(io::Error::other(
+                "original namespace graph remains retained",
+            ));
         }
-        if failure.is_none() {
-            if let Some(target) = target {
-                // SAFETY: every original owner/helper gate passed and the same
-                // original root FD confirmed close. Normal umount refuses users.
-                if unsafe { libc::umount2(target.as_ptr(), 0) } == 0 {
-                    // SAFETY: only actual successful original unmount permits
-                    // clearing this exact retained loop-device configuration.
-                    if unsafe { libc::ioctl(loop_device.as_raw_fd(), LOOP_CLR_FD, 0) } != 0 {
-                        failure.get_or_insert_with(io::Error::last_os_error);
-                    }
-                } else {
-                    failure.get_or_insert_with(io::Error::last_os_error);
-                }
-            }
+        if terminal.first.is_none() {
+            let original = terminal.prefix.take().expect("original prefix");
+            Ok(ClosedLinuxNamespaceResources {
+                descriptors: original.closed_descriptors + original.lease_closed_descriptors,
+            })
+        } else {
+            Err(terminal)
         }
-        if let Err(error) = image.sync_all() {
-            failure.get_or_insert(error);
-        }
-        if let Err(error) = image_lease.close() {
-            failure.get_or_insert(error);
-        }
-        for file in [
-            loop_device,
-            image,
-            image_parent,
-            namespace,
-            initial_namespace,
-        ] {
-            if let Err(error) = close_original(file) {
-                failure.get_or_insert(error);
-            }
-        }
-        failure.map_or(Ok(()), Err)
     }
 }
 
@@ -604,5 +736,633 @@ impl LinuxNativeAttempt<'_> {
         let held = self.owner.volume.directory(relative)?;
         self.verify()?;
         Ok(held)
+    }
+}
+
+// Original creator/terminal graph. No descriptor number is stored for retry.
+enum LeaseChild {
+    Live(OriginalWriteLease),
+    Acquiring(OriginalWriteLeaseAcquireFailure),
+    Closing(OriginalWriteLeaseCloseFailure),
+}
+
+struct NamespacePrefix {
+    budget: LinuxStorageCloseBudget,
+    mount_path: PathBuf,
+    volume: Option<HeldPrivateVolume>,
+    volume_root: Option<File>,
+    image: Option<File>,
+    lease: Option<LeaseChild>,
+    image_parent: Option<File>,
+    initial_namespace: Option<File>,
+    namespace: Option<File>,
+    loop_device: Option<File>,
+    mount_parent: Option<File>,
+    mount_slot: Option<File>,
+    control: Option<File>,
+    walked_parents: Vec<File>,
+    loop_configured: bool,
+    mounted: bool,
+    // These irreversible process effects are diagnostic custody, not a claim
+    // that closing FDs restores process security or its original namespace.
+    nondumpable_acquired: bool,
+    namespace_changed: bool,
+    release_authorized: bool,
+    effects_blocked: bool,
+    image_sync_attempted: bool,
+    uncertain: usize,
+    closed_descriptors: usize,
+    lease_closed_descriptors: usize,
+    lease_uncertain: usize,
+    // Keep the exact original epoch/provenance on terminal rejection. These
+    // values cannot construct or admit a replacement namespace capability.
+    owner_identity: Option<NamespaceOwnerIdentity>,
+    _helper_terminal: Option<crate::OriginalPairTerminalRelease>,
+}
+
+struct NamespaceOwnerIdentity {
+    _publication: std::sync::Mutex<crate::publication_epoch::PublicationCursor>,
+    _image_path: PathBuf,
+    _image_key: UnixFileKey,
+    _image_parent_key: UnixFileKey,
+    _namespace_key: UnixFileKey,
+    _loop_number: u32,
+    _loop_rdev: u64,
+    _generation: [u8; 16],
+    _owner_pid: u32,
+}
+
+impl NamespacePrefix {
+    fn new(mount_path: PathBuf, budget: LinuxStorageCloseBudget) -> Self {
+        Self {
+            budget,
+            mount_path,
+            volume: None,
+            volume_root: None,
+            image: None,
+            lease: None,
+            image_parent: None,
+            initial_namespace: None,
+            namespace: None,
+            loop_device: None,
+            mount_parent: None,
+            mount_slot: None,
+            control: None,
+            walked_parents: Vec::new(),
+            loop_configured: false,
+            mounted: false,
+            nondumpable_acquired: false,
+            namespace_changed: false,
+            release_authorized: false,
+            effects_blocked: false,
+            image_sync_attempted: false,
+            uncertain: 0,
+            closed_descriptors: 0,
+            lease_closed_descriptors: 0,
+            lease_uncertain: 0,
+            owner_identity: None,
+            _helper_terminal: None,
+        }
+    }
+    fn from_capability(owner: LinuxNamespaceCapability, budget: LinuxStorageCloseBudget) -> Self {
+        let budget = owner
+            .close_budget
+            .map_or(budget, |original| original.tighten(budget));
+        let mut prefix = Self::new(owner.volume.path.clone(), budget);
+        prefix.volume = Some(owner.volume);
+        prefix.image = Some(owner.image);
+        prefix.lease = Some(LeaseChild::Live(owner.image_lease));
+        prefix.image_parent = Some(owner.image_parent);
+        prefix.initial_namespace = Some(owner.initial_namespace);
+        prefix.namespace = Some(owner.namespace);
+        prefix.loop_device = Some(owner.loop_device);
+        prefix.loop_configured = true;
+        prefix.mounted = true;
+        prefix.nondumpable_acquired = true;
+        prefix.namespace_changed = true;
+        prefix.closed_descriptors = owner.acquisition_closed_descriptors;
+        prefix.owner_identity = Some(NamespaceOwnerIdentity {
+            _publication: owner.publication,
+            _image_path: owner.image_path,
+            _image_key: owner.image_key,
+            _image_parent_key: owner.image_parent_key,
+            _namespace_key: owner.namespace_key,
+            _loop_number: owner.loop_number,
+            _loop_rdev: owner.loop_rdev,
+            _generation: owner.generation,
+            _owner_pid: owner.owner_pid,
+        });
+        prefix
+    }
+    fn image(&self) -> &File {
+        self.image.as_ref().expect("original image")
+    }
+    fn lease(&self) -> io::Result<&OriginalWriteLease> {
+        match self.lease.as_ref() {
+            Some(LeaseChild::Live(lease)) => Ok(lease),
+            _ => Err(refusal("complete original image lease absent")),
+        }
+    }
+    fn check_budget(&self) -> io::Result<()> {
+        check_parent_budget(self.budget)
+    }
+    fn acquire_lease(&mut self) -> io::Result<()> {
+        match OriginalWriteLease::acquire_retaining(self.image(), self.budget) {
+            Ok(lease) => {
+                self.lease = Some(LeaseChild::Live(lease));
+                Ok(())
+            }
+            Err(failure) => {
+                let (error, failure) = failure.into_error_pair();
+                self.lease = Some(LeaseChild::Acquiring(failure));
+                Err(error)
+            }
+        }
+    }
+    fn open_directory(&mut self, path: &Path) -> io::Result<File> {
+        if !path.is_absolute() {
+            return Err(super::super::unsupported("absolute native parent required"));
+        }
+        self.check_budget()?;
+        let root = CString::new("/").expect("fixed root");
+        // SAFETY: terminated root, no variadic mode, actual non-symlink directory.
+        let descriptor = unsafe {
+            libc::open(
+                root.as_ptr(),
+                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
+            )
+        };
+        self.walked_parents
+            .push(super::super::owned_descriptor(descriptor)?);
+        for component in path.components() {
+            match component {
+                std::path::Component::RootDir => {}
+                std::path::Component::Normal(component) => {
+                    let component = CString::new(component.as_bytes())
+                        .map_err(|_| super::super::unsupported("NUL in native parent"))?;
+                    self.check_budget()?;
+                    let file = super::super::open_directory_at(
+                        self.walked_parents.last().expect("original walking parent"),
+                        &component,
+                    )?;
+                    // No validation, next open, or fallible operation precedes
+                    // this transfer of the actual new component into custody.
+                    self.walked_parents.push(file);
+                }
+                _ => return Err(super::super::unsupported("unsafe native parent component")),
+            }
+        }
+        let final_file = self
+            .walked_parents
+            .last()
+            .expect("original final directory");
+        if !final_file.metadata()?.is_dir() {
+            return Err(super::super::unsupported(
+                "retained parent is not a directory",
+            ));
+        }
+        super::super::key(final_file)?;
+        self.check_budget()?;
+        // Caller immediately installs this exact File in its named prefix slot.
+        Ok(self.walked_parents.pop().expect("original final directory"))
+    }
+    fn acquire_volume(&mut self) -> io::Result<()> {
+        if !self.mount_path.is_absolute()
+            || self.mount_path.components().any(|part| {
+                matches!(
+                    part,
+                    std::path::Component::CurDir | std::path::Component::ParentDir
+                )
+            })
+        {
+            return Err(super::super::unsupported(
+                "normalized absolute private root required",
+            ));
+        }
+        // Capture the actual root immediately, before private/ext4/flock/key
+        // or final verification can refuse this partial creator.
+        let path = self.mount_path.clone();
+        self.volume_root = Some(self.open_directory(&path)?);
+        let root = self.volume_root.as_ref().expect("original volume root");
+        private(root, true)?;
+        super::ext4(root)?;
+        self.check_budget()?;
+        // SAFETY: same retained directory and pointer-free nonblocking flock.
+        if unsafe { libc::flock(root.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let observation = super::PrivateVolumeObservation {
+            root_key: super::super::key(root)?,
+            runtime_mount_id: mount_id(root)?,
+        };
+        self.volume = Some(HeldPrivateVolume {
+            root: super::super::UnixDirectory {
+                file: self.volume_root.take().expect("original volume root"),
+            },
+            path: self.mount_path.clone(),
+            observation,
+        });
+        self.volume.as_ref().expect("original volume").verify()
+    }
+    fn close_temporary(&mut self) -> io::Result<()> {
+        for slot in [
+            &mut self.control,
+            &mut self.mount_slot,
+            &mut self.mount_parent,
+        ] {
+            if self.budget.remaining().is_zero() {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "namespace temporary close parent budget",
+                ));
+            }
+            if let Some(file) = slot.take() {
+                match close_original(file) {
+                    Ok(()) => self.closed_descriptors += 1,
+                    Err(error) => {
+                        self.uncertain += 1;
+                        return Err(error);
+                    }
+                }
+            }
+        }
+        while !self.walked_parents.is_empty() {
+            self.check_budget()?;
+            let file = self.walked_parents.pop().expect("original walking parent");
+            match close_original(file) {
+                Ok(()) => self.closed_descriptors += 1,
+                Err(error) => {
+                    self.uncertain += 1;
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn actual_closed(&self) -> bool {
+        self.uncertain == 0
+            && !self.loop_configured
+            && !self.mounted
+            && self.volume.is_none()
+            && self.volume_root.is_none()
+            && self.image.is_none()
+            && self.lease.is_none()
+            && self.image_parent.is_none()
+            && self.initial_namespace.is_none()
+            && self.namespace.is_none()
+            && self.loop_device.is_none()
+            && self.control.is_none()
+            && self.mount_slot.is_none()
+            && self.mount_parent.is_none()
+            && self.walked_parents.is_empty()
+    }
+}
+
+/// Successful ending of this actual namespace resource graph. This certifies
+/// original resources only; it does not restore a process namespace/security
+/// setting, delete persistent objects, or grant a new owner generation.
+#[derive(Debug)]
+pub struct ClosedLinuxNamespaceResources {
+    descriptors: usize,
+}
+impl ClosedLinuxNamespaceResources {
+    pub fn actual_closed_descriptors(&self) -> usize {
+        self.descriptors
+    }
+}
+
+/// Original partial acquisition, including the exact startup lease/task and
+/// any already acquired loop/mount effects. No replacement owner is inferred.
+#[must_use]
+#[derive(Debug)]
+pub struct LinuxNamespaceAcquireFailure {
+    terminal: LinuxNamespaceCloseFailure,
+}
+impl LinuxNamespaceAcquireFailure {
+    pub fn budget(&self) -> LinuxStorageCloseBudget {
+        self.terminal.budget()
+    }
+    pub fn actual_closed(&self) -> bool {
+        self.terminal.actual_closed()
+    }
+    pub fn first_error(&self) -> &io::Error {
+        self.terminal.first_error()
+    }
+    pub fn later_errors(&self) -> &[io::Error] {
+        self.terminal.later_errors()
+    }
+    pub fn has_retained_mount_effects(&self) -> bool {
+        self.terminal.has_retained_mount_effects()
+    }
+    pub fn close_remaining_with_budget(mut self, parent: LinuxStorageCloseBudget) -> Self {
+        self.terminal = self.terminal.close_remaining_with_budget(parent);
+        self
+    }
+    pub fn into_error_pair(mut self) -> (io::Error, Self) {
+        let (error, terminal) = self.terminal.into_error_pair();
+        self.terminal = terminal;
+        (error, self)
+    }
+    pub fn retain_and_report(self) -> io::Error {
+        self.terminal.retain_and_report()
+    }
+}
+
+/// Ordered real errors and the retained original graph. Numeric close errors
+/// are terminal uncertainty: neither their integer nor parent scope is retried.
+#[must_use]
+pub struct LinuxNamespaceCloseFailure {
+    first: Option<io::Error>,
+    later: Vec<io::Error>,
+    prefix: Option<NamespacePrefix>,
+}
+impl std::fmt::Debug for LinuxNamespaceCloseFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("LinuxNamespaceCloseFailure")
+            .field("first", &self.first)
+            .field("later", &self.later)
+            .field("actual_closed", &self.actual_closed())
+            .field("retained_mount_effects", &self.has_retained_mount_effects())
+            .field(
+                "process_namespace_changed",
+                &self.prefix.as_ref().is_some_and(|p| p.namespace_changed),
+            )
+            .field(
+                "process_nondumpable_acquired",
+                &self.prefix.as_ref().is_some_and(|p| p.nondumpable_acquired),
+            )
+            .field(
+                "original_owner_identity_retained",
+                &self
+                    .prefix
+                    .as_ref()
+                    .is_some_and(|p| p.owner_identity.is_some()),
+            )
+            .finish()
+    }
+}
+impl LinuxNamespaceCloseFailure {
+    fn new(error: io::Error, prefix: NamespacePrefix) -> Self {
+        Self {
+            first: Some(error),
+            later: Vec::new(),
+            prefix: Some(prefix),
+        }
+    }
+    fn note(&mut self, error: io::Error) {
+        if self.first.is_none() {
+            self.first = Some(error);
+        } else {
+            self.later.push(error);
+        }
+    }
+    pub fn first_error(&self) -> &io::Error {
+        self.first.as_ref().expect("original first error")
+    }
+    pub fn budget(&self) -> LinuxStorageCloseBudget {
+        self.prefix
+            .as_ref()
+            .expect("original namespace prefix")
+            .budget
+    }
+    pub fn later_errors(&self) -> &[io::Error] {
+        &self.later
+    }
+    pub fn actual_closed(&self) -> bool {
+        self.prefix
+            .as_ref()
+            .is_none_or(NamespacePrefix::actual_closed)
+    }
+    pub fn has_retained_mount_effects(&self) -> bool {
+        self.prefix
+            .as_ref()
+            .is_some_and(|original| original.mounted || original.loop_configured)
+    }
+    fn advance(&mut self) {
+        let Some(mut original) = self.prefix.take() else {
+            return;
+        };
+        if original.actual_closed() {
+            self.prefix = Some(original);
+            return;
+        }
+        // Keep all remaining scopes on every return, including timeouts and
+        // uncertain actual close. This local closure never owns a substitute FD.
+        let result = (|| -> io::Result<()> {
+            original.check_budget()?;
+            if original.uncertain != 0 || original.effects_blocked {
+                return Ok(());
+            }
+            if original.mounted || original.loop_configured {
+                // An incomplete creator or a failed original helper gate has
+                // no authority to retry an unmount by pathname. Retain effects.
+                if !original.release_authorized {
+                    return Ok(());
+                }
+                let target = terminated(&original.mount_path)?;
+                original.check_budget()?;
+                if let Some(volume) = original.volume.take() {
+                    let root = volume.root.file;
+                    // SAFETY: release only the original cooperative root flock.
+                    if unsafe { libc::flock(root.as_raw_fd(), libc::LOCK_UN) } != 0 {
+                        let error = io::Error::last_os_error();
+                        // Preserve this original root even when unlock fails.
+                        original.volume = Some(HeldPrivateVolume {
+                            root: super::super::UnixDirectory { file: root },
+                            path: volume.path,
+                            observation: volume.observation,
+                        });
+                        original.effects_blocked = true;
+                        return Err(error);
+                    }
+                    match close_original(root) {
+                        Ok(()) => original.closed_descriptors += 1,
+                        Err(error) => {
+                            original.uncertain += 1;
+                            return Err(error);
+                        }
+                    }
+                }
+                if original.mounted {
+                    original.check_budget()?;
+                    // SAFETY: original gate and root close succeeded in this
+                    // same owned graph; never MNT_DETACH or retry a failed gate.
+                    if unsafe { libc::umount2(target.as_ptr(), 0) } != 0 {
+                        original.effects_blocked = true;
+                        return Err(io::Error::last_os_error());
+                    }
+                    original.mounted = false;
+                }
+                if original.loop_configured {
+                    original.check_budget()?;
+                    // SAFETY: only successful original unmount authorizes clear.
+                    if unsafe {
+                        libc::ioctl(
+                            original
+                                .loop_device
+                                .as_ref()
+                                .expect("original loop")
+                                .as_raw_fd(),
+                            LOOP_CLR_FD,
+                            0,
+                        )
+                    } != 0
+                    {
+                        original.effects_blocked = true;
+                        return Err(io::Error::last_os_error());
+                    }
+                    original.loop_configured = false;
+                }
+            }
+            if !original.image_sync_attempted {
+                original.check_budget()?;
+                original.image_sync_attempted = true;
+                if let Some(image) = original.image.as_ref() {
+                    if let Err(error) = image.sync_all() {
+                        self.note(error);
+                    }
+                }
+            }
+            original.check_budget()?;
+            if let Some(child) = original.lease.take() {
+                match child {
+                    LeaseChild::Live(lease) => {
+                        match lease.close_retaining_with_budget(original.budget) {
+                            Ok(closed) => original.lease_closed_descriptors = closed,
+                            Err(failure) => original.lease = Some(LeaseChild::Closing(failure)),
+                        }
+                    }
+                    LeaseChild::Acquiring(failure) => {
+                        original.lease = Some(LeaseChild::Acquiring(
+                            failure.close_remaining_with_budget(original.budget),
+                        ));
+                    }
+                    LeaseChild::Closing(failure) => {
+                        original.lease = Some(LeaseChild::Closing(
+                            failure.close_remaining_with_budget(original.budget),
+                        ));
+                    }
+                }
+                if let Some(child) = original.lease.take() {
+                    let (error, child, closed) = match child {
+                        LeaseChild::Acquiring(failure) => {
+                            let closed = failure.actual_closed();
+                            let (error, failure) = failure.into_error_pair();
+                            (error, LeaseChild::Acquiring(failure), closed)
+                        }
+                        LeaseChild::Closing(failure) => {
+                            let closed = failure.actual_closed();
+                            let (error, failure) = failure.into_error_pair();
+                            (error, LeaseChild::Closing(failure), closed)
+                        }
+                        LeaseChild::Live(_) => unreachable!("terminal child state"),
+                    };
+                    if let Some(chain) = crate::UnixOriginalCloseAttempt::error_chain(&error) {
+                        original.lease_closed_descriptors = chain.actual_closed_descriptors;
+                        original.lease_uncertain = chain.uncertain_close_attempts;
+                    }
+                    self.note(error);
+                    if !closed {
+                        original.lease = Some(child);
+                        return Ok(());
+                    }
+                }
+            }
+            // Only the actual terminated lease/watcher permits parent close.
+            // Each taken File is consumed in one syscall; an error stops here.
+            for slot in [
+                &mut original.loop_device,
+                &mut original.volume_root,
+                &mut original.image,
+                &mut original.image_parent,
+                &mut original.namespace,
+                &mut original.initial_namespace,
+                &mut original.control,
+                &mut original.mount_slot,
+                &mut original.mount_parent,
+            ] {
+                if original.budget.remaining().is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "namespace parent close budget exhausted",
+                    ));
+                }
+                if let Some(file) = slot.take() {
+                    match close_original(file) {
+                        Ok(()) => original.closed_descriptors += 1,
+                        Err(error) => {
+                            original.uncertain += 1;
+                            return Err(error);
+                        }
+                    }
+                }
+            }
+            while !original.walked_parents.is_empty() {
+                original.check_budget()?;
+                let file = original
+                    .walked_parents
+                    .pop()
+                    .expect("original walking parent");
+                match close_original(file) {
+                    Ok(()) => original.closed_descriptors += 1,
+                    Err(error) => {
+                        original.uncertain += 1;
+                        return Err(error);
+                    }
+                }
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            self.note(error);
+        }
+        // Even after successful resource ending, a real first error survives.
+        self.prefix = Some(original);
+    }
+    pub fn close_remaining_with_budget(mut self, parent: LinuxStorageCloseBudget) -> Self {
+        if let Some(original) = self.prefix.as_mut() {
+            original.budget = original.budget.tighten(parent);
+        }
+        self.advance();
+        self
+    }
+    pub fn into_error_pair(mut self) -> (io::Error, Self) {
+        let first = self.first.take().expect("original namespace first error");
+        let later = std::mem::take(&mut self.later);
+        let (closed, uncertain, retained) = self.prefix.as_ref().map_or((0, 0, 0), |original| {
+            (
+                original.closed_descriptors + original.lease_closed_descriptors,
+                original.uncertain + original.lease_uncertain,
+                usize::from(!original.actual_closed()),
+            )
+        });
+        let error = io::Error::new(
+            first.kind(),
+            crate::protected_artifact_unix::UnixIoErrorChain {
+                first,
+                later,
+                actual_closed_descriptors: closed,
+                uncertain_close_attempts: uncertain,
+                retained_parent_scopes: retained,
+            },
+        );
+        let (reported, retained) = crate::protected_artifact_unix::share_io_error(error);
+        self.first = Some(retained);
+        (reported, self)
+    }
+    pub fn retain_and_report(self) -> io::Error {
+        let (reported, retained) = self.into_error_pair();
+        // Drop retains only a graph that still has actual resources/effects.
+        drop(retained);
+        reported
+    }
+}
+impl Drop for LinuxNamespaceCloseFailure {
+    fn drop(&mut self) {
+        if let Some(original) = self.prefix.take() {
+            if !original.actual_closed() {
+                let _ = Box::leak(Box::new(original));
+            }
+        }
     }
 }
