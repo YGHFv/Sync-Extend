@@ -16,6 +16,9 @@ pub struct PreparedOriginalNodeRestore {
     pub(super) original: NodeRestoreLayout,
     pub(super) mapped: NodeRestoreMappedLayout,
     pub(super) journal: JournalBackupImage,
+    // Keep the caller's validated source-inspection budget with this exact
+    // plan/image. SQL catalog rows are not the configured storage entry policy.
+    pub(super) inspection: NodeInspectionBounds,
     pub(super) read_lease_hold: Option<ContentId>,
     pub(super) worktree: PathBuf,
     pub(super) data: PathBuf,
@@ -211,6 +214,7 @@ impl VerifiedNodeStateArchive {
         expected_hold: Option<&ContentId>,
         config_scope: super::restore_layout::NodeConfigRestoreScope,
     ) -> Result<PreparedOriginalNodeRestore> {
+        inspection.validate()?;
         ledger_bounds.validate().map_err(ReconcileError::from)?;
         super::roots::split_target(worktree)?;
         super::roots::split_target(data)?;
@@ -373,6 +377,7 @@ impl VerifiedNodeStateArchive {
             original,
             mapped,
             journal,
+            inspection,
             read_lease_hold: expected_hold.cloned(),
             worktree: worktree.to_owned(),
             data: data.to_owned(),

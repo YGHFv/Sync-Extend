@@ -189,17 +189,26 @@ impl<'scope> OriginalNodeWriteOpening<'scope> {
             ));
         }
         local.verify()?;
-        local.verify_original_prepared_completion(plan)?;
-        local.verify_original_completion_membership(manifest)?;
-        local.verify_original_write_completed_objects(manifest)?;
         if archive.digest() != local.archive_digest()
             || plan.archive_digest() != local.archive_digest()
+            || !std::ptr::eq(local.directories.original, plan.original_layout())
+            || !std::ptr::eq(local.directories.mapped, plan.mapped_layout())
         {
             return Err(ReconcileError::Invariant(
                 "new opening exact archive/plan scope",
             ));
         }
+        local.verify_original_prepared_completion(plan)?;
+        local.verify_original_completion_membership(manifest)?;
+        local.verify_original_write_completed_objects(manifest)?;
         let membership = OriginalWriteMembership::from_completed(manifest)?;
+        // The prepared image's SQL inspection budget is independent of the
+        // configured storage policy. The Journal transition still intersects
+        // their entry limits before planning; complete SQL rows include the
+        // fixed schema catalog as well as stored data. Never infer that work
+        // budget from LocalLimits or substitute another caller-held plan.
+        let inspection = plan.inspection;
+        inspection.validate()?;
         use super::node_write_transition::{
             original_write_main_limit, ORIGINAL_WRITE_SIDECAR_LIMIT,
         };
@@ -311,20 +320,6 @@ impl<'scope> OriginalNodeWriteOpening<'scope> {
             }
         }
         let mainkey = local.local.journal.original_completion_main_identity()?.0;
-        let max = local.local.limits.max_storage_entries;
-        let inspection = sync_extend_journal::NodeInspectionBounds {
-            max_entries: max,
-            capacity: sync_extend_journal::JournalCapacityLimits {
-                inventory: sync_extend_journal::TreeRestoreInventoryLimits {
-                    max_rows: max,
-                    max_logical_bytes: max as u64 * 1024,
-                },
-                max_rows: max as u64,
-                max_logical_bytes: max as u64 * 1024,
-            },
-            max_vm_instructions: 100_000_000,
-            max_query_time: std::time::Duration::from_secs(60),
-        };
         self.ledger
             .as_mut()
             .ok_or(ReconcileError::Invariant("new opening ledger absent"))?
