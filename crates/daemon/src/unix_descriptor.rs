@@ -11,6 +11,7 @@ use std::{
     time::Duration,
 };
 use sync_extend_core_model::{
+    deployment::DeploymentCollectionLimits,
     limits::LocalLimits,
     operation_batch::{MAX_OPERATION_BATCH, MAX_OPERATION_BATCH_BYTES},
     ContentId, DeviceId, SpaceId,
@@ -55,6 +56,7 @@ struct ForwardRequest {
     envelope: BoundedSource,
     contents: Vec<ContentSource>,
     maximum_steps: usize,
+    subtree: Option<DeploymentCollectionLimits>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -73,6 +75,7 @@ struct ForwardInputs {
     envelope: ForwardedPageEnvelope,
     contents: BTreeMap<ContentId, Vec<u8>>,
     maximum_steps: usize,
+    subtree: Option<DeploymentCollectionLimits>,
     request_digest: ContentId,
 }
 
@@ -182,6 +185,7 @@ fn load_forward(
         envelope,
         contents,
         maximum_steps: request.maximum_steps,
+        subtree: request.subtree,
         request_digest,
     })
 }
@@ -520,6 +524,10 @@ fn native(
                     limits,
                     input.maximum_steps,
                 )?;
+                let prepared = match &input.subtree {
+                    Some(policy) => prepared.with_subtree_policy(policy)?,
+                    None => prepared,
+                };
                 entered_native = true;
                 match prepared
                     .apply(

@@ -1,7 +1,7 @@
 //! Pure request admission before any closed-generation writer is acquired.
 use super::*;
 use sync_extend_core_model::{
-    limits::LocalLimits, operation_batch::MAX_OPERATION_BATCH, Change, EntryKind,
+    deployment::DeploymentCollectionLimits, limits::LocalLimits, operation_batch::MAX_OPERATION_BATCH, Change, EntryKind,
 };
 use sync_extend_transport::{ForwardedPageEnvelope, SignedOriginalPageAppliedReceipt};
 
@@ -15,6 +15,7 @@ pub struct OriginalUnixForwardedRequest<'request> {
     contents: &'request BTreeMap<ContentId, Vec<u8>>,
     limits: &'request LocalLimits,
     maximum_steps: usize,
+    subtree: Option<&'request DeploymentCollectionLimits>,
 }
 
 /// A completed page is reported only after the actual owner graph closes.
@@ -100,7 +101,24 @@ impl<'request> OriginalUnixForwardedRequest<'request> {
             contents,
             limits,
             maximum_steps,
+            subtree: None,
         })
+    }
+
+    /// A subtree move or deletion is one indivisible group of signed members.
+    pub fn with_subtree_policy(mut self, policy: &'request DeploymentCollectionLimits) -> Result<Self> {
+        policy.validate(self.limits)?;
+        let operations = &self.envelope.signed_page.page.operations;
+        let all_renames = operations.iter().all(|op| matches!(op.operation.payload.change, Change::Rename { .. }));
+        let all_deletions = operations.iter().all(|op| matches!(op.operation.payload.change, Change::Delete { .. }));
+        if !(all_renames || all_deletions) || !self.contents.is_empty() {
+            return Err(ReconcileError::Invariant("original subtree requires one complete signed rename or delete group"));
+        }
+        if operations.len() > self.maximum_steps || operations.len() > policy.max_operations || operations.len() > policy.max_entries {
+            return Err(ReconcileError::ResourceLimit("original subtree member budget"));
+        }
+        self.subtree = Some(policy);
+        Ok(self)
     }
 
     // Called against the actual retained original record, before worktree or
@@ -123,6 +141,9 @@ impl<'request> OriginalUnixForwardedRequest<'request> {
             ));
         }
         let start = if let Some(pending) = &record.pending_forwarded {
+            if self.subtree.is_some() {
+                return Err(ReconcileError::Invariant("original subtree requires a closed generation without a pending page"));
+            }
             pending.validate(record)?;
             pending.verify_envelope(self.envelope)?;
             pending.completed
@@ -203,7 +224,9 @@ impl<'request> OriginalUnixForwardedRequest<'request> {
             None,
             None,
         )?;
-        let result = if node.pending_forwarded.is_some() {
+        let result = if let Some(policy) = self.subtree {
+            node.apply_forwarded_subtree_page(self.envelope, self.limits, policy).map(Some)
+        } else if node.pending_forwarded.is_some() {
             // Only the exact fully audited saved page may enter the existing
             // poison-preserving prefix-resume endpoint.
             node.poisoned = true;
