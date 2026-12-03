@@ -321,6 +321,14 @@ impl Journal {
         &mut self,
         request: NativeHistoryFreshWriterAdmissionRequest,
     ) -> Result<NativeHistoryFreshWriter> {
+        self.admit_native_history_fresh_writer_inner(request,false)
+    }
+    /// Storage uses the same issuer but an exclusive fresh-target admission.
+    /// Its legacy `worktree` database cell records creator placement only; it
+    /// never creates or changes a source/target local_state.worktree identity.
+    pub(super) fn admit_native_history_fresh_writer_inner(
+        &mut self,request:NativeHistoryFreshWriterAdmissionRequest,storage_fresh_target:bool,
+    )->Result<NativeHistoryFreshWriter> {
         let source = self.inspect_native_history_source(request.source_digest.clone())?;
         let authority = self.observe_native_history_authority(request.source_digest.clone())?;
         if !authority.all_refused() {
@@ -352,6 +360,25 @@ impl Journal {
         let writer_id = fresh_writer_id(&request, admitted_at_ms)?;
         let nonce_hash = fresh_writer_nonce_hash(&writer_id, &request.nonce, admitted_at_ms)?;
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
+        if storage_fresh_target {
+            // The IMMEDIATE writer lock covers this complete check and INSERT:
+            // precisely one fresh Storage writer per new target Journal.
+            let occupied:bool=tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_history_fresh_writers)",[],|row|row.get(0))?;
+            if occupied{return Err(JournalError::Invariant("fresh Storage target already has a history writer"));}
+            if local_value(&source,"storage_role")?!=Some("storage-v1")
+                ||local_value(&source,"worktree")?.is_some()
+                ||local_value(&source,"space_id")?!=Some(source.space().as_str())
+                ||local_value(&source,"device_id")?!=Some(request.device.as_str())
+                ||root_mapping(&source)?.is_some() {
+                return Err(JournalError::Invariant("fresh Storage writer exact source role identity differs"));
+            }
+            for table in super::NativeHistoryFamilyRegistry::for_schema(crate::SCHEMA_VERSION)?.tables().iter().filter(|table|!table.table.starts_with("native_history_")) {
+                super::storage_writer::require_fresh_storage_table(&tx, table.table)?;
+            }
+            let sources:i64=tx.query_row("SELECT COUNT(*) FROM native_history_sources",[],|row|row.get(0))?;
+            if sources!=1{return Err(JournalError::Invariant("fresh Storage target requires exactly its bound source"));}
+        }
         let existing: Option<String> = tx
             .query_row(
                 "SELECT writer_id FROM native_history_fresh_writers
@@ -1299,7 +1326,7 @@ fn apply_root_mapping(
     Ok(())
 }
 
-fn table_has_rows(connection: &Connection, table: &str) -> Result<bool> {
+pub(super) fn table_has_rows(connection: &Connection, table: &str) -> Result<bool> {
     let sql = format!(
         "SELECT EXISTS(SELECT 1 FROM main.{})",
         quote_identifier(table)?

@@ -210,6 +210,7 @@ impl super::JournalBackupImage {
             ));
         }
         let transaction = Transaction::new_unchecked(&database, TransactionBehavior::Deferred)?;
+        let source_phase = super::snapshot_phase::SnapshotReadPhase::begin(&transaction)?;
         let phase = crate::webdav_native::VerifiedDavReadChargePhase::read_archived(&database)?;
         let view = JournalReadView {
             connection: &database,
@@ -219,6 +220,9 @@ impl super::JournalBackupImage {
         let snapshot =
             view.audit_original_provenance_capacity(space, bounds.max_entries, bounds.capacity)?;
         let references = view.reference_reservations(space, bounds.max_entries)?;
+        // No public callback can execute SQL while the private reuse witness
+        // is live. Its borrow ends before arbitrary inspection and rollback.
+        source_phase.finish()?;
         let result = inspect(&database, &snapshot.rows, &references)?;
         phase.verify(&database)?;
         transaction.rollback()?;
@@ -338,7 +342,6 @@ pub(super) fn configure_inspection(
 }
 
 impl NodeInspectionBounds {
-    #[cfg(any(windows, target_os = "linux"))]
     pub(crate) fn configure_planning_connection(self, connection: &mut Connection) -> Result<()> {
         configure_inspection(connection, self)?;
         connection.busy_timeout(Duration::ZERO)?;
@@ -354,4 +357,19 @@ impl NodeInspectionBounds {
         connection.busy_timeout(Duration::ZERO)?;
         Ok(())
     }
+}
+
+/// Explicit archive-only capacity read. All callers already own bounded inert
+/// image/planning connections; online Journal reads retain their live origin.
+pub(crate) fn audit_archived_capacity(
+    connection: &Connection,
+    space: &SpaceId,
+    bounds: NodeInspectionBounds,
+) -> Result<crate::storage_capacity::CapacitySnapshot> {
+    let phase = crate::webdav_native::VerifiedDavReadChargePhase::read_archived(connection)?;
+    JournalReadView {
+        connection,
+        dav_read_charge_cache: Some(phase.reader()),
+    }
+    .audit_original_provenance_capacity(space, bounds.max_entries, bounds.capacity)
 }

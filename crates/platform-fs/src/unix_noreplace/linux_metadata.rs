@@ -9,7 +9,7 @@ use std::{
     fs::{File, OpenOptions},
     io,
     os::{
-        fd::{AsRawFd, FromRawFd, IntoRawFd},
+        fd::{AsRawFd, FromRawFd},
         unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
     },
     path::{Path, PathBuf},
@@ -594,6 +594,10 @@ impl State {
         })
     }
 }
+
+/// Complete same-descriptor uid, gid, permission bits and ordered xattr bytes.
+/// This is metadata only; the tuple never grants native descriptor authority.
+pub type LinuxFilePermissions = (u32,u32,u32,Vec<(Vec<u8>,Vec<u8>)>);
 
 /// Five exact original objects. Temporary/attached/super/sub journals cannot be
 /// opened by its VFS; a caller cannot add a new path or derive ownership from JSON.
@@ -1246,6 +1250,61 @@ impl LinuxMetadataBudget {
         })
     }
 
+    // Methods for LinuxMetadataBudget: only immutable original-FD observations.
+    pub fn capture_file_permissions(file:&File)->io::Result<LinuxFilePermissions>{
+        let before=file.metadata()?;
+        let names=|file:&File|->io::Result<Vec<Vec<u8>>>{
+            // SAFETY: query only this borrowed original descriptor; no authority is adopted.
+            let count=unsafe{libc::flistxattr(file.as_raw_fd(),std::ptr::null_mut(),0)};
+            if count<0{return Err(io::Error::last_os_error());}
+            if count>65_536{return Err(refuse("captured original xattr names exceed bound"));}
+            let mut bytes=vec![0u8;count as usize];
+            // SAFETY: buffer is exactly the preceding bounded size, with immutable FD lifetime.
+            let actual=unsafe{libc::flistxattr(file.as_raw_fd(),bytes.as_mut_ptr().cast(),bytes.len())};
+            if actual!=count{return Err(refuse("captured original xattr names changed"));}
+            let mut output=Vec::new();
+            if !bytes.is_empty(){
+                if bytes.last()!=Some(&0){return Err(refuse("captured xattr name terminator"));}
+                for name in bytes[..bytes.len()-1].split(|byte|*byte==0){
+                    if name.is_empty() || name.len()>255{return Err(refuse("captured xattr name bound"));}
+                    output.push(name.to_vec());
+                }
+            }
+            output.sort();if output.windows(2).any(|pair|pair[0]==pair[1]){return Err(refuse("duplicate captured xattr names"));}
+            Ok(output)
+        };
+        let original_names=names(file)?;let mut total=0usize;let mut attributes=Vec::new();
+        for attribute in &original_names{
+            let name=CString::new(attribute.as_slice()).map_err(|_|refuse("captured xattr name NUL"))?;
+            // SAFETY: fixed original FD and bounded terminated attribute component.
+            let count=unsafe{libc::fgetxattr(file.as_raw_fd(),name.as_ptr(),std::ptr::null_mut(),0)};
+            if count<0{return Err(io::Error::last_os_error());}
+            total=total.checked_add(count as usize).filter(|n|*n<=65_536)
+                .ok_or_else(||refuse("captured original xattr values exceed bound"))?;
+            let mut bytes=vec![0u8;count as usize];
+            // SAFETY: exact bounded allocation for this already named original attribute.
+            let actual=unsafe{libc::fgetxattr(file.as_raw_fd(),name.as_ptr(),bytes.as_mut_ptr().cast(),bytes.len())};
+            if actual!=count{return Err(refuse("captured original xattr value changed"));}
+            attributes.push((attribute.clone(),bytes));
+        }
+        let after=file.metadata()?;
+        if before.dev()!=after.dev() || before.ino()!=after.ino() || before.uid()!=after.uid()
+            || before.gid()!=after.gid() || before.mode()!=after.mode() || before.ctime()!=after.ctime()
+            || before.ctime_nsec()!=after.ctime_nsec() || original_names!=names(file)?{
+            return Err(refuse("captured original permissions changed"));
+        }
+        Ok((before.uid(),before.gid(),before.mode()&0o7777,attributes))
+    }
+    pub fn capture_permissions(&self)->io::Result<Vec<(String,(u32,u32,u32,Vec<(Vec<u8>,Vec<u8>)>))>>{
+        self.verify()?;
+        let mut output=vec![("metadata_directory".into(),Self::capture_file_permissions(&self.state.directory)?)];
+        for (class,original) in CLASSES.into_iter().zip(&self.state.files){
+            output.push((class.into(),Self::capture_file_permissions(&original.file)?));
+        }
+        self.verify()?;Ok(output)
+    }
+
+
     pub fn receipt(&self) -> io::Result<LinuxMetadataReceipt> {
         self.state.snapshot()
     }
@@ -1538,121 +1597,44 @@ impl LinuxMetadataBudget {
     /// after SQLite/VFS owners have ended. No pathname is deleted or recreated.
     /// Any failed prerequisite or close remains an error after every resource
     /// exclusively owned here has received its actual close attempt.
-    pub fn close_original(self) -> io::Result<LinuxMetadataReceipt> {
-        self.close_original_impl(None)
-    }
-
-    pub fn close_original_until(
+    pub fn close_original_retaining(
         self,
-        parent: crate::LinuxStorageCloseBudget,
-    ) -> io::Result<LinuxMetadataReceipt> {
-        self.close_original_impl(Some(parent))
+    ) -> Result<LinuxMetadataReceipt, LinuxMetadataBudgetCloseFailure> {
+        self.close_original_retaining_with_budget(crate::LinuxStorageCloseBudget::compatibility())
     }
-
-    fn close_original_impl(
-        mut self,
-        parent: Option<crate::LinuxStorageCloseBudget>,
-    ) -> io::Result<LinuxMetadataReceipt> {
-        let parent = match (self.state.invocation_budget, parent) {
-            (Some(original), Some(parent)) => Some(original.tighten(parent)),
-            (original @ Some(_), None) => original,
-            (None, parent) => parent,
+    pub fn close_original_retaining_with_budget(
+        self,
+        budget: crate::LinuxStorageCloseBudget,
+    ) -> Result<LinuxMetadataReceipt, LinuxMetadataBudgetCloseFailure> {
+        let budget = self.state.invocation_budget.map_or(budget, |original| original.tighten(budget));
+        let mut terminal = LinuxMetadataBudgetCloseFailure {
+            budget,
+            first: None,
+            later: Vec::new(),
+            original: Some(self),
+            receipt: None,
+            files: Vec::new(),
+            directory: None,
+            native_failures: Vec::new(),
+            actual_closed_descriptors: 0,
         };
-        let mut errors = Vec::new();
-        let checkpoint = (|| {
-            crate::linux_write_lease::check_optional_storage_budget(parent)?;
-            if let Some(parent) = parent {
-                let state = Arc::get_mut(&mut self.state).ok_or_else(|| {
-                    refuse("actual metadata VFS/context loans remain at bounded close")
-                })?;
-                state.invocation_budget = Some(parent);
-            }
-            self.checkpoint_closed()
-        })();
-        let checkpoint = match checkpoint {
-            Ok(receipt) => Some(receipt),
-            Err(error) => {
-                errors.push(error);
-                None
-            }
-        };
-        if self.state.active_files.load(Ordering::Acquire) != 0 {
-            errors.push(refuse("actual metadata SQLite files remain active"));
+        terminal.advance();
+        if terminal.first.is_none() {
+            Ok(terminal
+                .receipt
+                .take()
+                .expect("actual metadata checkpoint and close"))
+        } else {
+            Err(terminal)
         }
-        let state = match Arc::try_unwrap(self.state) {
-            Ok(state) => state,
-            Err(state) => {
-                errors.push(refuse(
-                    "actual metadata VFS/context loans still own original descriptors",
-                ));
-                // The exact graph remains alive; a consumed io::Result cannot
-                // hand its custody back, nor may an Arc refusal drop it.
-                let _retained = Arc::into_raw(state);
-                return Err(
-                    crate::linux_write_lease::storage_child_errors(errors, 0, 0, 1)
-                        .expect("actual loan refusal"),
-                );
-            }
-        };
-        let State {
-            files, directory, ..
-        } = state;
-        let mut closed_descriptors = 0;
-        let mut uncertain = 0;
-        for slot in files {
-            let MetadataFile { file, lease, .. } = slot;
-            if let Err(error) = file.sync_all() {
-                errors.push(error);
-            }
-            let closed = match parent {
-                Some(parent) => lease.close_until(parent),
-                None => lease.close(),
-            };
-            if let Err(error) = closed {
-                errors.push(error);
-            }
-            // SAFETY: actual original FD remains open after its lease and
-            // watcher duplicates have received their consuming closes.
-            let actual = unsafe { libc::fcntl(file.as_raw_fd(), 1025) };
-            if actual != libc::F_UNLCK {
-                errors.push({
-                    if actual < 0 {
-                        io::Error::last_os_error()
-                    } else {
-                        refuse("original metadata kernel lease did not release")
-                    }
-                });
-            }
-            match close_original_descriptor(file) {
-                Ok(()) => closed_descriptors += 1,
-                Err(error) => {
-                    uncertain += 1;
-                    errors.push(error);
-                }
-            }
-        }
-        if let Err(error) = directory.sync_all() {
-            errors.push(error);
-        }
-        match close_original_descriptor(directory) {
-            Ok(()) => closed_descriptors += 1,
-            Err(error) => {
-                uncertain += 1;
-                errors.push(error);
-            }
-        }
-        if let Err(error) = crate::linux_write_lease::check_optional_storage_budget(parent) {
-            errors.push(error);
-        }
-        match crate::linux_write_lease::storage_child_errors(
-            errors,
-            closed_descriptors,
-            uncertain,
-            0,
-        ) {
-            Some(error) => Err(error),
-            None => checkpoint.ok_or_else(|| refuse("original metadata checkpoint receipt absent")),
-        }
+    }
+    pub fn close_original(self) -> io::Result<LinuxMetadataReceipt> {
+        self.close_original_retaining()
+            .map_err(LinuxMetadataBudgetCloseFailure::retain_and_report)
+    }
+    pub fn close_original_until(self, budget: crate::LinuxStorageCloseBudget) -> io::Result<LinuxMetadataReceipt> {
+        self.close_original_retaining_with_budget(budget)
+            .map_err(LinuxMetadataBudgetCloseFailure::retain_and_report)
     }
     pub fn database_path(&self) -> &Path {
         Path::new(
@@ -1698,6 +1680,237 @@ impl LinuxMetadataBudget {
             .lock()
             .ok()
             .and_then(|value| value.clone())
+    }
+}
+
+struct ClosingMetadataFile {
+    file: Option<File>,
+    lease: Option<OriginalWriteLease>,
+    lease_failure: Option<crate::linux_write_lease::OriginalWriteLeaseCloseFailure>,
+}
+/// Owns the same budget until its children end, then its exact native close
+/// prefix. Uncertain consumed descriptors are recorded, never reopened/retried.
+pub struct LinuxMetadataBudgetCloseFailure {
+    budget: crate::LinuxStorageCloseBudget,
+    first: Option<io::Error>,
+    later: Vec<io::Error>,
+    original: Option<LinuxMetadataBudget>,
+    receipt: Option<LinuxMetadataReceipt>,
+    files: Vec<ClosingMetadataFile>,
+    directory: Option<File>,
+    native_failures: Vec<crate::UnixOriginalResourceCloseFailure>,
+    actual_closed_descriptors: usize,
+}
+impl std::fmt::Debug for LinuxMetadataBudgetCloseFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("LinuxMetadataBudgetCloseFailure")
+            .field("first", &self.first)
+            .field("later", &self.later)
+            .field("native_failures", &self.native_failures)
+            .field("retained", &self.has_retained_originals())
+            .finish()
+    }
+}
+impl LinuxMetadataBudgetCloseFailure {
+    fn note(&mut self, error: io::Error) {
+        if self.first.is_none() {
+            self.first = Some(error);
+        } else {
+            self.later.push(error);
+        }
+    }
+    fn close_file(&mut self, file: File) {
+        let mut attempt = crate::UnixOriginalCloseAttempt::new();
+        attempt.close_file(file);
+        match attempt.finish() {
+            Ok(closed) => self.actual_closed_descriptors += closed.actual_closed_descriptors(),
+            Err(failure) => {
+                let (error, failure) = failure.into_error_pair();
+                self.actual_closed_descriptors += failure.actual_closed_descriptors;
+                self.note(error);
+                self.native_failures.push(failure);
+            }
+        }
+    }
+    fn advance(&mut self) {
+        if self.budget.remaining().is_zero() {
+            self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata close parent deadline exhausted; exact graph retained"));
+            return;
+        }
+        if let Some(mut original) = self.original.take() {
+            let Some(state) = Arc::get_mut(&mut original.state) else {
+                self.note(refuse("actual metadata VFS/context loans remain"));
+                self.original = Some(original);
+                return;
+            };
+            state.invocation_budget = Some(self.budget);
+            let receipt = match original.checkpoint_closed() {
+                Ok(receipt) => receipt,
+                Err(error) => {
+                    self.note(error);
+                    self.original = Some(original);
+                    return;
+                }
+            };
+            if self.budget.remaining().is_zero() {
+                self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata checkpoint exhausted parent deadline; exact graph retained"));
+                self.original = Some(original);
+                return;
+            }
+            let storage_only = original.storage_only;
+            let state = match Arc::try_unwrap(original.state) {
+                Ok(state) => state,
+                Err(state) => {
+                    self.note(refuse("actual metadata VFS/context loans remain"));
+                    self.original = Some(LinuxMetadataBudget {
+                        state,
+                        storage_only,
+                    });
+                    return;
+                }
+            };
+            let State {
+                files, directory, ..
+            } = state;
+            self.receipt = Some(receipt);
+            self.directory = Some(directory);
+            self.files = files
+                .into_iter()
+                .map(|slot| ClosingMetadataFile {
+                    file: Some(slot.file),
+                    lease: Some(slot.lease),
+                    lease_failure: None,
+                })
+                .collect();
+        }
+        let mut remaining = std::mem::take(&mut self.files).into_iter();
+        while let Some(mut slot) = remaining.next() {
+            if self.budget.remaining().is_zero() {
+                self.files.push(slot);
+                self.files.extend(remaining);
+                self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata child close parent deadline exhausted; original slots retained"));
+                return;
+            }
+            if let Some(failure) = slot.lease_failure.take() {
+                let (error, failure) = failure
+                    .close_remaining_with_budget(self.budget)
+                    .into_error_pair();
+                let closed = failure.actual_closed();
+                self.note(error);
+                if !closed {
+                    slot.lease_failure = Some(failure);
+                    self.files.push(slot);
+                    continue;
+                }
+                self.actual_closed_descriptors += failure.actual_closed_descriptors();
+            } else if let Some(lease) = slot.lease.take() {
+                match lease.close_retaining_with_budget(self.budget) {
+                    Ok(closed) => self.actual_closed_descriptors += closed,
+                    Err(failure) => {
+                        let (error, failure) = failure.into_error_pair();
+                        let closed = failure.actual_closed();
+                        self.note(error);
+                        if !closed {
+                            slot.lease_failure = Some(failure);
+                            self.files.push(slot);
+                            continue;
+                        }
+                        self.actual_closed_descriptors += failure.actual_closed_descriptors();
+                    }
+                }
+            }
+            if self.budget.remaining().is_zero() {
+                self.files.push(slot);
+                self.files.extend(remaining);
+                self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata lease close exhausted parent deadline; original files retained"));
+                return;
+            }
+            if let Some(file) = slot.file.take() {
+                self.close_file(file);
+            }
+            self.files.push(slot);
+        }
+        if self.files.iter().any(|slot| slot.file.is_some()) || !self.native_failures.is_empty() {
+            return;
+        }
+        if self.budget.remaining().is_zero() {
+            self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata directory close parent deadline exhausted; original retained"));
+            return;
+        }
+        if let Some(directory) = self.directory.take() {
+            self.close_file(directory);
+        }
+    }
+    pub fn has_retained_originals(&self) -> bool {
+        self.original.is_some()
+            || self.directory.is_some()
+            || self.files.iter().any(|slot| slot.file.is_some())
+            || !self.native_failures.is_empty()
+    }
+    pub fn close_remaining_with_budget(mut self, parent: crate::LinuxStorageCloseBudget) -> Self {
+        self.budget = self.budget.tighten(parent);
+        self.advance();
+        self
+    }
+    pub fn take_actual_closed_prefix(&mut self) -> Option<LinuxMetadataReceipt> {
+        if self.has_retained_originals() {
+            None
+        } else {
+            self.receipt.take()
+        }
+    }
+    pub fn actual_closed_descriptors(&self) -> usize {
+        self.actual_closed_descriptors
+            + self
+                .files
+                .iter()
+                .filter_map(|slot| slot.lease_failure.as_ref())
+                .map(|failure| failure.actual_closed_descriptors())
+                .sum::<usize>()
+    }
+    pub fn close_remaining(mut self) -> Self {
+        self.advance();
+        self
+    }
+    pub fn into_error_pair(mut self) -> (io::Error, Self) {
+        let first = self
+            .first
+            .take()
+            .expect("metadata budget close first error");
+        let later = std::mem::take(&mut self.later);
+        let error = io::Error::new(
+            first.kind(),
+            crate::protected_artifact_unix::UnixIoErrorChain {
+                first,
+                later,
+                actual_closed_descriptors: self.actual_closed_descriptors(),
+                uncertain_close_attempts: self
+                    .native_failures
+                    .iter()
+                    .map(|failure| failure.uncertain_close_attempts)
+                    .sum(),
+                retained_parent_scopes: usize::from(self.has_retained_originals()),
+            },
+        );
+        let (error, retained) = crate::protected_artifact_unix::share_io_error(error);
+        self.first = Some(retained);
+        (error, self)
+    }
+    pub fn retain_and_report(self) -> io::Error {
+        let (error, retained) = self.into_error_pair();
+        let _ = Box::leak(Box::new(retained));
+        error
+    }
+}
+impl Drop for LinuxMetadataBudgetCloseFailure {
+    fn drop(&mut self) {
+        if self.has_retained_originals() {
+            let _ = Box::leak(Box::new((
+                self.original.take(),
+                self.directory.take(),
+                std::mem::take(&mut self.files),
+            )));
+        }
     }
 }
 
@@ -1756,41 +1969,148 @@ impl LinuxMetadataVfs {
     pub fn receipt(&self) -> io::Result<LinuxMetadataReceipt> {
         self.registration.state.snapshot()
     }
-    pub fn close_original(mut self) -> io::Result<()> {
-        let mut failure = self.verify().err();
-        // Other connections legitimately share the original budget. This
-        // registration must close only its own actual xOpen contexts; the
-        // metadata owner's checkpoint still requires the global zero count.
-        let active = self.registration.active_files.load(Ordering::Acquire);
-        let close_failed = self.registration.close_failed.load(Ordering::Acquire);
-        if active != 0 {
-            failure.get_or_insert_with(|| {
-                refuse("actual metadata SQLite contexts remain active at VFS close")
-            });
-        }
-        if close_failed {
-            failure.get_or_insert_with(|| refuse("actual metadata SQLite xClose failed"));
-        }
-        if let Some(mut table) = self.table.take() {
-            // SAFETY: this owns the stable registration; SQLite close was
-            // attempted first. Removing its name grants no replacement owner.
-            let unregistered = unsafe { abi::sqlite3_vfs_unregister(&mut *table) };
-            if unregistered != abi::OK {
-                failure.get_or_insert_with(|| refuse("actual metadata VFS unregister failed"));
-            }
-            if active != 0 || close_failed || unregistered != abi::OK {
-                // Preserve all callback addresses on a violated lifetime.
-                // This is an unresolved failure, never an all-closed receipt.
-                std::mem::forget(self.registration.clone());
-                std::mem::forget(table);
-                if let Some(name) = self.name.take() {
-                    std::mem::forget(name);
-                }
-            }
+    pub fn close_original_retaining(self) -> Result<(), LinuxMetadataVfsCloseFailure> {
+        self.close_original_retaining_with_budget(crate::LinuxStorageCloseBudget::compatibility())
+    }
+    pub fn close_original_retaining_with_budget(self, budget: crate::LinuxStorageCloseBudget) -> Result<(), LinuxMetadataVfsCloseFailure> {
+        let budget = self.registration.state.invocation_budget.map_or(budget, |original| original.tighten(budget));
+        let mut failure = LinuxMetadataVfsCloseFailure {
+            error: None,
+            budget,
+            later_errors: Vec::new(),
+            original: Some(self),
+        };
+        failure.advance();
+        if failure.error.is_none() {
+            Ok(())
         } else {
-            failure.get_or_insert_with(|| refuse("original metadata VFS registration absent"));
+            Err(failure)
         }
-        failure.map_or(Ok(()), Err)
+    }
+
+    pub fn close_original(self) -> io::Result<()> {
+        self.close_original_retaining()
+            .map_err(LinuxMetadataVfsCloseFailure::retain_and_report)
+    }
+}
+
+/// Retains the exact VFS table, name, callback state and original owner loan
+/// after an active-context, xClose or unregister failure. No new registration
+/// or pathname can replace the failed original.
+pub struct LinuxMetadataVfsCloseFailure {
+    error: Option<io::Error>,
+    budget: crate::LinuxStorageCloseBudget,
+    later_errors: Vec<io::Error>,
+    original: Option<LinuxMetadataVfs>,
+}
+
+impl std::fmt::Debug for LinuxMetadataVfsCloseFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("LinuxMetadataVfsCloseFailure")
+            .field("error", &self.error)
+            .field("later_errors", &self.later_errors)
+            .field("has_retained_originals", &self.has_retained_originals())
+            .finish()
+    }
+}
+
+impl LinuxMetadataVfsCloseFailure {
+    fn note(&mut self, error: io::Error) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        } else {
+            self.later_errors.push(error);
+        }
+    }
+    fn advance(&mut self) {
+        let Some(mut original) = self.original.take() else {
+            return;
+        };
+        macro_rules! deadline { () => { if self.budget.remaining().is_zero() {
+            self.note(io::Error::new(io::ErrorKind::TimedOut,"original VFS parent deadline; registration retained"));
+            self.original=Some(original);return;
+        } }; }
+        deadline!();
+        if let Err(error) = original.verify() {
+            self.note(error);
+        }
+        if original.registration.active_files.load(Ordering::Acquire) != 0 {
+            self.note(refuse(
+                "actual metadata SQLite contexts remain active at VFS close",
+            ));
+            self.original = Some(original);
+            return;
+        }
+        if original.registration.close_failed.load(Ordering::Acquire) {
+            self.note(refuse("actual metadata SQLite xClose failed"));
+            self.original = Some(original);
+            return;
+        }
+        deadline!();
+        let Some(table) = original.table.as_mut() else {
+            self.note(refuse("original metadata VFS registration absent"));
+            self.original = Some(original);
+            return;
+        };
+        // SAFETY: the same owned registration has no remaining SQLite context.
+        // On refusal all callback allocations remain owned by this terminal.
+        if unsafe { abi::sqlite3_vfs_unregister(&mut **table) } != abi::OK {
+            self.note(refuse("actual metadata VFS unregister failed"));
+            self.original = Some(original);
+            return;
+        }
+        original.table = None;
+        original.name = None;
+        // Drop now releases only this unregistered VFS loan, after its actual
+        // SQLite child ended. The outer budget still owns its native files.
+    }
+    pub fn first_error(&self) -> &io::Error {
+        self.error
+            .as_ref()
+            .expect("failed VFS terminal first error")
+    }
+    pub fn later_errors(&self) -> &[io::Error] {
+        &self.later_errors
+    }
+    pub fn has_retained_originals(&self) -> bool {
+        self.original.is_some()
+    }
+    pub fn close_remaining_with_budget(mut self, parent: crate::LinuxStorageCloseBudget) -> Self {
+        self.budget=self.budget.tighten(parent);self.advance();self
+    }
+    pub fn close_remaining(mut self) -> Self {
+        self.advance();
+        self
+    }
+    pub fn into_error_pair(mut self) -> (io::Error, Self) {
+        let first = self.error.take().expect("failed VFS terminal first error");
+        let later = std::mem::take(&mut self.later_errors);
+        let error = io::Error::new(
+            first.kind(),
+            crate::protected_artifact_unix::UnixIoErrorChain {
+                first,
+                later,
+                actual_closed_descriptors: 0,
+                uncertain_close_attempts: 0,
+                retained_parent_scopes: usize::from(self.has_retained_originals()),
+            },
+        );
+        let (reported, retained) = crate::protected_artifact_unix::share_io_error(error);
+        self.error = Some(retained);
+        (reported, self)
+    }
+    pub fn retain_and_report(self) -> io::Error {
+        let (reported, retained) = self.into_error_pair();
+        let _ = Box::leak(Box::new(retained));
+        reported
+    }
+}
+
+impl Drop for LinuxMetadataVfsCloseFailure {
+    fn drop(&mut self) {
+        if let Some(original) = self.original.take() {
+            let _ = Box::leak(Box::new(original));
+        }
     }
 }
 impl Drop for LinuxMetadataVfs {
@@ -1814,14 +2134,4 @@ impl Drop for LinuxMetadataVfs {
             }
         }
     }
-}
-
-fn close_original_descriptor(file: File) -> io::Result<()> {
-    let descriptor = file.into_raw_fd();
-    // SAFETY: close this consumed original descriptor once. Never retry EINTR,
-    // because the descriptor number may already have been closed and reused.
-    if unsafe { libc::close(descriptor) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
 }

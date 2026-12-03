@@ -256,7 +256,7 @@ pub(crate) fn validate(connection: &rusqlite::Connection) -> crate::Result<()> {
     }
     crate::storage_inventory::reader::validate_schema(
         connection,
-        TABLES,
+        &[TABLES,&crate::native_history_retirement::schema::TABLES[..1]].concat(),
         crate::storage_inventory::reader::Namespace::NativeHistory,
     )
 }

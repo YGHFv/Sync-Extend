@@ -1,16 +1,25 @@
 //! Storage-role traffic is an independent bounded durable ledger, with no worktree mutation.
 mod guard;
+mod capture;
+mod issuance;
+mod project;
+mod restore;
+mod image;
+pub use image::VerifiedStorageTrafficImage;
+pub use capture::StorageTrafficCapture;
+#[cfg(target_os = "linux")]
+mod acquire;
 
 use crate::{JournalError, Result};
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 use rusqlite::Connection;
-use rusqlite::{OptionalExtension, TransactionBehavior, params};
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use std::{
     fs::File,
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
-use sync_extend_core_model::{ContentId, DeviceId, storage_node::StorageNodeConfig};
+use sync_extend_core_model::{storage_node::StorageNodeConfig, ContentId, DeviceId};
 use sync_extend_transport::{ForwardedPageEnvelope, ForwardedSnapshotEnvelope};
 
 type TrafficPermit = (String, String, String, u64, u64);
@@ -52,6 +61,182 @@ impl StorageTrafficLedgerClosed {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub struct StorageTrafficLedgerCloseFailure {
+    budget:sync_extend_platform_fs::LinuxStorageCloseBudget,
+    first: Option<JournalError>,
+    later: Vec<JournalError>,
+    connection: Option<LedgerConnection>,
+    file: Option<File>,
+    max_file_bytes: u64,
+    ledger_failure: Option<sync_extend_platform_fs::UnixSqliteLedgerCloseFailure>,
+    ledger_acquisition: Option<sync_extend_platform_fs::UnixSqliteLedgerOpenFailure>,
+    ledger_closed: Option<sync_extend_platform_fs::UnixSqliteLedgerClosed>,
+    duplicate_closed: Option<sync_extend_platform_fs::LinuxStorageOutsideFileClosed>,
+    native_failure: Option<sync_extend_platform_fs::UnixOriginalResourceCloseFailure>,
+}
+#[cfg(target_os = "linux")]
+impl std::fmt::Debug for StorageTrafficLedgerCloseFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("StorageTrafficLedgerCloseFailure")
+            .field("first", &self.first)
+            .field("later", &self.later)
+            .field("ledger_failure", &self.ledger_failure)
+            .field("has_retained_originals", &self.has_retained_originals())
+            .finish()
+    }
+}
+#[cfg(target_os = "linux")]
+impl StorageTrafficLedgerCloseFailure {
+    fn note(&mut self, error: JournalError) {
+        if self.first.is_none() {
+            self.first = Some(error);
+        } else {
+            self.later.push(error);
+        }
+    }
+    fn allowed(&mut self)->bool {
+        if self.budget.remaining().is_zero(){self.note(std::io::Error::new(std::io::ErrorKind::TimedOut,
+            "Storage traffic original parent close deadline exhausted").into());false}else{true}
+    }
+    fn advance(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if !self.allowed()||self.native_failure.is_some(){return;}
+        if let Some(failure)=self.ledger_acquisition.take(){
+            let(error,failure)=failure.close_remaining_with_budget(self.budget).into_error_pair();self.note(error.into());
+            let retained=failure.has_retained_originals();self.ledger_acquisition=Some(failure);if retained{return}
+        }
+        if !self.allowed(){return;}
+        if let Some(failure) = self.ledger_failure.take() {
+            let (error, mut failure) = failure.close_remaining_with_budget(self.budget).into_error_pair();
+            let retained = failure.has_retained_originals();
+            if !retained && self.ledger_closed.is_none() {
+                self.ledger_closed = failure.take_actual_closed_prefix();
+            }
+            self.note(error.into());
+            self.ledger_failure = Some(failure);
+            if retained {
+                return;
+            }
+        } else if let Some(connection) = self.connection.take() {
+            match connection.close_retaining_with_budget(self.budget) {
+                Ok(closed) => self.ledger_closed = Some(closed),
+                Err(failure) => {
+                    let (error, mut failure) = failure.into_error_pair();
+                    let retained = failure.has_retained_originals();
+                    if !retained && self.ledger_closed.is_none() {
+                        self.ledger_closed = failure.take_actual_closed_prefix();
+                    }
+                    self.note(error.into());
+                    self.ledger_failure = Some(failure);
+                    if retained {
+                        return;
+                    }
+                }
+            }
+        }
+        if !self.allowed(){return;}
+        if let Some(file) = self.file.take() {
+            let expected = match file.metadata() {
+                Ok(metadata) => sync_extend_platform_fs::UnixFileKey {
+                    device: metadata.dev(),
+                    inode: metadata.ino(),
+                },
+                Err(error) => {
+                    self.note(error.into());
+                    self.file = Some(file);
+                    return;
+                }
+            };
+            if !self.allowed() { self.file=Some(file); return; }
+            match sync_extend_platform_fs::LinuxStorageCasCoordination::close_outside_regular_file_retaining(
+                file, expected, self.max_file_bytes,
+            ) {
+                Ok(closed) => self.duplicate_closed = Some(closed),
+                Err(failure) => {
+                    let (error, failure) = failure.into_error_pair();
+                    self.note(error.into()); self.native_failure = Some(failure);
+                }
+            }
+        }
+    }
+    pub fn first_error(&self) -> &JournalError {
+        self.first.as_ref().expect("traffic close first error")
+    }
+    pub fn later_errors(&self) -> &[JournalError] {
+        &self.later
+    }
+    pub fn ledger_failure(&self) -> Option<&sync_extend_platform_fs::UnixSqliteLedgerCloseFailure> {
+        self.ledger_failure.as_ref()
+    }
+    pub fn ledger_acquisition_failure(&self)->Option<&sync_extend_platform_fs::UnixSqliteLedgerOpenFailure>{self.ledger_acquisition.as_ref()}
+    pub fn native_failure(
+        &self,
+    ) -> Option<&sync_extend_platform_fs::UnixOriginalResourceCloseFailure> {
+        self.native_failure.as_ref()
+    }
+    pub fn has_retained_originals(&self) -> bool {
+        self.connection.is_some()
+            || self.file.is_some()
+            || self.ledger_acquisition.as_ref().is_some_and(sync_extend_platform_fs::UnixSqliteLedgerOpenFailure::has_retained_originals)
+            || self.ledger_failure.as_ref().is_some_and(
+                sync_extend_platform_fs::UnixSqliteLedgerCloseFailure::has_retained_originals,
+            )
+    }
+    /// Actual child/duplicate resource closure may complete after an earlier
+    /// refusal. Taking its prefix does not erase or promote this failure.
+    pub fn take_actual_closed_prefix(&mut self) -> Option<StorageTrafficLedgerClosed> {
+        if self.has_retained_originals()
+            || self.ledger_closed.is_none()
+            || self.duplicate_closed.is_none()
+        {
+            return None;
+        }
+        Some(StorageTrafficLedgerClosed {
+            ledger: self.ledger_closed.take().expect("actual ledger prefix"),
+            duplicate: self
+                .duplicate_closed
+                .take()
+                .expect("actual duplicate prefix"),
+        })
+    }
+    pub fn close_remaining_with_budget(mut self,parent:sync_extend_platform_fs::LinuxStorageCloseBudget)->Self {
+        self.budget=self.budget.tighten(parent);self.advance();self
+    }
+    pub fn close_remaining(mut self) -> Self {
+        self.advance();
+        self
+    }
+    pub fn into_error_pair(mut self) -> (JournalError, Self) {
+        let first = self.first.take().expect("traffic close first error");
+        let later = std::mem::take(&mut self.later);
+        let error = if later.is_empty() {
+            first
+        } else {
+            JournalError::Terminal {
+                first: Box::new(first),
+                later,
+            }
+        };
+        let shared = Arc::new(error);
+        self.first = Some(JournalError::SharedOriginal(Arc::clone(&shared)));
+        (JournalError::SharedOriginal(shared), self)
+    }
+    pub fn retain_and_report(self) -> JournalError {
+        let (reported, retained) = self.into_error_pair();
+        let _ = Box::leak(Box::new(retained));
+        reported
+    }
+}
+#[cfg(target_os = "linux")]
+impl Drop for StorageTrafficLedgerCloseFailure {
+    fn drop(&mut self) {
+        if self.connection.is_some() || self.file.is_some() {
+            let _ = Box::leak(Box::new((self.connection.take(), self.file.take())));
+        }
+    }
+}
+
 fn sql_nonnegative(value: i64, index: usize) -> rusqlite::Result<u64> {
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(index, value))
 }
@@ -76,63 +261,68 @@ impl StorageTrafficLedger {
         self.connection.descriptor_inventory().map_err(Into::into)
     }
 
-    /// Consume the actual traffic connection, VFS files/lineage, and duplicate
-    /// main description. A failed audit or close grants no successful token.
+    /// Preserve the same SQLite/VFS child and duplicate main if any close
+    /// refuses. A busy child cannot release the parent's shared flock.
     #[cfg(target_os = "linux")]
-    pub fn close_linux_original(
+    pub fn close_linux_original_retaining(
         self,
         config: &StorageNodeConfig,
         device: &DeviceId,
-    ) -> Result<StorageTrafficLedgerClosed> {
-        use std::os::unix::fs::MetadataExt;
-        let mut failure = self.audit(config, device).err();
-        let expected = self
-            .file
-            .metadata()
-            .map(|metadata| sync_extend_platform_fs::UnixFileKey {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            });
+    ) -> std::result::Result<StorageTrafficLedgerClosed, StorageTrafficLedgerCloseFailure> {
+        self.close_linux_original_retaining_with_budget(config,device,sync_extend_platform_fs::LinuxStorageCloseBudget::compatibility())
+    }
+    #[cfg(target_os="linux")]
+    pub fn close_linux_original_retaining_with_budget(self,config:&StorageNodeConfig,device:&DeviceId,
+        budget:sync_extend_platform_fs::LinuxStorageCloseBudget,
+    )->std::result::Result<StorageTrafficLedgerClosed,StorageTrafficLedgerCloseFailure> {
+        let first=crate::JournalBackupImage::with_original_inspection_deadline(
+            budget.deadline(),||->Result<_>{
+                if budget.remaining().is_zero(){return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Storage traffic deadline before close audit").into());}
+                self.audit(config,device)
+            }).err();
         let Self {
             connection,
             file,
             max_file_bytes,
             ..
         } = self;
-        let ledger = connection.close();
-        if let Err(error) = &ledger {
-            failure.get_or_insert_with(|| {
-                JournalError::Io(std::io::Error::new(error.kind(), error.to_string()))
-            });
-        }
-        let expected = match expected {
-            Ok(expected) => expected,
-            Err(error) => {
-                failure.get_or_insert(JournalError::from(error));
-                sync_extend_platform_fs::UnixFileKey {
-                    device: 0,
-                    inode: 0,
-                }
-            }
+        let mut terminal = StorageTrafficLedgerCloseFailure {
+            budget,first,
+            later: Vec::new(),
+            connection: Some(connection),
+            file: Some(file),
+            max_file_bytes,
+            ledger_failure: None,
+            ledger_acquisition: None,
+            ledger_closed: None,
+            duplicate_closed: None,
+            native_failure: None,
         };
-        let duplicate =
-            sync_extend_platform_fs::LinuxStorageCasCoordination::close_outside_regular_file(
-                file,
-                expected,
-                max_file_bytes,
-            );
-        if let Err(error) = &duplicate {
-            failure.get_or_insert_with(|| {
-                JournalError::Io(std::io::Error::new(error.kind(), error.to_string()))
+        terminal.advance();
+        if terminal.first.is_none(){terminal.allowed();}
+        if terminal.first.is_none() {
+            return Ok(StorageTrafficLedgerClosed {
+                ledger: terminal
+                    .ledger_closed
+                    .take()
+                    .expect("actual original traffic ledger close"),
+                duplicate: terminal
+                    .duplicate_closed
+                    .take()
+                    .expect("actual duplicate main close"),
             });
         }
-        if let Some(error) = failure {
-            return Err(error);
-        }
-        Ok(StorageTrafficLedgerClosed {
-            ledger: ledger?,
-            duplicate: duplicate?,
-        })
+        Err(terminal)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn close_linux_original(
+        self,
+        config: &StorageNodeConfig,
+        device: &DeviceId,
+    ) -> Result<StorageTrafficLedgerClosed> {
+        self.close_linux_original_retaining(config, device)
+            .map_err(StorageTrafficLedgerCloseFailure::retain_and_report)
     }
 
     pub fn open(
@@ -165,64 +355,18 @@ impl StorageTrafficLedger {
         }
     }
 
-    fn open_inner(
-        path: &Path,
-        config: &StorageNodeConfig,
-        device: &DeviceId,
-        create: bool,
-        read_only: bool,
-    ) -> Result<Self> {
+    fn open_inner(path:&Path,config:&StorageNodeConfig,device:&DeviceId,create:bool,read_only:bool)->Result<Self>{
         config.validate()?;
-        guard::require_path(path, config, create, read_only)?;
-        let native = guard::open_native(path, config, create, read_only)?;
-        let mut connection = native.connection;
-        let query_budget = guard::configure_limits(&mut connection, config, read_only)?;
-        let gate = Arc::new(Mutex::new(None::<(String, String, String, u64, u64)>));
-        let function = gate.clone();
-        connection.create_scalar_function(
-            "sync_storage_traffic_issue",
-            5,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
-            move |context| {
-                let mut held = function.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
-                let actual = (
-                    context.get::<String>(0)?,
-                    context.get::<String>(1)?,
-                    context.get::<String>(2)?,
-                    sql_nonnegative(context.get::<i64>(3)?, 3)?,
-                    sql_nonnegative(context.get::<i64>(4)?, 4)?,
-                );
-                if held.as_ref() == Some(&actual) {
-                    *held = None;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            },
-        )?;
-        let page_gate = Arc::new(Mutex::new(None::<(String, String, u64)>));
-        let function = page_gate.clone();
-        connection.create_scalar_function(
-            "sync_storage_page_issue",
-            3,
-            rusqlite::functions::FunctionFlags::SQLITE_UTF8
-                | rusqlite::functions::FunctionFlags::SQLITE_INNOCUOUS,
-            move |context| {
-                let mut held = function.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
-                let actual = (
-                    context.get::<String>(0)?,
-                    context.get::<String>(1)?,
-                    sql_nonnegative(context.get::<i64>(2)?, 2)?,
-                );
-                if held.as_ref() == Some(&actual) {
-                    *held = None;
-                    Ok(true)
-                } else {
-                    Ok(false)
-                }
-            },
-        )?;
+        guard::require_path(path,config,create,read_only)?;
+        let mut native=Some(guard::open_native(path,config,create,read_only)?);
+        let result=Self::configure_native(path,config,device,create,read_only,&mut native)?;
+        result.audit(config,device)?;Ok(result)
+    }
+    fn configure_native(path:&Path,config:&StorageNodeConfig,device:&DeviceId,create:bool,read_only:bool,
+        native:&mut Option<guard::NativeTrafficFiles>)->Result<Self>{
+        let connection = &mut native.as_mut().expect("same acquired traffic originals").connection;
+        let query_budget = guard::configure_limits(&mut *connection, config, read_only)?;
+        let (gate, page_gate) = issuance::install(connection)?;
         if create {
             let tx = connection.unchecked_transaction()?;
             tx.execute_batch(journal_sql!("storage-traffic-schema.sql"))?;
@@ -238,13 +382,15 @@ impl StorageTrafficLedger {
             )?;
             tx.commit()?;
         }
+        let max_file_bytes = guard::max_file_bytes(config)?;
+        let native = native.take().expect("configured original traffic files");
         let result = Self {
-            connection,
+            connection: native.connection,
             gate,
             page_gate,
             path: path.to_path_buf(),
             file: native.file,
-            max_file_bytes: guard::max_file_bytes(config)?,
+            max_file_bytes,
             query_budget,
             #[cfg(windows)]
             parents: native.parents,
@@ -253,101 +399,11 @@ impl StorageTrafficLedger {
             #[cfg(windows)]
             absent_sidecars: native.absent_sidecars,
         };
-        result.audit(config, device)?;
         Ok(result)
     }
 
     fn audit(&self, config: &StorageNodeConfig, device: &DeviceId) -> Result<(u64, usize)> {
-        let expected_count = self.begin_query(config, device)?;
-        let mut total = 0u64;
-        let pages = self.pages_inner(config, device)?;
-        let snapshots = self.snapshots_inner(config, device)?;
-        let mut snapshot_requests = std::collections::BTreeMap::<
-            ContentId,
-            std::collections::BTreeMap<ContentId, u32>,
-        >::new();
-        for envelope in &snapshots {
-            self.require_work_remaining()?;
-            let request = envelope
-                .storage_id()
-                .map_err(|_| JournalError::Invariant("storage snapshot traffic owner identity"))?;
-            let chunks = snapshot_requests.entry(request).or_default();
-            for chunk in envelope
-                .signed_report
-                .report
-                .manifest
-                .entries
-                .values()
-                .filter_map(|entry| entry.content.as_ref())
-                .flat_map(|file| &file.chunks)
-            {
-                self.require_work_remaining()?;
-                if chunks
-                    .insert(chunk.content_id.clone(), chunk.length)
-                    .is_some_and(|prior| prior != chunk.length)
-                {
-                    return Err(JournalError::Invariant(
-                        "storage snapshot traffic chunk lengths",
-                    ));
-                }
-            }
-        }
-        let mut count = pages.len() + snapshots.len();
-        let mut statement = self.connection.prepare(
-            "SELECT
-             CASE WHEN length(CAST(request AS BLOB))<=64 THEN request ELSE '' END,
-             CASE WHEN length(CAST(content AS BLOB))<=64 THEN content ELSE '' END,
-             CASE WHEN length(CAST(direction AS BLOB))<=16 THEN direction ELSE '' END,
-             bytes,at_ms FROM traffic ORDER BY request,content,direction",
-        )?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            self.require_work_remaining()?;
-            let request: String = row.get(0)?;
-            let content: String = row.get(1)?;
-            let direction: String = row.get(2)?;
-            let bytes: u64 = sql_nonnegative(row.get::<_, i64>(3)?, 3)?;
-            let at: u64 = sql_nonnegative(row.get::<_, i64>(4)?, 4)?;
-            if request.parse::<ContentId>().is_err()
-                || content.parse::<ContentId>().is_err()
-                || !matches!(direction.as_str(), "ingress" | "egress")
-                || bytes > config.max_request_bytes
-                || (direction == "ingress" && at >= config.expires_at_ms)
-            {
-                return Err(JournalError::Invariant("storage traffic entry differs"));
-            }
-            // Snapshot charges use stable content ownership while report rows
-            // preserve separate signed observation times. Page/standalone ledger
-            // callers retain their existing exact charge contract.
-            let request_id = request
-                .parse::<ContentId>()
-                .map_err(|_| JournalError::Invariant("storage traffic request encoding"))?;
-            let content_id = content
-                .parse::<ContentId>()
-                .map_err(|_| JournalError::Invariant("storage traffic content encoding"))?;
-            if let Some(chunks) = snapshot_requests.get(&request_id) {
-                if chunks.get(&content_id).copied().map(u64::from) != Some(bytes) {
-                    return Err(JournalError::Invariant(
-                        "storage snapshot charge outside retained scope",
-                    ));
-                }
-            }
-            total = total
-                .checked_add(bytes)
-                .ok_or(JournalError::Invariant("storage traffic sum overflow"))?;
-            count += 1;
-            if total > config.max_traffic_bytes || count > config.max_metadata_entries {
-                return Err(JournalError::Invariant("storage traffic bounds exceeded"));
-            }
-        }
-        if count != expected_count {
-            return Err(JournalError::Invariant(
-                "storage traffic audited row count differs",
-            ));
-        }
-        self.verify_native()?;
-        self.require_work_remaining()?;
-        Ok((total, count))
+        image::TrafficRead::native(self).audit(config, device)
     }
 
     fn verify_file(file: &File, path: &Path, max_bytes: u64) -> Result<()> {
@@ -609,51 +665,7 @@ impl StorageTrafficLedger {
         config: &StorageNodeConfig,
         device: &DeviceId,
     ) -> Result<Vec<ForwardedPageEnvelope>> {
-        let mut statement = self.connection.prepare(
-            "SELECT CASE WHEN length(CAST(storage_id AS BLOB))<=64 THEN storage_id ELSE '' END,
-             CASE WHEN length(CAST(envelope AS BLOB))<=2097152 THEN envelope ELSE '' END,
-             CASE WHEN length(CAST(envelope_hash AS BLOB))<=64 THEN envelope_hash ELSE '' END,
-             retained_at_ms FROM pages ORDER BY storage_id",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut result = Vec::new();
-        let mut bytes = 0u64;
-        while let Some(row) = rows.next()? {
-            self.require_work_remaining()?;
-            let id: String = row.get(0)?;
-            let json: String = row.get(1)?;
-            let digest: String = row.get(2)?;
-            let at: u64 = sql_nonnegative(row.get::<_, i64>(3)?, 3)?;
-            bytes = bytes
-                .checked_add(json.len() as u64)
-                .ok_or(JournalError::Invariant("storage page byte sum"))?;
-            if result.len() >= config.max_metadata_entries
-                || bytes > config.max_metadata_entries as u64 * 1024
-                || json.is_empty()
-                || at >= config.expires_at_ms
-                || ContentId::hash(json.as_bytes()).as_str() != digest
-            {
-                return Err(JournalError::Invariant("storage page ledger bounds/hash"));
-            }
-            let envelope: ForwardedPageEnvelope = serde_json::from_str(&json)?;
-            Self::approved_envelope(config, device, &envelope)?;
-            if envelope
-                .signed_page
-                .page
-                .storage_id()
-                .map_err(|_| JournalError::Invariant("storage durable page identity"))?
-                .as_str()
-                != id
-            {
-                return Err(JournalError::Invariant(
-                    "storage durable page identity changed",
-                ));
-            }
-            self.require_work_remaining()?;
-            result.push(envelope);
-        }
-        self.verify_native()?;
-        Ok(result)
+        image::TrafficRead::native(self).pages_inner(config, device)
     }
 
     /// Immutable last-reported manifests retain origin signatures independently of forwarder.
@@ -786,51 +798,6 @@ impl StorageTrafficLedger {
         config: &StorageNodeConfig,
         device: &DeviceId,
     ) -> Result<Vec<ForwardedSnapshotEnvelope>> {
-        let mut statement = self.connection.prepare(
-            "SELECT CASE WHEN length(CAST(storage_id AS BLOB))<=64 THEN storage_id ELSE '' END,
-             CASE WHEN length(CAST(envelope AS BLOB))<=8519680 THEN envelope ELSE '' END,
-             CASE WHEN length(CAST(envelope_hash AS BLOB))<=64 THEN envelope_hash ELSE '' END,
-             retained_at_ms
-             FROM snapshots ORDER BY storage_id",
-        )?;
-        let mut rows = statement.query([])?;
-        let mut result = Vec::new();
-        let mut bytes = 0u64;
-        while let Some(row) = rows.next()? {
-            self.require_work_remaining()?;
-            let id: String = row.get(0)?;
-            let json: String = row.get(1)?;
-            let digest: String = row.get(2)?;
-            let at: u64 = sql_nonnegative(row.get::<_, i64>(3)?, 3)?;
-            bytes = bytes
-                .checked_add(json.len() as u64)
-                .ok_or(JournalError::Invariant("storage snapshot bytes sum"))?;
-            if result.len() >= config.max_metadata_entries
-                || bytes > config.max_metadata_entries as u64 * 1024
-                || json.is_empty()
-                || at >= config.expires_at_ms
-                || ContentId::hash(json.as_bytes()).as_str() != digest
-            {
-                return Err(JournalError::Invariant(
-                    "storage snapshot ledger bounds/hash",
-                ));
-            }
-            let envelope: ForwardedSnapshotEnvelope = serde_json::from_str(&json)?;
-            Self::approved_snapshot(config, device, &envelope)?;
-            if envelope
-                .report_id()
-                .map_err(|_| JournalError::Invariant("storage snapshot durable ID"))?
-                .as_str()
-                != id
-            {
-                return Err(JournalError::Invariant(
-                    "storage snapshot durable identity changed",
-                ));
-            }
-            self.require_work_remaining()?;
-            result.push(envelope);
-        }
-        self.verify_native()?;
-        Ok(result)
+        image::TrafficRead::native(self).snapshots_inner(config, device)
     }
 }

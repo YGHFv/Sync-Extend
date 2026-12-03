@@ -1,4 +1,10 @@
 //! Explicit bounded storage invocations; origin signatures stay independent of channel peer.
+#[cfg(target_os = "linux")]
+pub(super) mod owner_runtime;
+#[cfg(target_os = "linux")]
+pub(crate) mod owner_acquire;
+#[cfg(target_os = "linux")]
+pub(crate) mod owner_output;
 use super::transport_budget::Selection;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -203,6 +209,31 @@ async fn serve_session(
     node: &mut StorageNode,
     connection: &mut Connection,
 ) -> Result<()> {
+    serve_session_observed(config,node,connection,|_,_| Ok(())).await
+}
+
+async fn serve_session_observed(
+    config: &StorageNodeConfig,
+    node: &mut StorageNode,
+    connection: &mut Connection,
+    mut observe: impl FnMut(&'static str, Option<std::time::Duration>) -> Result<()>,
+) -> Result<()> {
+    macro_rules! observed {
+        ($phase:literal, $work:expr) => {{
+            // The same acquiring thread retains the namespace and all native
+            // children. Give the actual QUIC driver a turn between synchronous
+            // producers; no worker or replacement executor owns this graph.
+            tokio::task::yield_now().await;
+            observe($phase,None)?;
+            let began=std::time::Instant::now();
+            let result: Result<_>=($work).map_err(Into::into);
+            let diagnostic=observe($phase,Some(began.elapsed()));
+            tokio::task::yield_now().await;
+            // A failed producer remains authoritative; diagnostics cannot
+            // replace its original error with a pipe observation failure.
+            match result { Err(error)=>Err(error), Ok(value)=>diagnostic.map(|_|value) }
+        }};
+    }
     let request: Request = connection
         .receive_json_with_permit(
             connection.reserve_incoming_json(ProducerKind::StorageDispatchControl)?,
@@ -213,18 +244,18 @@ async fn serve_session(
             origin,
             signed_page,
         } => {
-            let received = node.receive_forwarded_page(
+            let received = observed!("receive_forwarded_page", node.receive_forwarded_page(
                 &signed_page,
                 &origin,
                 connection.peer_identity(),
                 connection.channel_binding(),
-            )?;
+            ))?;
             let id = signed_page.page.storage_id()?;
             connection
                 .send_json_with_permit(
                     connection.reserve_outgoing_json(ProducerKind::StoragePageControl)?,
                     &Response::Stored {
-                        receipt: node.stored_receipt(&received)?,
+                        receipt: observed!("stored_receipt", node.stored_receipt(&received))?,
                     },
                 )
                 .await?;
@@ -232,7 +263,7 @@ async fn serve_session(
             let mut bytes = 0u64;
             let mut snapshot_received = None;
             loop {
-                node.verify_forwarding_peer(connection.peer_identity())?;
+                observed!("verify_forwarding_peer", node.verify_forwarding_peer(connection.peer_identity()))?;
                 match connection
                     .receive_json_with_permit::<Request>(
                         connection.reserve_incoming_json(ProducerKind::StorageDispatchControl)?,
@@ -249,7 +280,7 @@ async fn serve_session(
                         {
                             return Err("one storage transfer request quota".into());
                         }
-                        node.admit_forwarded_chunk(&received, &chunk)?;
+                        observed!("admit_forwarded_chunk", node.admit_forwarded_chunk(&received, &chunk))?;
                         let content = connection
                             .receive_block_with_permit(
                                 connection.reserve_incoming_block(
@@ -261,13 +292,13 @@ async fn serve_session(
                                 chunk.length,
                             )
                             .await?;
-                        node.ingest_forwarded_chunk(&received, &chunk, &content)?;
+                        observed!("ingest_forwarded_chunk", node.ingest_forwarded_chunk(&received, &chunk, &content))?;
                         connection
                             .send_json_with_permit(
                                 connection
                                     .reserve_outgoing_json(ProducerKind::StorageChunkControl)?,
                                 &Response::Stored {
-                                    receipt: node.stored_receipt(&received)?,
+                                    receipt: observed!("stored_receipt", node.stored_receipt(&received))?,
                                 },
                             )
                             .await?;
@@ -276,12 +307,12 @@ async fn serve_session(
                         if snapshot_received.is_some() {
                             return Err("one snapshot report per storage page".into());
                         }
-                        let snapshot = node.receive_forwarded_snapshot(
+                        let snapshot = observed!("receive_forwarded_snapshot", node.receive_forwarded_snapshot(
                             &envelope,
                             &origin,
                             connection.peer_identity(),
                             connection.channel_binding(),
-                        )?;
+                        ))?;
                         let snapshot_id = envelope.storage_id()?;
                         connection
                             .send_json_with_permit(
@@ -289,7 +320,7 @@ async fn serve_session(
                                     .reserve_outgoing_json(ProducerKind::StorageSnapshotControl)?,
                                 &Response::SnapshotStored {
                                     storage_id: snapshot_id.clone(),
-                                    receipt: node.stored_snapshot_receipt(&snapshot)?,
+                                    receipt: observed!("stored_snapshot_receipt", node.stored_snapshot_receipt(&snapshot))?,
                                 },
                             )
                             .await?;
@@ -311,7 +342,7 @@ async fn serve_session(
                         {
                             return Err("one storage transfer request quota".into());
                         }
-                        node.admit_snapshot_chunk(snapshot, &chunk)?;
+                        observed!("admit_snapshot_chunk", node.admit_snapshot_chunk(snapshot, &chunk))?;
                         let content = connection
                             .receive_block_with_permit(
                                 connection.reserve_incoming_block(
@@ -323,14 +354,14 @@ async fn serve_session(
                                 chunk.length,
                             )
                             .await?;
-                        node.ingest_snapshot_chunk(snapshot, &chunk, &content)?;
+                        observed!("ingest_snapshot_chunk", node.ingest_snapshot_chunk(snapshot, &chunk, &content))?;
                         connection
                             .send_json_with_permit(
                                 connection
                                     .reserve_outgoing_json(ProducerKind::StorageChunkControl)?,
                                 &Response::SnapshotStored {
                                     storage_id: expected.clone(),
-                                    receipt: node.stored_snapshot_receipt(snapshot)?,
+                                    receipt: observed!("stored_snapshot_receipt", node.stored_snapshot_receipt(snapshot))?,
                                 },
                             )
                             .await?;
@@ -341,7 +372,7 @@ async fn serve_session(
                                 connection
                                     .reserve_outgoing_json(ProducerKind::StorageFinishControl)?,
                                 &Response::Stored {
-                                    receipt: node.stored_receipt(&received)?,
+                                    receipt: observed!("stored_receipt", node.stored_receipt(&received))?,
                                 },
                             )
                             .await?;
@@ -356,18 +387,18 @@ async fn serve_session(
             after_sequence,
         } => {
             let page_permit = connection.reserve_outgoing_json(ProducerKind::StoragePageControl)?;
-            let offer = node.forwarded_offer(
+            let offer = observed!("forwarded_offer", node.forwarded_offer(
                 &origin,
                 connection.peer_identity(),
                 connection.channel_binding().clone(),
                 after_sequence,
-            )?;
+            ))?;
             let id = offer.page.storage_id()?;
-            let snapshot = node.forwarded_snapshot_offer(
+            let snapshot = observed!("forwarded_snapshot_offer", node.forwarded_snapshot_offer(
                 &origin,
                 connection.peer_identity(),
                 connection.channel_binding().clone(),
-            )?;
+            ))?;
             connection
                 .send_json_with_permit(
                     page_permit,
@@ -403,13 +434,13 @@ async fn serve_session(
                             &chunk.content_id,
                             chunk.length,
                         )?;
-                        let content = node.read_forwarded_chunk(
+                        let content = observed!("read_forwarded_chunk", node.read_forwarded_chunk(
                             &origin,
                             connection.peer_identity(),
                             &offer,
                             connection.channel_binding(),
                             &chunk,
-                        )?;
+                        ))?;
                         connection
                             .send_json_with_permit(
                                 control_permit,
@@ -444,13 +475,13 @@ async fn serve_session(
                             &chunk.content_id,
                             chunk.length,
                         )?;
-                        let content = node.read_snapshot_chunk(
+                        let content = observed!("read_snapshot_chunk", node.read_snapshot_chunk(
                             &origin,
                             connection.peer_identity(),
                             snapshot,
                             connection.channel_binding(),
                             &chunk,
-                        )?;
+                        ))?;
                         connection
                             .send_json_with_permit(
                                 control_permit,

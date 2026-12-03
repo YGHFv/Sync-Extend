@@ -469,34 +469,38 @@ mod linux_metadata;
 mod storage_cas;
 #[cfg(target_os = "linux")]
 pub use held_volume::{
-    HeldPrivateDirectory, HeldPrivateOriginal, HeldPrivateVolume, LinuxCleanupAbsenceObservation,
-    LinuxNamespaceCapability, LinuxNativeAttempt, LinuxOutsideCleanupBoundary,
-    OriginalCreateAllocationObservation, OriginalCreateVacatedObservation, OriginalOutsideIntent,
-    OriginalPairFrozenObservation, OriginalPrivateMountTopologyObservation,
-    OriginalPrivateVolumeFile, OriginalRetainedVolumeFile, OutsidePrivateIntentOwner,
-    PreparedOriginalPairFreeze,
+    HeldPrivateDirectory, HeldPrivateOriginal, HeldPrivateVolume, HeldPrivateVolumeOpenFailure,
+    HeldPrivateVolumeOpenStage, LinuxCleanupAbsenceObservation,
+    LinuxNamespaceAcquireFailure, LinuxNamespaceAcquireStage, LinuxNamespaceCapability,
+    LinuxNamespaceReleaseFailure, LinuxNamespaceReleased,
+    LinuxNativeAttempt, LinuxOutsideCleanupBoundary, OriginalCreateAllocationObservation,
+    OriginalCreateVacatedObservation, OriginalOutsideIntent, OriginalPairFrozenObservation,
+    OriginalPrivateMountTopologyObservation, OriginalPrivateVolumeFile, OriginalRetainedVolumeFile,
+    OutsidePrivateIntentOwner, PreparedOriginalPairFreeze,
 };
 #[cfg(target_os = "linux")]
 pub use linux_metadata::{
-    LinuxMetadataBudget, LinuxMetadataFileReceipt, LinuxMetadataLimits, LinuxMetadataReceipt,
-    LinuxMetadataVfs,
+    LinuxFilePermissions, LinuxMetadataBudget, LinuxMetadataBudgetCloseFailure, LinuxMetadataFileReceipt,
+    LinuxMetadataLimits, LinuxMetadataReceipt, LinuxMetadataVfs, LinuxMetadataVfsCloseFailure,
 };
 #[cfg(target_os = "linux")]
 pub use storage_cas::{
-    LinuxStorageCas, LinuxStorageCasCoordination, LinuxStorageCasCoordinationGuard,
-    LinuxStorageCasCoordinationLoan, LinuxStorageCasDirectoryGuard, LinuxStorageCasExpectedLayout,
-    LinuxStorageCasFileGuard, LinuxStorageCasFileObservation, LinuxStorageCasInventory,
-    LinuxStorageCasLimits, LinuxStorageCasObservation, LinuxStorageCasStaged,
-    LinuxStorageOutsideFileClosed, LinuxStorageRetirementBoundary,
-    LinuxStorageRetirementClosedBoundary, LinuxStorageRetirementClosedObservation,
-    LinuxStorageRetirementCreatorReceipt, LinuxStorageRetirementInventoryContext,
-    LinuxStorageRetirementInventoryPhase, LinuxStorageRetirementInventoryPrefix,
-    LinuxStorageRetirementMarkerObservation, LinuxStorageRetirementMarkerUnlinkObservation,
-    LinuxStorageRetirementMoveObservation, LinuxStorageRetirementPayloadSlot,
-    LinuxStorageRetirementUnlinkObservation,
+    LinuxStorageCas, LinuxStorageCasCloseFailure, LinuxStorageCasCoordination,
+    LinuxStorageCasCoordinationCloseFailure, LinuxStorageCasCoordinationAcquireFailure, LinuxStorageCasCoordinationAcquireStage, LinuxStorageCasCoordinationGuard,
+    LinuxStorageCasCoordinationGuardCloseFailure, LinuxStorageCasCoordinationLoan,
+    LinuxStorageCasDirectoryCloseFailure, LinuxStorageCasDirectoryGuard,
+    LinuxStorageCasExpectedLayout, LinuxStorageCasFileCloseFailure, LinuxStorageCasFileGuard,
+    LinuxStorageCasFileObservation, LinuxStorageCasInventory, LinuxStorageCasLimits,
+    LinuxStorageCasObservation, LinuxStorageCasStaged, LinuxStorageOutsideFileClosed,
+    LinuxStorageRetirementBoundary, LinuxStorageRetirementClosedBoundary,
+    LinuxStorageRetirementClosedObservation, LinuxStorageRetirementCreatorReceipt,
+    LinuxStorageRetirementInventoryContext, LinuxStorageRetirementInventoryPhase,
+    LinuxStorageRetirementInventoryPrefix, LinuxStorageRetirementMarkerObservation,
+    LinuxStorageRetirementMarkerUnlinkObservation, LinuxStorageRetirementMoveObservation,
+    LinuxStorageRetirementPayloadSlot, LinuxStorageRetirementUnlinkObservation,
 };
 
 #[cfg(target_os = "linux")]
 pub use held_volume::{
-    ClosedLinuxNamespaceResources, LinuxNamespaceAcquireFailure, LinuxNamespaceCloseFailure,
+    ClosedLinuxNamespaceResources, LinuxNamespaceCloseFailure,
 };

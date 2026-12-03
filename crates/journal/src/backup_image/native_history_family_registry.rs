@@ -1,6 +1,7 @@
 //! Complete compiled schema-69 family registry, independent of writable schema upgrades.
 //! The catalog is frozen from the registered original SQL; caller input cannot extend it.
 mod current;
+mod maintenance;
 use crate::storage_inventory::reader::{ColumnKind, ColumnSpec, TableSpec};
 use crate::{JournalError, Result};
 use serde::Serialize;
@@ -94,7 +95,7 @@ impl NativeHistoryFamilyRegistry {
     }
     pub fn for_schema(version: u32) -> Result<Self> {
         match version {
-            69 | 70 | 71 | 72 | 73 | 74 | 75 | 76 => Ok(Self {
+            69 | 70 | 71 | 72 | 73 | 74 | 75 | 76 | 77 => Ok(Self {
                 version,
                 lineage: super::schema_catalog::CatalogLineage::Canonical,
             }),
@@ -154,26 +155,26 @@ impl NativeHistoryFamilyRegistry {
         self.version
     }
     pub fn table_count(self) -> usize {
-        if self.version == 69 { 141 } else { 151 }
+        if self.version == 69 { 141 } else if self.version == 77 { 154 } else { 151 }
     }
     pub fn tables(self) -> &'static [NativeHistoryTableRule] {
         if self.version == 69 {
             TABLE_RULES
-        } else {
+        } else if self.version == 77 { maintenance::tables() } else {
             current::tables()
         }
     }
     pub fn families(self) -> &'static [&'static str] {
         if self.version == 69 {
             FAMILIES
-        } else {
+        } else if self.version == 77 { maintenance::families() } else {
             current::families()
         }
     }
     pub fn slices(self) -> &'static [NativeHistorySliceSpec] {
         if self.version == 69 {
             SLICES
-        } else {
+        } else if self.version == 77 { maintenance::slices() } else {
             current::slices()
         }
     }
@@ -228,7 +229,7 @@ impl NativeHistoryFamilyRegistry {
         }
     }
     pub(crate) fn known_table(name: &str) -> Result<&'static NativeHistoryTableRule> {
-        Self::for_schema(74)?.table(name)
+        Self::for_schema(77)?.table(name)
     }
     pub(crate) fn table(self, name: &str) -> Result<&'static NativeHistoryTableRule> {
         self.tables()
@@ -272,6 +273,7 @@ impl NativeHistoryFamilyRegistry {
         if self.version != 69 {
             specs.extend_from_slice(super::native_history_persistence::schema::TABLES);
         }
+        if self.version == 77 {specs.extend_from_slice(crate::native_history_retirement::schema::TABLES);}
         specs
     }
     pub(crate) fn verify_complete(self) -> Result<()> {
@@ -295,7 +297,7 @@ impl NativeHistoryFamilyRegistry {
             || slices.len()
                 != if self.version == 69 {
                     Self::SLICE_COUNT
-                } else {
+                } else if self.version==77 {29} else {
                     28
                 }
             || sliced.len() != self.table_count()
@@ -304,20 +306,20 @@ impl NativeHistoryFamilyRegistry {
                 != self.table_count()
                     + if self.version == 69 {
                         Self::INDEX_COUNT + Self::TRIGGER_COUNT
-                    } else {
+                    } else if self.version==77 {193+875} else {
                         191 + 869
                     }
             || catalog.iter().filter(|item| item.kind == "table").count() != self.table_count()
             || catalog.iter().filter(|item| item.kind == "index").count()
                 != if self.version == 69 {
                     Self::INDEX_COUNT
-                } else {
+                } else if self.version==77 {193} else {
                     191
                 }
             || catalog.iter().filter(|item| item.kind == "trigger").count()
                 != if self.version == 69 {
                     Self::TRIGGER_COUNT
-                } else {
+                } else if self.version==77 {875} else {
                     869
                 }
         {

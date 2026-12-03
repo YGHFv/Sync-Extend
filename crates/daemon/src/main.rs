@@ -23,6 +23,8 @@ mod restore_preview_cli;
 mod shutdown;
 mod storage;
 mod storage_retirement_cli;
+#[cfg(target_os = "linux")]
+mod storage_migration_cli;
 mod transport_budget;
 mod tree_restore_selection_cli;
 #[cfg(target_os = "linux")]
@@ -241,7 +243,8 @@ enum Command {
         #[command(subcommand)]
         action: storage_retirement_cli::Action,
     },
-    /// Run storage status, original inspection and Unix retirement using a private image.
+    /// Use a private image for Storage control. Both stdout and stderr must be
+    /// writable pipes drained by the caller; console/file outputs refuse before ownership.
     #[cfg(target_os = "linux")]
     StorageLinuxOwner {
         #[arg(long)]
@@ -343,6 +346,24 @@ enum Command {
     StorageStatus {
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Verify a stopped Storage archive offline before preparing any destination.
+    #[cfg(target_os = "linux")]
+    StorageArchiveInspect {
+        #[arg(long)]
+        archive: PathBuf,
+        #[arg(long)]
+        digest: String,
+        #[arg(long = "migration-limits", id = "migration_limits")]
+        limits: PathBuf,
+    },
+    /// Install a verified archive into an independently configured fresh protected target.
+    #[cfg(target_os = "linux")]
+    StorageArchiveInstall {
+        #[arg(long)] archive: PathBuf,
+        #[arg(long)] digest: String,
+        #[arg(long = "migration-limits", id = "migration_limits")] limits: PathBuf,
+        #[arg(long)] config: PathBuf,
     },
     /// Export only this storage device's public pairing identity.
     StorageIdentity {
@@ -1547,9 +1568,21 @@ fn run() -> ExitCode {
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("syncd: Linux storage-only owner refused: {error}");
+                if !matches!(action, storage_retirement_cli::LinuxOwnerAction::Run { .. } | storage_retirement_cli::LinuxOwnerAction::Capture { .. }) {
+                    eprintln!("syncd: storage-only owner refused: {error}");
+                }
                 ExitCode::FAILURE
             }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if let Command::StorageArchiveInstall {archive,digest,limits,config}=&parsed.command {
+        if parsed.linux_namespace_config.is_some()||parsed.limits.is_some()||parsed.control_directory.is_some() {
+            eprintln!("syncd: Storage archive installer uses only its explicit target configuration");
+            return ExitCode::FAILURE;
+        }
+        return match storage_migration_cli::install_before_threads(archive,digest,limits,config) {
+            Ok(())=>ExitCode::SUCCESS,Err(_)=>ExitCode::FAILURE,
         };
     }
     #[cfg(target_os = "linux")]
@@ -2073,6 +2106,12 @@ async fn execute(
                     "forwarded native client apply requires the certified platform driver".into(),
                 );
             }
+        }
+        #[cfg(target_os = "linux")]
+        Command::StorageArchiveInstall { .. } => unreachable!("protected installer dispatched before threads"),
+        #[cfg(target_os = "linux")]
+        Command::StorageArchiveInspect { archive, digest, limits } => {
+            storage_migration_cli::inspect(&archive, &digest, &limits)?;
         }
         Command::StorageIdentity { config } => {
             let config =

@@ -1,7 +1,14 @@
 //! Shared bounded image semantics; Unix original-resource restoration is separate.
 //! Reusing validation grants none of the Windows acquisition/creator authority.
 #[path = "node_archive/layout.rs"]
-mod layout;
+pub(crate) mod layout;
+pub(crate) mod storage_capture;
+pub(crate) mod storage_verify;
+pub use storage_verify::VerifiedStorageArchive;
+mod storage_target;
+pub use storage_target::{PreparedStorageTarget, VerifiedStorageJournalProjection};
+#[cfg(target_os="linux")]
+pub use storage_target::{SealedStorageInstallation, StorageInstallFailure, StorageTargetInstallFailure, SealedStorageCloseFailure};
 #[path = "node_archive/file_content.rs"]
 mod file_content;
 #[path = "node_archive/verifier.rs"]

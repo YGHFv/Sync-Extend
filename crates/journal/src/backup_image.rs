@@ -212,8 +212,12 @@ pub use restore_created::CreatedJournalRestore;
 pub(crate) mod inspection_deadline;
 pub use inspection_deadline::OriginalStorageControlBudget;
 
+pub(crate) mod storage_capture;
+pub use storage_capture::StorageJournalCapture;
+
 mod readonly;
 pub use readonly::NodeInspectionBounds;
+pub(crate) mod snapshot_phase;
 
 // Legacy schema-69 native history is inspected only through the fixed compiled
 // family registry and its bounded SELECT-only source audit. The resulting proof
@@ -277,3 +281,5 @@ pub(crate) fn unix_retirement_catalog(
         .cloned()
         .collect())
 }
+
+pub(crate) use readonly::audit_archived_capacity;

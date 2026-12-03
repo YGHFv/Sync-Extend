@@ -47,6 +47,27 @@ pub struct Listener {
 }
 
 impl Listener {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn original_server_config(
+        identity: &TransportIdentity,
+        peer: &PeerIdentity,
+        budget: Option<&Arc<ApplicationBudget>>,
+    ) -> Result<quinn::ServerConfig> {
+        if let Some(budget) = budget { budget.verify_connection(identity, peer)?; }
+        let crypto = QuicServerConfig::try_from(tls::server(identity, peer)?).map_err(protocol)?;
+        let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
+        config.transport_config(transport());
+        Ok(config)
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn from_original_endpoint(endpoint: Endpoint, budget: Option<Arc<ApplicationBudget>>) -> Self {
+        Self { endpoint, budget }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn original_endpoint(&self) -> &Endpoint { &self.endpoint }
+
     pub fn bind(
         address: SocketAddr,
         identity: &TransportIdentity,

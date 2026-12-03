@@ -26,6 +26,110 @@ pub struct HeldPrivateVolume {
     observation: PrivateVolumeObservation,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HeldPrivateVolumeOpenStage {
+    PathPreflight,
+    RootOpen,
+    PrivateRootAudit,
+    FilesystemAudit,
+    RootLock,
+    Observation,
+    FinalAudit,
+}
+
+/// A failed mount-root audit retains the descriptor and flock acquired before
+/// the failure. In particular, a caller that already mounted the volume can
+/// keep this unresolved prefix attached to its namespace custody graph.
+#[must_use]
+pub struct HeldPrivateVolumeOpenFailure {
+    first: Option<io::Error>,
+    stage: HeldPrivateVolumeOpenStage,
+    root: Option<UnixDirectory>,
+    path: PathBuf,
+    locked: bool,
+    observation: Option<PrivateVolumeObservation>,
+}
+
+impl HeldPrivateVolumeOpenFailure {
+    fn new(
+        error: io::Error,
+        stage: HeldPrivateVolumeOpenStage,
+        root: Option<UnixDirectory>,
+        path: &Path,
+        locked: bool,
+        observation: Option<PrivateVolumeObservation>,
+    ) -> Self {
+        Self {
+            first: Some(error),
+            stage,
+            root,
+            path: path.to_owned(),
+            locked,
+            observation,
+        }
+    }
+
+    pub fn stage(&self) -> HeldPrivateVolumeOpenStage {
+        self.stage
+    }
+
+    pub fn first_error(&self) -> &io::Error {
+        self.first.as_ref().expect("held volume open first error")
+    }
+
+    pub fn has_retained_originals(&self) -> bool {
+        self.root.is_some()
+    }
+
+    pub fn into_error_pair(mut self) -> (io::Error, Self) {
+        let first = self.first.take().expect("held volume open first error");
+        let (reported, retained) = crate::protected_artifact_unix::share_io_error(first);
+        self.first = Some(retained);
+        (reported, self)
+    }
+
+    pub fn retain_and_report(mut self) -> io::Error {
+        let error = self.first.take().expect("held volume open first error");
+        if self.root.is_some() {
+            let _ = Box::leak(Box::new(self));
+        }
+        error
+    }
+}
+
+impl std::fmt::Debug for HeldPrivateVolumeOpenFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("HeldPrivateVolumeOpenFailure")
+            .field("stage", &self.stage)
+            .field("first", &self.first)
+            .field("retained_root", &self.root.is_some())
+            .field("locked", &self.locked)
+            .field("has_observation", &self.observation.is_some())
+            .finish()
+    }
+}
+
+impl std::fmt::Display for HeldPrivateVolumeOpenFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "held private volume open failed at {:?}: {}", self.stage,
+            self.first.as_ref().expect("held volume open first error"))
+    }
+}
+
+impl std::error::Error for HeldPrivateVolumeOpenFailure {}
+
+impl Drop for HeldPrivateVolumeOpenFailure {
+    fn drop(&mut self) {
+        if self.locked && self.root.is_some() {
+            let _ = Box::leak(Box::new((
+                self.root.take(),
+                self.path.clone(),
+                self.observation,
+            )));
+        }
+    }
+}
+
 pub(super) fn private(file: &File, directory: bool) -> io::Result<()> {
     let metadata = file.metadata()?;
     // SAFETY: geteuid has no arguments or pointers and returns this process's UID.
@@ -74,30 +178,111 @@ fn ext4(file: &File) -> io::Result<()> {
 
 impl HeldPrivateVolume {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_retaining(path).map_err(HeldPrivateVolumeOpenFailure::retain_and_report)
+    }
+
+    pub fn open_retaining(path: &Path) -> Result<Self, HeldPrivateVolumeOpenFailure> {
         if !path.is_absolute()
             || path
                 .components()
                 .any(|part| matches!(part, Component::CurDir | Component::ParentDir))
         {
-            return Err(unsupported("normalized absolute private root required"));
+            return Err(HeldPrivateVolumeOpenFailure::new(
+                unsupported("normalized absolute private root required"),
+                HeldPrivateVolumeOpenStage::PathPreflight,
+                None,
+                path,
+                false,
+                None,
+            ));
         }
-        let root = UnixDirectory::open(path)?;
-        private(&root.file, true)?;
-        ext4(&root.file)?;
+        let root = UnixDirectory::open(path).map_err(|error| {
+            HeldPrivateVolumeOpenFailure::new(
+                error,
+                HeldPrivateVolumeOpenStage::RootOpen,
+                None,
+                path,
+                false,
+                None,
+            )
+        })?;
+        if let Err(error) = private(&root.file, true) {
+            return Err(HeldPrivateVolumeOpenFailure::new(
+                error,
+                HeldPrivateVolumeOpenStage::PrivateRootAudit,
+                Some(root),
+                path,
+                false,
+                None,
+            ));
+        }
+        if let Err(error) = ext4(&root.file) {
+            return Err(HeldPrivateVolumeOpenFailure::new(
+                error,
+                HeldPrivateVolumeOpenStage::FilesystemAudit,
+                Some(root),
+                path,
+                false,
+                None,
+            ));
+        }
         // SAFETY: live root directory descriptor; nonblocking flock has no pointers.
         if unsafe { libc::flock(root.file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-            return Err(io::Error::last_os_error());
+            return Err(HeldPrivateVolumeOpenFailure::new(
+                io::Error::last_os_error(),
+                HeldPrivateVolumeOpenStage::RootLock,
+                Some(root),
+                path,
+                false,
+                None,
+            ));
         }
-        let observation = PrivateVolumeObservation {
-            root_key: root.key()?,
-            runtime_mount_id: mount_id(&root.file)?,
+        let root_key = match root.key() {
+            Ok(key) => key,
+            Err(error) => {
+                return Err(HeldPrivateVolumeOpenFailure::new(
+                    error,
+                    HeldPrivateVolumeOpenStage::Observation,
+                    Some(root),
+                    path,
+                    true,
+                    None,
+                ));
+            }
         };
+        let runtime_mount_id = match mount_id(&root.file) {
+            Ok(mount_id) => mount_id,
+            Err(error) => {
+                return Err(HeldPrivateVolumeOpenFailure::new(
+                    error,
+                    HeldPrivateVolumeOpenStage::Observation,
+                    Some(root),
+                    path,
+                    true,
+                    Some(PrivateVolumeObservation {
+                        root_key,
+                        runtime_mount_id: 0,
+                    }),
+                ));
+            }
+        };
+        let observation = PrivateVolumeObservation { root_key, runtime_mount_id };
         let held = Self {
             root,
             path: path.to_owned(),
             observation,
         };
-        held.verify()?;
+        if let Err(error) = held.verify() {
+            let HeldPrivateVolume { root, path, observation } = held;
+            return Err(HeldPrivateVolumeOpenFailure::new(
+                error,
+                HeldPrivateVolumeOpenStage::FinalAudit,
+                Some(root),
+                &path,
+                true,
+                Some(observation),
+            ));
+        }
         Ok(held)
     }
 
@@ -276,8 +461,9 @@ mod mount_observation;
 pub use mount_observation::OriginalPrivateMountTopologyObservation;
 
 mod exclusive_namespace;
-pub use exclusive_namespace::{LinuxNamespaceCapability, LinuxNativeAttempt};
-
 pub use exclusive_namespace::{
-    ClosedLinuxNamespaceResources, LinuxNamespaceAcquireFailure, LinuxNamespaceCloseFailure,
+    LinuxNamespaceAcquireFailure, LinuxNamespaceAcquireStage, LinuxNamespaceCapability,
+    ClosedLinuxNamespaceResources, ClosedLinuxNamespaceResources as LinuxNamespaceReleased,
+    LinuxNamespaceCloseFailure, LinuxNamespaceCloseFailure as LinuxNamespaceReleaseFailure,
+    LinuxNativeAttempt,
 };

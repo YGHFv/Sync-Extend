@@ -1,8 +1,8 @@
-mod path_comparison;
 mod cleanup;
 mod conflict_admission;
 #[cfg(windows)]
 mod conflict_native;
+mod path_comparison;
 pub use conflict_admission::{ForeignConflictAdmission, LocalConflictAdmission};
 #[cfg(windows)]
 pub use conflict_native::ConflictNativeResult;
@@ -96,7 +96,9 @@ mod storage_linux_cas;
 mod storage_linux_owner;
 mod storage_node;
 #[cfg(target_os = "linux")]
-pub use storage_linux_cas::{LinuxStorageCasReadGuard, LinuxStorageCasSessionGuard};
+pub use storage_linux_cas::{
+    LinuxStorageCasOperationCloseFailure, LinuxStorageCasReadGuard, LinuxStorageCasSessionGuard,
+};
 #[cfg(target_os = "linux")]
 pub use storage_linux_owner::{
     read_linux_storage_owner_config, read_linux_storage_owner_config_until, LinuxStorageCasRealm, LinuxStorageControlClosedObservation,
@@ -104,8 +106,8 @@ pub use storage_linux_owner::{
     LinuxStorageInsideCasObservation, LinuxStorageMetadataLimits, LinuxStorageObjectIdentity,
     LinuxStorageOutsideControlBudget, LinuxStorageOutsideControlFileBudget, LinuxStorageOwner,
     LinuxStorageOwnerClosed, LinuxStorageOwnerConfig, LinuxStorageOwnerFailure,
-    LinuxStorageOwnerObservation,
-    LinuxStorageOwnerRole,
+    LinuxStorageOwnerFinishFailure, LinuxStorageOwnerPrepareFailure, LinuxStorageOwnerPrepareStage,
+    LinuxStorageOwnerObservation, LinuxStorageOwnerRole, LinuxStorageOwnerTerminal,
 };
 mod storage_retirement;
 mod storage_retirement_disposal;
@@ -115,6 +117,8 @@ pub use storage_retirement_fence::LinuxStorageRetirementNativeTerminal;
 mod storage_retirement_owner;
 mod storage_retirement_payload;
 mod storage_retirement_terminal;
+#[cfg(target_os = "linux")]
+pub use storage_node::{ClosedLinuxStorageNodeLoan, LinuxStorageNodeCloseFailure, LinuxStorageNodeAcquireFailure,StorageCaptureBounds,StorageCaptureStage,StoppedStorageCapture,StorageCaptureFailure,CapturedStorageArchive,ClosedStoppedStorageCapture};
 pub use storage_node::{
     StorageNode, StorageNodeStatus, StorageReceivedPage, StorageReceivedSnapshot,
     StorageSnapshotStatus,
@@ -188,6 +192,12 @@ use sync_extend_journal::{Journal, ReadOnlyJournal};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ReconcileError {
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    StorageOwnerPrepare(#[source] Box<LinuxStorageOwnerPrepareFailure>),
+    #[cfg(target_os = "linux")]
+    #[error("{0}")]
+    SharedStorageClose(#[source] std::sync::Arc<ReconcileError>),
     #[error("local filesystem error: {0}")]
     Io(#[from] std::io::Error),
     #[error("reconcile terminal failure: {first}; later failures: {later:?}")]
@@ -239,12 +249,14 @@ fn managed_cas_with_owners(
 ) -> Result<Cas> {
     #[cfg(unix)]
     let open = || match owners {
-        Some((writer, root, worktree_writer)) => Journal::open_with_storage_limit_under_unix_owners(
-            &data_dir.join("journal.sqlite"),
-            limits::MAX_ENTRIES,
-            writer,
-            Some((root, Some(worktree_writer))),
-        ),
+        Some((writer, root, worktree_writer)) => {
+            Journal::open_with_storage_limit_under_unix_owners(
+                &data_dir.join("journal.sqlite"),
+                limits::MAX_ENTRIES,
+                writer,
+                Some((root, Some(worktree_writer))),
+            )
+        }
         None => Journal::open(&data_dir.join("journal.sqlite")),
     };
     #[cfg(not(unix))]
@@ -310,9 +322,14 @@ fn managed_cas_with_linux_metadata_and_owners(
     owners: Option<(&File, &Path, &File)>,
 ) -> Result<Cas> {
     let open = || match owners {
-        Some((writer, root, worktree_writer)) => Journal::open_with_linux_metadata_budget_under_unix_owners(
-            budget, max_storage_entries, writer, Some((root, Some(worktree_writer))),
-        ),
+        Some((writer, root, worktree_writer)) => {
+            Journal::open_with_linux_metadata_budget_under_unix_owners(
+                budget,
+                max_storage_entries,
+                writer,
+                Some((root, Some(worktree_writer))),
+            )
+        }
         None => Journal::open_with_linux_metadata_budget(budget, max_storage_entries),
     };
     let access_journal = open()?;
@@ -542,25 +559,33 @@ impl LocalSpace {
             acquire_existing_worktree_lock(&marker_directory)?
         } else {
             if marker_directory.try_exists()? {
-                return Err(ReconcileError::Invariant("reserved worktree directory already exists"));
+                return Err(ReconcileError::Invariant(
+                    "reserved worktree directory already exists",
+                ));
             }
             None
         };
         #[cfg(target_os = "linux")]
         let mut journal = if let Some(budget) = &linux_metadata {
             Journal::open_with_linux_metadata_budget_under_unix_owners(
-                budget, limits.max_storage_entries, &lock,
+                budget,
+                limits.max_storage_entries,
+                &lock,
                 Some((&worktree, original_worktree_lock.as_ref())),
             )?
         } else {
             Journal::open_with_storage_limit_under_unix_owners(
-                &data_dir.join("journal.sqlite"), limits.max_storage_entries, &lock,
+                &data_dir.join("journal.sqlite"),
+                limits.max_storage_entries,
+                &lock,
                 Some((&worktree, original_worktree_lock.as_ref())),
             )?
         };
         #[cfg(all(unix, not(target_os = "linux")))]
         let mut journal = Journal::open_with_storage_limit_under_unix_owners(
-            &data_dir.join("journal.sqlite"), limits.max_storage_entries, &lock,
+            &data_dir.join("journal.sqlite"),
+            limits.max_storage_entries,
+            &lock,
             Some((&worktree, original_worktree_lock.as_ref())),
         )?;
         #[cfg(not(unix))]
@@ -588,7 +613,9 @@ impl LocalSpace {
                 use std::os::unix::fs::DirBuilderExt;
                 // This is the original creation point, after initialized-space
                 // refusal. Do not chmod or accept an existing unsafe marker.
-                fs::DirBuilder::new().mode(0o700).create(&marker_directory)?;
+                fs::DirBuilder::new()
+                    .mode(0o700)
+                    .create(&marker_directory)?;
             }
             #[cfg(not(unix))]
             fs::create_dir(&marker_directory)?;
@@ -617,7 +644,9 @@ impl LocalSpace {
         #[cfg(target_os = "linux")]
         let cas = if let Some(budget) = &linux_metadata {
             managed_cas_with_linux_metadata_and_owners(
-                &data_dir, budget, limits.max_storage_entries,
+                &data_dir,
+                budget,
+                limits.max_storage_entries,
                 Some((&lock, &worktree, &worktree_lock)),
             )?
         } else {
@@ -702,16 +731,25 @@ impl LocalSpace {
         #[cfg(target_os = "linux")]
         let journal = if let Some(budget) = &linux_metadata {
             Journal::open_with_linux_metadata_budget_under_unix_owners(
-                budget, limits.max_storage_entries, &lock, None,
+                budget,
+                limits.max_storage_entries,
+                &lock,
+                None,
             )?
         } else {
             Journal::open_with_storage_limit_under_unix_owners(
-                &data_dir.join("journal.sqlite"), limits.max_storage_entries, &lock, None,
+                &data_dir.join("journal.sqlite"),
+                limits.max_storage_entries,
+                &lock,
+                None,
             )?
         };
         #[cfg(all(unix, not(target_os = "linux")))]
         let journal = Journal::open_with_storage_limit_under_unix_owners(
-            &data_dir.join("journal.sqlite"), limits.max_storage_entries, &lock, None,
+            &data_dir.join("journal.sqlite"),
+            limits.max_storage_entries,
+            &lock,
+            None,
         )?;
         #[cfg(not(unix))]
         let journal = Journal::open_with_storage_limit(
@@ -730,14 +768,18 @@ impl LocalSpace {
         #[cfg(unix)]
         let worktree_lock = {
             if read_marker(&worktree.join(".sync-extend/space-id"))? != space_id {
-                return Err(ReconcileError::Invariant("worktree marker disagrees with journal"));
+                return Err(ReconcileError::Invariant(
+                    "worktree marker disagrees with journal",
+                ));
             }
             acquire_lock(&worktree.join(".sync-extend"))?
         };
         #[cfg(target_os = "linux")]
         let cas = if let Some(budget) = &linux_metadata {
             managed_cas_with_linux_metadata_and_owners(
-                &data_dir, budget, limits.max_storage_entries,
+                &data_dir,
+                budget,
+                limits.max_storage_entries,
                 Some((&lock, &worktree, &worktree_lock)),
             )?
         } else {
@@ -911,7 +953,8 @@ impl LocalSpace {
         let baseline = old.as_ref().map(Manifest::root).transpose()?;
         let previous = old.unwrap_or_else(|| Manifest::empty(self.space_id.clone()));
         let candidates = self.persisted_rename_candidates(&previous, second)?;
-        let (logical_scan, metadata_replacements) = self.scan_with_logical_metadata(&previous, second)?;
+        let (logical_scan, metadata_replacements) =
+            self.scan_with_logical_metadata(&previous, second)?;
         let mut manifest = build_manifest(&previous, &logical_scan, &candidates)?;
         if let Some(intent) = publication {
             let observed = second
@@ -1690,7 +1733,11 @@ fn acquire_existing_worktree_lock(directory: &Path) -> Result<Option<File>> {
     check_ancestors(&path)?;
     match fs::symlink_metadata(&path) {
         Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {}
-        Ok(_) => return Err(ReconcileError::Invariant("invalid existing worktree writer")),
+        Ok(_) => {
+            return Err(ReconcileError::Invariant(
+                "invalid existing worktree writer",
+            ))
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
@@ -1700,11 +1747,18 @@ fn acquire_existing_worktree_lock(directory: &Path) -> Result<Option<File>> {
         check_ancestors(&path)?;
         let held = file.metadata()?;
         let named = fs::symlink_metadata(&path)?;
-        if !held.is_file() || !named.is_file() || named.file_type().is_symlink()
-            || held.len() != 0 || named.len() != 0 || held.nlink() != 1 || named.nlink() != 1
+        if !held.is_file()
+            || !named.is_file()
+            || named.file_type().is_symlink()
+            || held.len() != 0
+            || named.len() != 0
+            || held.nlink() != 1
+            || named.nlink() != 1
             || (held.dev(), held.ino(), held.uid()) != (named.dev(), named.ino(), named.uid())
         {
-            return Err(ReconcileError::Invariant("existing worktree writer identity changed"));
+            return Err(ReconcileError::Invariant(
+                "existing worktree writer identity changed",
+            ));
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
@@ -1715,16 +1769,22 @@ fn acquire_existing_worktree_lock(directory: &Path) -> Result<Option<File>> {
                 mode & 0o7000 == 0 && (mode & 0o077 == 0 || mode == 0o644)
             };
             if fs::symlink_metadata(parent.path())?.mode() & 0o7777 != 0o700
-                || held.uid() != uid || named.uid() != uid
-                || !mode_ok(&held) || !mode_ok(&named)
+                || held.uid() != uid
+                || named.uid() != uid
+                || !mode_ok(&held)
+                || !mode_ok(&named)
             {
-                return Err(ReconcileError::Invariant("private original worktree writer required"));
+                return Err(ReconcileError::Invariant(
+                    "private original worktree writer required",
+                ));
             }
             parent.verify_original()?;
         }
         #[cfg(not(any(target_os = "linux", target_os = "android")))]
         if held.mode() & 0o077 != 0 {
-            return Err(ReconcileError::Invariant("private original worktree writer required"));
+            return Err(ReconcileError::Invariant(
+                "private original worktree writer required",
+            ));
         }
         Ok(())
     };
@@ -1760,12 +1820,6 @@ fn create_private_directory(path: &Path) -> Result<()> {
 mod node_archive;
 #[cfg(target_os = "linux")]
 mod unix_node_archive;
-#[cfg(target_os = "linux")]
-pub use unix_node_archive::{ArchiveBounds, ArchiveRole, FramedNodeArchive, VerifiedNodeStateArchive};
-#[cfg(target_os = "linux")]
-pub use unix_node_archive::{ClosedOriginalUnixRestore, OriginalUnixRestoredNode, OriginalUnixRestoreFailure,
-    PreparedUnixNodeRestore, UnixNodeRestoreBounds, VerifiedUnixInstalledConfig, ReacquiredOriginalUnixNode, UnixGenerationReacquireFailure, ClosedReacquiredUnixGeneration,
-    OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest};
 #[cfg(windows)]
 pub use node_archive::{
     ArchiveBounds, ArchiveRole, CapturedNodeArchive, CreatedNodeCurrentFile, CreatedNodeDataLocks,
@@ -1781,6 +1835,19 @@ pub use node_archive::{
     OriginalNodeWriteCloseFailure, OriginalNodeWriteClosed, OriginalNodeWriteFrameClassification,
     OriginalNodeWriteOpenFailure, OriginalNodeWriteResourceCloseFailure, OriginalNodeWriteSession,
     OriginalRestoredLocalSpace, PreparedOriginalNodeRestore, VerifiedNodeStateArchive,
+};
+#[cfg(target_os = "linux")]
+pub use unix_node_archive::{
+    ArchiveBounds, ArchiveRole, FramedNodeArchive, VerifiedNodeStateArchive,
+    VerifiedStorageArchive, PreparedStorageTarget, VerifiedStorageJournalProjection,
+    SealedStorageInstallation, StorageInstallFailure, StorageTargetInstallFailure, SealedStorageCloseFailure,
+};
+#[cfg(target_os = "linux")]
+pub use unix_node_archive::{
+    ClosedOriginalUnixRestore, ClosedReacquiredUnixGeneration, OriginalUnixRestoreFailure,
+    OriginalUnixRestoredNode, PreparedUnixNodeRestore, ReacquiredOriginalUnixNode,
+    UnixGenerationReacquireFailure, UnixNodeRestoreBounds, VerifiedUnixInstalledConfig,
+    OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest,
 };
 
 #[cfg(any(windows, target_os = "linux"))]

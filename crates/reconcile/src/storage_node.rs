@@ -1,6 +1,16 @@
 //! Storage role shares managed CAS/Journal but never constructs a local worktree.
+#[cfg(target_os = "linux")]
+mod close;
 mod management;
+#[cfg(target_os="linux")]
+mod capture;
+#[cfg(target_os="linux")]
+mod restore;
+#[cfg(target_os="linux")]
+pub use capture::{StorageCaptureBounds,StorageCaptureStage,StoppedStorageCapture,StorageCaptureFailure,CapturedStorageArchive,ClosedStoppedStorageCapture};
 use crate::{identity, managed_cas, now_ms, ReconcileError, Result};
+#[cfg(target_os = "linux")]
+pub use close::{ClosedLinuxStorageNodeLoan, LinuxStorageNodeCloseFailure, LinuxStorageNodeAcquireFailure};
 use fs2::FileExt;
 use std::{
     collections::BTreeMap,
@@ -43,118 +53,21 @@ pub struct StorageNode {
 
 #[cfg(target_os = "linux")]
 impl StorageNode {
-    /// End every actual storage Journal/CAS callback before the outer acquired
-    /// owner can finish. Native history does not supply a descriptor close.
+    /// The service consumer must use this node's exact policy, never a caller's
+    /// looser clone. This verifies actual acquired owner custody as well.
+    pub fn verify_linux_service_config(&self, expected: &StorageNodeConfig) -> Result<()> {
+        if self.linux_storage_owner.is_none() || &self.config != expected {
+            return Err(ReconcileError::Invariant("same acquired Storage node and exact policy required"));
+        }
+        self.verify_storage()
+    }
+
+    /// Compatibility close preserves any failed original graph. New actors
+    /// retain the typed failure and explicitly retry its same remaining objects.
     pub fn close_linux_storage_owner_loan(self) -> Result<()> {
-        use std::os::unix::fs::MetadataExt;
-        use sync_extend_platform_fs::{LinuxStorageCasCoordination, UnixFileKey};
-        if self.linux_storage_owner.is_none() {
-            return Err(ReconcileError::Invariant(
-                "explicit acquired Linux storage owner required at node close",
-            ));
-        }
-        let observed = self.cas.remember_retirement_inventory(&self.journal);
-        let key = |file: &File| {
-            file.metadata().map(|metadata| UnixFileKey {
-                device: metadata.dev(),
-                inode: metadata.ino(),
-            })
-        };
-        let lock_key = key(&self._lock);
-        let identity_key = self.linux_identity_control.as_ref().map(&key);
-        let Self {
-            journal,
-            cas,
-            traffic,
-            config,
-            device,
-            _lock,
-            linux_identity_control,
-            linux_storage_owner,
-            ..
-        } = self;
-        let callbacks = cas.close();
-        let journal = journal
-            .close_linux_storage_owner_connection()
-            .map_err(ReconcileError::from);
-        let traffic = traffic.close_linux_original(&config, &device);
-        let mut first = observed.err();
-        if let Err(error) = callbacks {
-            first.get_or_insert(error);
-        }
-        if let Err(error) = journal {
-            first.get_or_insert(error);
-        }
-        if let Err(error) = &traffic {
-            first.get_or_insert_with(|| {
-                ReconcileError::Io(std::io::Error::other(error.to_string()))
-            });
-        }
-        let lock_key = match lock_key {
-            Ok(key) => key,
-            Err(error) => {
-                first.get_or_insert(error.into());
-                UnixFileKey {
-                    device: 0,
-                    inode: 0,
-                }
-            }
-        };
-        let lock = LinuxStorageCasCoordination::close_outside_regular_file(_lock, lock_key, 0);
-        if let Err(error) = &lock {
-            first.get_or_insert_with(|| {
-                ReconcileError::Io(std::io::Error::new(error.kind(), error.to_string()))
-            });
-        }
-        let identity = match (linux_identity_control, identity_key) {
-            (Some(file), Some(key)) => {
-                let key = match key {
-                    Ok(key) => key,
-                    Err(error) => {
-                        first.get_or_insert(error.into());
-                        UnixFileKey {
-                            device: 0,
-                            inode: 0,
-                        }
-                    }
-                };
-                LinuxStorageCasCoordination::close_outside_regular_file(file, key, 32)
-            }
-            _ => Err(std::io::Error::other(
-                "original storage identity control FD absent",
-            )),
-        };
-        if let Err(error) = &identity {
-            first.get_or_insert_with(|| {
-                ReconcileError::Io(std::io::Error::new(error.kind(), error.to_string()))
-            });
-        }
-        if let Some(owner) = &linux_storage_owner {
-            if first.is_none() {
-                match (traffic, lock, identity) {
-                    (Ok(traffic), Ok(lock), Ok(identity)) => {
-                        if let Err(error) =
-                            owner.record_original_control_close(traffic, lock, identity)
-                        {
-                            first.get_or_insert(error);
-                        }
-                    }
-                    _ => {
-                        first.get_or_insert(ReconcileError::Invariant(
-                            "actual original storage control closes incomplete",
-                        ));
-                    }
-                }
-            }
-            if let Some(error) = &first {
-                owner.poison_inside_cas(error);
-            }
-            if let Err(error) = owner.verify() {
-                first.get_or_insert(error);
-            }
-        }
-        drop(linux_storage_owner);
-        first.map_or(Ok(()), Err)
+        self.close_linux_storage_owner_loan_retaining()
+            .map(|_| ())
+            .map_err(LinuxStorageNodeCloseFailure::retain_and_report)
     }
 
     pub fn linux_traffic_descriptor_inventory(
@@ -621,6 +534,14 @@ impl StorageNode {
             std::sync::Arc<crate::LinuxStorageOwner>,
         >,
     ) -> Result<Self> {
+        #[cfg(target_os = "linux")]
+        if let Some(owner)=linux_storage_owner {
+            let budget=owner.node_close_budget();
+            return Self::open_linux_owner_retaining(config,create,owner,budget)
+                .map_err(LinuxStorageNodeAcquireFailure::retain_and_report);
+        }
+        #[cfg(target_os = "linux")]
+        let linux_storage_owner:Option<std::sync::Arc<crate::LinuxStorageOwner>>=None;
         crate::check_ancestors(&config.data_dir)?;
         let metadata = fs::symlink_metadata(&config.data_dir)?;
         if !metadata.is_dir()
@@ -756,16 +677,18 @@ impl StorageNode {
             if owner.has_inside_cas() {
                 crate::storage_linux_cas::StorageCas::inside(std::sync::Arc::clone(owner))?
             } else {
-                crate::storage_linux_cas::StorageCas::Ordinary(
-                    crate::managed_cas_with_linux_metadata(
-                        &config.data_dir,
-                        owner.budget(),
-                        config.max_metadata_entries,
-                    )?,
-                )
+                crate::storage_linux_cas::StorageCas::ordinary(
+                    &config.data_dir,
+                    Some(owner.budget()),
+                    config.max_metadata_entries,
+                )?
             }
         } else {
-            crate::storage_linux_cas::StorageCas::Ordinary(managed_cas(&config.data_dir)?)
+            crate::storage_linux_cas::StorageCas::ordinary(
+                &config.data_dir,
+                None,
+                config.max_metadata_entries,
+            )?
         };
         #[cfg(not(target_os = "linux"))]
         let cas = managed_cas(&config.data_dir)?;
@@ -828,10 +751,10 @@ impl StorageNode {
             if let Err(error) = owner.verify_journal(&node.journal, &node.device) {
                 return match node.close_linux_storage_owner_loan() {
                     Ok(()) => Err(error),
-                    Err(closed) => Err(std::io::Error::other(format!(
-                        "{error}; original storage node close also refused: {closed}"
-                    ))
-                    .into()),
+                    Err(closed) => Err(ReconcileError::Terminal {
+                        first: Box::new(error),
+                        later: vec![closed],
+                    }),
                 };
             }
         }

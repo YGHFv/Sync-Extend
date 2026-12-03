@@ -423,16 +423,33 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
         let mut after = rows.clone();
         let (key, columns) = state_row(name.clone(), value.clone()); after.insert(key, columns);
         for id in &new_gc { after.insert(("gc_invalidations".into(), vec![id.to_string()]), vec![text("mark_id", id.to_string())]); }
+        let before_fingerprints = self.expected.iter().map(|row| row.fingerprint().clone()).collect();
+        let after_commitments = records::row_commitments(&after)?;
+        let effect_positions = after_commitments.iter().enumerate().filter(|(_, (key, _))| !rows.contains_key(key))
+            .map(|(index, _)| u32::try_from(index).map_err(|_| invalid("retention effect position overflow")))
+            .collect::<Result<Vec<_>>>()?;
+        let control_key = format!("{}{:04}", records::CONTROL, revision);
+        let mut positioned = after.clone();
+        let (key, columns) = state_row(control_key.clone(), String::new());
+        positioned.insert(key, columns);
+        let control_position = records::row_commitments(&positioned)?.iter()
+            .position(|((table, keys), _)| table == "local_state" && keys == std::slice::from_ref(&control_key))
+            .ok_or(invalid("retention control position absent"))?;
         let control = Control { revision, previous: previous.last().map(Control::digest).transpose()?,
             action: if release { "release" } else { "retain" }.into(), retention_id: token.mapping.retention_id.clone(),
             mapping: token.mapping.digest()?, generation: token.generation,
             generation_record: token.generation_record.clone(), before_rows: local_commit::rows_digest(&self.expected),
-            after_effect_rows: digest_rows(&after)?, basis: basis(&rows)?,
+            after_effect_rows: records::fingerprints_digest(&after_commitments.into_iter().map(|(_, digest)| digest).collect::<Vec<_>>()), basis: basis(&rows)?,
+            before_fingerprints, effect_positions, control_position: Some(u32::try_from(control_position).map_err(|_| invalid("retention control position overflow"))?),
             after_gc: before_gc.union(&new_gc).cloned().collect(), before_gc, new_gc, members: token.member_keys.clone() };
         let encoded = serde_json::to_string(&control)?;
         if encoded.len() > 65_536 { return Err(invalid("bounded retention control chain record required")); }
         let (key, columns) = state_row(format!("{}{:04}", records::CONTROL, revision), encoded); after.insert(key, columns);
         if basis(&after)? != control.basis { return Err(invalid("retention prediction changed noncontrol rows")); }
+        let complete = records::row_commitments(&after)?.into_iter().map(|(_, digest)| digest).collect::<Vec<_>>();
+        if control.after_rows(&token.mapping,token.release.as_ref())? != records::fingerprints_digest(&complete) {
+            return Err(invalid("retention complete-row prediction differs"));
+        }
         Ok((name, value, control, after))
     }
 
@@ -541,7 +558,7 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
                 token.release = Some(Release { tag: tag.into(),
                     retention_id: token.mapping.retention_id.clone(), mapping: token.mapping.digest()?, pins: token.mapping.pins_digest()?,
                     generation: token.generation, generation_record: token.generation_record.clone(),
-                    before_rows: local_commit::rows_digest(&self.expected), native_keys: token.mapping.native_keys, released_at_ms });
+                    before_rows: local_commit::rows_digest(&self.expected), native_keys: token.mapping.native_keys, released_at_ms, custody_transferred: false });
             }
             let effect = self.retention_effect(token, true)?;
             self.admit_retention_effect(&effect)?;

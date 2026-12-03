@@ -4,7 +4,7 @@ use super::{
     absent, close_original, key, name, private, refuse, same_image, same_slot, Graph,
     LinuxStorageCasDirectoryGuard, LinuxStorageCasExclusiveCoordination,
     LinuxStorageCasFileObservation, LinuxStorageCasRetirementInspection, OriginalWriteLease,
-    CHUNK_BYTES, F_GETLEASE,
+    CHUNK_BYTES,
 };
 use std::{
     ffi::CString,
@@ -207,7 +207,7 @@ fn close_leased(lease: Option<OriginalWriteLease>, file: File) -> io::Result<()>
     let mut failure = lease.map_or(Ok(()), OriginalWriteLease::close).err();
     // SAFETY: query the still-live original description; the lease watcher has
     // joined and released every descriptor that it owned before this close.
-    let actual = unsafe { libc::fcntl(file.as_raw_fd(), F_GETLEASE) };
+    let actual = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLEASE) };
     if actual != libc::F_UNLCK {
         failure.get_or_insert_with(|| {
             if actual < 0 {
@@ -307,8 +307,8 @@ impl LinuxStorageCasRetirementInspection {
             graph: Some(graph),
             possession: self.possession,
             layout: self.layout,
-            original_component: self.original.component,
-            shard: self.original.shard,
+            original_component: std::mem::replace(&mut self.original.component, CString::new("").expect("empty moved component")),
+            shard: std::mem::take(&mut self.original.shard),
             quarantine_component,
             length: self.original.length,
             slot: LinuxStorageRetirementPayloadSlot::Original,
@@ -1247,7 +1247,7 @@ impl LinuxStorageRetirementBoundary {
         if let Some(error) = first {
             return combine_close(Err(error), graph.close(false));
         }
-        Ok(LinuxStorageCasDirectoryGuard { graph })
+        Ok(LinuxStorageCasDirectoryGuard { graph: Some(graph) })
     }
 }
 
@@ -1402,6 +1402,6 @@ impl LinuxStorageRetirementClosedBoundary {
         if let Err(error) = closed {
             return combine_close(Err(error), graph.close(false));
         }
-        Ok(LinuxStorageCasDirectoryGuard { graph })
+        Ok(LinuxStorageCasDirectoryGuard { graph: Some(graph) })
     }
 }

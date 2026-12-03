@@ -393,6 +393,7 @@ pub struct UnixSqliteLedger {
     name: CString,
     state: Arc<State>,
     registered: bool,
+    close_uncertain: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -440,6 +441,8 @@ impl std::ops::Deref for UnixSqliteLedgerConnection {
 }
 
 impl UnixSqliteLedgerConnection {
+    pub fn duplicate_original_main(&self) -> io::Result<File> { self.verify()?; self.vfs.main_file().try_clone() }
+
     pub fn verify(&self) -> io::Result<()> {
         self.vfs.verify()
     }
@@ -454,21 +457,295 @@ impl UnixSqliteLedgerConnection {
     pub fn descriptor_inventory(&self) -> io::Result<UnixSqliteLedgerObservation> {
         self.vfs.descriptor_inventory()
     }
-
-    /// Close SQLite before its actual retained files. A first verification or
-    /// SQLite-close error remains an error after all safely closable resources
-    /// have been attempted; Drop never supplies a successful close receipt.
-    pub fn close(self) -> io::Result<UnixSqliteLedgerClosed> {
-        let mut failure = self.verify().err();
-        let Self { connection, vfs } = self;
-        if let Err((connection, error)) = connection.close() {
-            failure.get_or_insert_with(|| io::Error::other(error));
-            drop(connection);
+    #[cfg(target_os="linux")]
+    pub fn capture_permissions(&self)->io::Result<Vec<(String,(u32,u32,u32,Vec<(Vec<u8>,Vec<u8>)>))>> {
+        self.verify()?;
+        let mut output=Vec::new();
+        for (class,original) in ["main","wal","rollback_journal"].into_iter().zip(&self.vfs.state.files) {
+            if let Some(original)=original {
+                output.push((class.into(),crate::LinuxMetadataBudget::capture_file_permissions(&original.file)?));
+            }
         }
-        let closed = vfs.close_original_descriptors();
-        match (failure, closed) {
-            (None, Ok(closed)) => Ok(closed),
-            (Some(error), _) | (None, Err(error)) => Err(error),
+        self.verify()?;Ok(output)
+    }
+
+    /// Close the same SQLite connection before unregistering its VFS or
+    /// releasing any original parent. A refusal retains that exact child.
+    pub fn close_retaining(self) -> Result<UnixSqliteLedgerClosed, UnixSqliteLedgerCloseFailure> {
+        self.close_retaining_before(None)
+    }
+    #[cfg(target_os="linux")]
+    pub fn close_retaining_with_budget(self,budget:crate::LinuxStorageCloseBudget)
+        ->Result<UnixSqliteLedgerClosed,UnixSqliteLedgerCloseFailure> {
+        self.close_retaining_before(Some(budget.deadline().checked_sub(budget.terminal_reserve()).unwrap_or(budget.deadline())))
+    }
+    fn close_retaining_before(self,deadline:Option<std::time::Instant>)->Result<UnixSqliteLedgerClosed,UnixSqliteLedgerCloseFailure> {
+        let first = check_close_deadline(deadline).and_then(|()|self.verify()).err();
+        let mut terminal = UnixSqliteLedgerCloseFailure {
+            deadline,error: first,
+            later_errors: Vec::new(),
+            actual_closed_descriptors: 0,
+            uncertain_close_attempts: 0,
+            original: Some(LedgerCloseOriginal {
+                connection: Some(self.connection),
+                vfs: Some(self.vfs),
+                observation: None,
+                observed: false,
+            }),
+        };
+        terminal.advance();
+        if terminal.error.is_none(){if let Err(error)=check_close_deadline(terminal.deadline){terminal.note(error);}}
+        if terminal.error.is_none() {
+            let original = terminal
+                .original
+                .take()
+                .expect("successful ledger close state");
+            return Ok(UnixSqliteLedgerClosed {
+                original: original
+                    .observation
+                    .expect("actual closed ledger observation"),
+            });
+        }
+        Err(terminal)
+    }
+
+    /// Compatibility path retains any failed original; it never turns Drop
+    /// into a close receipt or closes parent descriptors under a busy child.
+    pub fn close(self) -> io::Result<UnixSqliteLedgerClosed> {
+        self.close_retaining()
+            .map_err(UnixSqliteLedgerCloseFailure::retain_and_report)
+    }
+}
+
+fn check_close_deadline(deadline:Option<std::time::Instant>)->io::Result<()> {
+    if deadline.is_some_and(|deadline|std::time::Instant::now()>=deadline) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut,"original Unix ledger parent close deadline exhausted"));
+    }
+    Ok(())
+}
+#[cfg(target_os="linux")]
+fn tighten_close_deadline(deadline:Option<std::time::Instant>,budget:crate::LinuxStorageCloseBudget)->Option<std::time::Instant> {
+    let parent=budget.deadline().checked_sub(budget.terminal_reserve()).unwrap_or(budget.deadline());
+    Some(deadline.map_or(parent,|deadline|deadline.min(parent)))
+}
+
+struct LedgerCloseOriginal {
+    connection: Option<Connection>,
+    vfs: Option<UnixSqliteLedger>,
+    observation: Option<UnixSqliteLedgerObservation>,
+    observed: bool,
+}
+
+/// Before VFS registration every acquired descriptor is already in this
+/// private stage. An uncertain child close retains all actual parent scopes.
+struct LedgerAcquiring {
+    pending:Option<File>,directories:Vec<HeldDirectory>,state:Option<State>,shared:Option<Arc<State>>,
+}
+impl LedgerAcquiring{fn new()->Self{Self{pending:None,directories:Vec::new(),state:None,shared:None}}}
+pub struct UnixSqliteLedgerOpenFailure{
+    deadline:Option<std::time::Instant>,
+    first:Option<io::Error>,later:Vec<io::Error>,acquired:LedgerAcquiring,
+    actual_closed_descriptors:usize,uncertain_close_attempts:usize,
+}
+impl UnixSqliteLedgerOpenFailure{
+    fn note(&mut self,error:io::Error){if self.first.is_none(){self.first=Some(error)}else{self.later.push(error)}}
+    pub fn first_error(&self)->&io::Error{self.first.as_ref().expect("original ledger acquisition first error")}
+    pub fn later_errors(&self)->&[io::Error]{&self.later}
+    pub fn has_retained_originals(&self)->bool{self.uncertain_close_attempts!=0||self.acquired.pending.is_some()
+        ||!self.acquired.directories.is_empty()||self.acquired.state.is_some()||self.acquired.shared.is_some()}
+    pub fn actual_closed_descriptors(&self)->usize{self.actual_closed_descriptors}
+    pub fn uncertain_close_attempts(&self)->usize{self.uncertain_close_attempts}
+    fn close_one(&mut self,file:File)->bool{match close_descriptor(file){Ok(())=>{self.actual_closed_descriptors+=1;true},Err(error)=>{
+        self.uncertain_close_attempts+=1;self.note(error);false
+    }}}
+    #[cfg(target_os="linux")]
+    pub fn close_remaining_with_budget(mut self,budget:crate::LinuxStorageCloseBudget)->Self {
+        self.deadline=tighten_close_deadline(self.deadline,budget);self.close_remaining()
+    }
+    fn close_allowed(&mut self)->bool {match check_close_deadline(self.deadline){Ok(())=>true,Err(error)=>{self.note(error);false}}}
+    pub fn close_remaining(mut self)->Self{
+        if !self.close_allowed(){return self}
+        if self.uncertain_close_attempts!=0{return self}
+        if let Some(shared)=self.acquired.shared.take(){match Arc::try_unwrap(shared){
+            Ok(state)=>self.acquired.state=Some(state),Err(shared)=>{self.acquired.shared=Some(shared);self.note(refused("actual acquiring ledger still borrowed"));return self}
+        }}
+        if !self.close_allowed(){return self}
+        if let Some(file)=self.acquired.pending.take(){if !self.close_one(file){return self}}
+        if let Some(mut state)=self.acquired.state.take(){
+            for index in (0..3).rev(){if !self.close_allowed(){self.acquired.state=Some(state);return self}if let Some(file)=state.files[index].take(){if !self.close_one(file.file){self.acquired.state=Some(state);return self}}}
+            while !state.directories.is_empty(){if !self.close_allowed(){self.acquired.state=Some(state);return self}let directory=state.directories.pop().expect("same retained parent");if !self.close_one(directory.file){self.acquired.state=Some(state);return self}}
+            // The retaining constructor is exclusively StorageTraffic; it
+            // never borrows another role's transport roots.
+            if state.transport_roots.is_some(){self.acquired.state=Some(state);self.note(refused("unexpected acquiring transport roots retained"));return self}
+        }
+        while !self.acquired.directories.is_empty(){if !self.close_allowed(){return self}let directory=self.acquired.directories.pop().expect("same acquired parent");if !self.close_one(directory.file){return self}}
+        self
+    }
+    pub fn into_error_pair(mut self)->(io::Error,Self){
+        let first=self.first.take().expect("ledger acquisition first error");let later=std::mem::take(&mut self.later);
+        let chain=io::Error::new(first.kind(),crate::protected_artifact_unix::UnixIoErrorChain{
+            first,later,actual_closed_descriptors:self.actual_closed_descriptors,uncertain_close_attempts:self.uncertain_close_attempts,
+            retained_parent_scopes:usize::from(self.has_retained_originals()),
+        });
+        let(reported,retained)=crate::protected_artifact_unix::share_io_error(chain);self.first=Some(retained);(reported,self)
+    }
+}
+impl std::fmt::Debug for UnixSqliteLedgerOpenFailure{fn fmt(&self,out:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+    out.debug_struct("UnixSqliteLedgerOpenFailure").field("first",&self.first).field("later",&self.later)
+        .field("actual_closed_descriptors",&self.actual_closed_descriptors).field("uncertain_close_attempts",&self.uncertain_close_attempts)
+        .field("has_retained_originals",&self.has_retained_originals()).finish()
+}}
+impl Drop for UnixSqliteLedgerOpenFailure{fn drop(&mut self){if self.has_retained_originals(){
+    let _=Box::leak(Box::new(std::mem::replace(&mut self.acquired,LedgerAcquiring::new())));
+}}}
+
+/// A failed terminal preserves the first error even after a later attempt
+/// closes the remaining originals. Descriptor numbers consumed by close are
+/// never stored or retried.
+pub struct UnixSqliteLedgerCloseFailure {
+    deadline:Option<std::time::Instant>,
+    error: Option<io::Error>,
+    later_errors: Vec<io::Error>,
+    actual_closed_descriptors: usize,
+    uncertain_close_attempts: usize,
+    original: Option<LedgerCloseOriginal>,
+}
+
+impl std::fmt::Debug for UnixSqliteLedgerCloseFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("UnixSqliteLedgerCloseFailure")
+            .field("error", &self.error)
+            .field("later_errors", &self.later_errors)
+            .field("actual_closed_descriptors", &self.actual_closed_descriptors)
+            .field("uncertain_close_attempts", &self.uncertain_close_attempts)
+            .field("has_retained_originals", &self.has_retained_originals())
+            .finish()
+    }
+}
+
+impl UnixSqliteLedgerCloseFailure {
+    fn note(&mut self, error: io::Error) {
+        if self.error.is_none() {
+            self.error = Some(error);
+        } else {
+            self.later_errors.push(error);
+        }
+    }
+
+    fn advance(&mut self) {
+        if let Err(error)=check_close_deadline(self.deadline){self.note(error);return;}
+        let Some(mut original) = self.original.take() else {
+            return;
+        };
+        if let Some(connection) = original.connection.take() {
+            match connection.close() {
+                Ok(()) => {}
+                Err((connection, error)) => {
+                    original.connection = Some(connection);
+                    self.note(io::Error::other(error));
+                    self.original = Some(original);
+                    return;
+                }
+            }
+        }
+        if let Err(error)=check_close_deadline(self.deadline){self.note(error);self.original=Some(original);return;}
+        let Some(vfs) = original.vfs.as_mut() else {
+            self.original = Some(original);
+            return;
+        };
+        if !original.observed {
+            original.observed = true;
+            match vfs.descriptor_inventory() {
+                Ok(observation) => original.observation = Some(observation),
+                Err(error) => self.note(error),
+            }
+        }
+        if let Err(error)=check_close_deadline(self.deadline){self.note(error);self.original=Some(original);return;}
+        let (completed, errors, closed, uncertain) = vfs.close_original_descriptors_step_before(self.deadline);
+        for error in errors {
+            self.note(error);
+        }
+        self.actual_closed_descriptors += closed;
+        self.uncertain_close_attempts += uncertain;
+        if completed {
+            original.vfs = None;
+        }
+        self.original = Some(original);
+    }
+
+    pub fn first_error(&self) -> &io::Error {
+        self.error
+            .as_ref()
+            .expect("failed ledger terminal has a first error")
+    }
+    pub fn later_errors(&self) -> &[io::Error] {
+        &self.later_errors
+    }
+    pub fn actual_closed_descriptors(&self) -> usize {
+        self.actual_closed_descriptors
+    }
+    pub fn uncertain_close_attempts(&self) -> usize {
+        self.uncertain_close_attempts
+    }
+    pub fn has_retained_originals(&self) -> bool {
+        self.original
+            .as_ref()
+            .is_some_and(|original| original.connection.is_some() || original.vfs.is_some())
+    }
+    /// Extract only a proven actual resource-close prefix. The failure and
+    /// every historical error remain; this is never a reusable owner terminal.
+    pub fn take_actual_closed_prefix(&mut self) -> Option<UnixSqliteLedgerClosed> {
+        if self.uncertain_close_attempts != 0 {
+            return None;
+        }
+        let original = self.original.as_mut()?;
+        if original.connection.is_some() || original.vfs.is_some() {
+            return None;
+        }
+        original
+            .observation
+            .take()
+            .map(|original| UnixSqliteLedgerClosed { original })
+    }
+    #[cfg(target_os="linux")]
+    pub fn close_remaining_with_budget(mut self,budget:crate::LinuxStorageCloseBudget)->Self {
+        self.deadline=tighten_close_deadline(self.deadline,budget);self.advance();self
+    }
+    pub fn close_remaining(mut self) -> Self {
+        self.advance();
+        self
+    }
+
+    pub fn into_error_pair(mut self) -> (io::Error, Self) {
+        let first = self.error.take().expect("failed ledger first error");
+        let later = std::mem::take(&mut self.later_errors);
+        let chain = io::Error::new(
+            first.kind(),
+            crate::protected_artifact_unix::UnixIoErrorChain {
+                first,
+                later,
+                actual_closed_descriptors: self.actual_closed_descriptors,
+                uncertain_close_attempts: self.uncertain_close_attempts,
+                retained_parent_scopes: usize::from(self.has_retained_originals()),
+            },
+        );
+        let (reported, retained) = crate::protected_artifact_unix::share_io_error(chain);
+        self.error = Some(retained);
+        (reported, self)
+    }
+    pub fn retain_and_report(self) -> io::Error {
+        let (reported, retained) = self.into_error_pair();
+        let _ = Box::leak(Box::new(retained));
+        reported
+    }
+}
+
+impl Drop for UnixSqliteLedgerCloseFailure {
+    fn drop(&mut self) {
+        if self.has_retained_originals() {
+            // Losing the terminal must not release parents beneath a refused
+            // SQLite child or unregister a still-live callback table.
+            let _ = Box::leak(Box::new(self.original.take()));
         }
     }
 }
@@ -567,6 +844,20 @@ impl UnixSqliteLedger {
         read_only: bool,
         transport_roots: Option<UnixTransportAttemptRoots>,
     ) -> io::Result<Self> {
+        Self::open_kind_staged(kind,path,max_bytes,fresh,read_only,transport_roots,&mut LedgerAcquiring::new())
+    }
+
+    pub fn open_storage_traffic_retaining(path:&Path,max_bytes:u64,fresh:bool)
+        ->Result<Self,UnixSqliteLedgerOpenFailure>{
+        let mut acquired=LedgerAcquiring::new();
+        match Self::open_kind_staged(LedgerKind::StorageTraffic,path,max_bytes,fresh,false,None,&mut acquired){
+            Ok(ledger)=>Ok(ledger),Err(first)=>Err(UnixSqliteLedgerOpenFailure{deadline:None,first:Some(first),later:Vec::new(),acquired,
+                actual_closed_descriptors:0,uncertain_close_attempts:0})
+        }
+    }
+
+    fn open_kind_staged(kind:LedgerKind,path:&Path,max_bytes:u64,fresh:bool,read_only:bool,
+        transport_roots:Option<UnixTransportAttemptRoots>,acquired:&mut LedgerAcquiring)->io::Result<Self>{
         let file_name = kind.basename();
         if matches!(kind, LedgerKind::TransportAttempt) != transport_roots.is_some() {
             return Err(refused(
@@ -592,35 +883,24 @@ impl UnixSqliteLedger {
             .parent()
             .ok_or_else(|| refused("Unix ledger parent absent"))?;
         // SAFETY: terminated root and flags that never follow a symlink.
-        let root = descriptor(unsafe {
-            libc::open(
-                c"/".as_ptr(),
-                libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-            )
-        })?;
-        let mut directories = vec![HeldDirectory {
-            key: identity(&root)?,
-            file: root,
-            component: None,
-        }];
+        acquired.pending=Some(descriptor(unsafe {
+            libc::open(c"/".as_ptr(),libc::O_RDONLY|libc::O_CLOEXEC|libc::O_DIRECTORY|libc::O_NOFOLLOW)
+        })?);
+        let key=identity(acquired.pending.as_ref().expect("actual acquired root"))?;
+        acquired.directories.push(HeldDirectory{key,file:acquired.pending.take().expect("same root"),component:None});
+        let directories=&mut acquired.directories;
         for part in parent.components() {
             match part {
                 Component::RootDir => {}
                 Component::Normal(part) => {
                     let name = component(part.as_bytes())?;
                     // SAFETY: retained real parent and terminated bounded child name.
-                    let file = descriptor(unsafe {
-                        libc::openat(
-                            directories.last().expect("parent").file.as_raw_fd(),
-                            name.as_ptr(),
-                            libc::O_RDONLY | libc::O_CLOEXEC | libc::O_DIRECTORY | libc::O_NOFOLLOW,
-                        )
-                    })?;
-                    directories.push(HeldDirectory {
-                        key: identity(&file)?,
-                        file,
-                        component: Some(name),
-                    });
+                    acquired.pending=Some(descriptor(unsafe {
+                        libc::openat(directories.last().expect("parent").file.as_raw_fd(),name.as_ptr(),
+                            libc::O_RDONLY|libc::O_CLOEXEC|libc::O_DIRECTORY|libc::O_NOFOLLOW)
+                    })?);
+                    let key=identity(acquired.pending.as_ref().expect("actual acquired directory"))?;
+                    directories.push(HeldDirectory{key,file:acquired.pending.take().expect("same directory"),component:Some(name)});
                 }
                 _ => return Err(refused("unsafe Unix ledger ancestor component")),
             }
@@ -660,9 +940,9 @@ impl UnixSqliteLedger {
             path_name(b"-wal")?,
             path_name(b"-journal")?,
         ];
-        let mut state = State {
+        acquired.state=Some(State {
             kind,
-            directories,
+            directories:std::mem::take(directories),
             files: [None, None, None],
             main_path: path.to_path_buf(),
             names,
@@ -673,7 +953,8 @@ impl UnixSqliteLedger {
             process: std::process::id(),
             poisoned: AtomicBool::new(false),
             transport_roots,
-        };
+        });
+        let state=acquired.state.as_mut().expect("same acquiring native state");
         let shm = component(format!("{file_name}-shm").as_bytes())?;
         if state.observe(&shm)?.is_some() {
             return Err(refused("Unix ledger SHM is not supported"));
@@ -736,15 +1017,10 @@ impl UnixSqliteLedger {
                 flags |= libc::O_CREAT | libc::O_EXCL;
             }
             // SAFETY: retained directory and exact component; owner-only mode for O_CREAT.
-            let file = descriptor(unsafe {
-                libc::openat(
-                    state.parent().as_raw_fd(),
-                    state.names[class].as_ptr(),
-                    flags,
-                    0o600 as libc::mode_t,
-                )
-            })?;
-            let key = identity(&file)?;
+            acquired.pending=Some(descriptor(unsafe {
+                libc::openat(state.parent().as_raw_fd(),state.names[class].as_ptr(),flags,0o600 as libc::mode_t)
+            })?);
+            let key=identity(acquired.pending.as_ref().expect("actual acquired ledger file"))?;
             if key.device != state.directories.last().expect("parent").key.device {
                 return Err(refused(
                     "Unix ledger file crossed its retained parent filesystem",
@@ -759,6 +1035,8 @@ impl UnixSqliteLedger {
                     ));
                 }
             }
+            state.files[class]=Some(HeldFile{file:acquired.pending.take().expect("same ledger file"),key});
+            let file=&state.files[class].as_ref().expect("actual acquired file before flock").file;
             if class == 0 {
                 let operation = if read_only {
                     libc::LOCK_SH
@@ -781,14 +1059,14 @@ impl UnixSqliteLedger {
                     std::thread::sleep(Duration::from_millis(10));
                 }
             }
-            state.files[class] = Some(HeldFile { file, key });
         }
         state.verify()?;
         if !read_only {
             state.file(0)?.file.sync_all()?;
             state.parent().sync_all()?;
         }
-        let state = Arc::new(state);
+        acquired.shared=Some(Arc::new(acquired.state.take().expect("same verified state")));
+        let state=acquired.shared.as_ref().expect("same original state");
         let sequence = NEXT_VFS
             .fetch_update(Ordering::AcqRel, Ordering::Acquire, |current| {
                 if current == 0 {
@@ -806,7 +1084,7 @@ impl UnixSqliteLedger {
         .map_err(|_| refused("Unix ledger VFS name"))?;
         let mut registration = callbacks::registration();
         registration.zName = name.as_ptr();
-        registration.pAppData = Arc::as_ptr(&state).cast_mut().cast();
+        registration.pAppData = Arc::as_ptr(state).cast_mut().cast();
         // SAFETY: boxed table/name/state stay alive until unregister after connection close.
         if unsafe { ffi::sqlite3_vfs_register(&mut *registration, 0) } != ffi::SQLITE_OK {
             return Err(refused("Unix ledger VFS registration refused"));
@@ -814,8 +1092,9 @@ impl UnixSqliteLedger {
         Ok(Self {
             registration,
             name,
-            state,
+            state:acquired.shared.take().expect("same registered native state"),
             registered: true,
+            close_uncertain: false,
         })
     }
 
@@ -862,65 +1141,115 @@ impl UnixSqliteLedger {
         })
     }
 
-    fn close_original_descriptors(mut self) -> io::Result<UnixSqliteLedgerClosed> {
-        let original = self.descriptor_inventory();
-        let mut failure = original
-            .as_ref()
-            .err()
-            .map(|error| io::Error::new(error.kind(), error.to_string()));
+    fn close_original_descriptors_step(&mut self) -> (bool, Vec<io::Error>, usize, usize) {
+        self.close_original_descriptors_step_before(None)
+    }
+    fn close_original_descriptors_step_before(&mut self,deadline:Option<std::time::Instant>)->(bool,Vec<io::Error>,usize,usize) {
+        let mut errors = Vec::new();
+        if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,0,0);}
+        if self.close_uncertain {
+            return (false, errors, 0, 0);
+        }
         if Arc::strong_count(&self.state) != 1 {
-            return Err(failure.unwrap_or_else(|| {
-                refused("actual Unix ledger SQLite contexts remain active at descriptor close")
-            }));
+            errors.push(refused(
+                "actual Unix ledger SQLite contexts remain active at descriptor close",
+            ));
+            return (false, errors, 0, 0);
         }
-        // SAFETY: actual SQLite close completed and this owns the registration.
-        if unsafe { ffi::sqlite3_vfs_unregister(&mut *self.registration) } != ffi::SQLITE_OK {
-            return Err(
-                failure.unwrap_or_else(|| refused("actual Unix ledger VFS unregister failed"))
-            );
+        if self.registered {
+            // SAFETY: the same SQLite connection closed successfully and no
+            // xOpen context remains. A failed unregister keeps the table alive.
+            if unsafe { ffi::sqlite3_vfs_unregister(&mut *self.registration) } != ffi::SQLITE_OK {
+                errors.push(refused("actual Unix ledger VFS unregister failed"));
+                return (false, errors, 0, 0);
+            }
+            self.registered = false;
         }
-        self.registered = false;
+        let mut closed = 0;
+        let mut uncertain = 0;
         let state = Arc::get_mut(&mut self.state).expect("verified unique ledger state");
-        if let Some(main) = &state.files[0] {
-            // The duplicate main in the traffic ledger shares this description,
-            // so actual unlock must precede every descriptor close.
-            if unsafe { libc::flock(main.file.as_raw_fd(), libc::LOCK_UN) } != 0 {
-                failure.get_or_insert_with(io::Error::last_os_error);
+        // The duplicate main keeps the cooperative flock through ledger close.
+        // Only consuming the last original description releases that lock.
+        fn close_one(
+            file: File,
+            errors: &mut Vec<io::Error>,
+            closed: &mut usize,
+            uncertain: &mut usize,
+        ) {
+            match close_descriptor(file) {
+                Ok(()) => *closed += 1,
+                Err(error) => {
+                    *uncertain += 1;
+                    errors.push(error);
+                }
             }
         }
         for held in &mut state.files {
-            if let Some(held) = held.take() {
+            if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,closed,uncertain);}
+            if let Some(original) = held.as_ref() {
                 if !state.read_only {
-                    if let Err(error) = held.file.sync_all() {
-                        failure.get_or_insert(error);
+                    if let Err(error) = original.file.sync_all() {errors.push(error);}
+                }
+            }
+            if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,closed,uncertain);}
+            if let Some(held)=held.take(){close_one(held.file,&mut errors,&mut closed,&mut uncertain);}
+            if uncertain!=0{self.close_uncertain=true;return (false,errors,closed,uncertain);}
+        }
+        if uncertain != 0 {
+            self.close_uncertain = true;
+            return (false, errors, closed, uncertain);
+        }
+        while !state.directories.is_empty() {
+            if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,closed,uncertain);}
+            let directory=state.directories.pop().expect("same retained directory");
+            close_one(directory.file, &mut errors, &mut closed, &mut uncertain);
+            if uncertain != 0 {
+                self.close_uncertain = true;
+                return (false, errors, closed, uncertain);
+            }
+        }
+        if let Some(roots) = state.transport_roots.as_mut() {
+            for directories in [&mut roots.control, &mut roots.data] {
+                while !directories.is_empty() {
+                    if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,closed,uncertain);}
+                    let directory=directories.pop().expect("same retained transport directory");
+                    close_one(directory.file, &mut errors, &mut closed, &mut uncertain);
+                    if uncertain != 0 {
+                        self.close_uncertain = true;
+                        return (false, errors, closed, uncertain);
                     }
                 }
-                if let Err(error) = close_descriptor(held.file) {
-                    failure.get_or_insert(error);
-                }
             }
         }
-        for directory in state.directories.drain(..).rev() {
-            if let Err(error) = close_descriptor(directory.file) {
-                failure.get_or_insert(error);
-            }
-        }
-        if let Some(mut roots) = state.transport_roots.take() {
-            for directory in roots
-                .control
-                .drain(..)
-                .rev()
-                .chain(roots.data.drain(..).rev())
-            {
-                if let Err(error) = close_descriptor(directory.file) {
-                    failure.get_or_insert(error);
-                }
-            }
-        }
-        match (failure, original) {
-            (None, Ok(original)) => Ok(UnixSqliteLedgerClosed { original }),
-            (Some(error), _) | (None, Err(error)) => Err(error),
-        }
+        state.transport_roots = None;
+        (true, errors, closed, uncertain)
+    }
+
+    pub fn open_connection_retaining(self) -> Result<UnixSqliteLedgerConnection, UnixSqliteLedgerCloseFailure> {
+        let mut state = UnixSqliteLedgerCloseFailure {
+            deadline:None,error: None, later_errors: Vec::new(), actual_closed_descriptors: 0,
+            uncertain_close_attempts: 0,
+            original: Some(LedgerCloseOriginal { connection: None, vfs: Some(self), observation: None, observed: false }),
+        };
+        let opened = (|| -> rusqlite::Result<()> {
+            let original = state.original.as_mut().expect("same acquiring ledger");
+            let vfs = original.vfs.as_ref().expect("same original VFS");
+            // This retaining entry is deliberately for writable Storage acquisition.
+            if vfs.state.read_only { return Err(rusqlite::Error::InvalidQuery); }
+            original.connection = Some(Connection::open_with_flags_and_vfs(
+                &vfs.state.main_path, OpenFlags::SQLITE_OPEN_NO_MUTEX | OpenFlags::SQLITE_OPEN_READ_WRITE,
+                vfs.name.to_str().expect("ASCII VFS"))?);
+            let connection = original.connection.as_ref().expect("same opened connection");
+            connection.pragma_update(None, "locking_mode", "EXCLUSIVE")?;
+            connection.set_limit(rusqlite::limits::Limit::SQLITE_LIMIT_ATTACHED, 0)?;
+            Ok(())
+        })();
+        if let Err(error) = opened { state.note(io::Error::other(error)); return Err(state); }
+        let mut original = state.original.take().expect("configured original ledger");
+        Ok(UnixSqliteLedgerConnection {
+            connection: original.connection.take().expect("same connection"),
+            vfs: original.vfs.take().expect("same VFS"),
+        })
     }
 
     pub fn open_connection(self) -> rusqlite::Result<UnixSqliteLedgerConnection> {

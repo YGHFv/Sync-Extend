@@ -1,13 +1,13 @@
 // Every actual and reference SQL execution uses the same trusted build bytes.
 include!(concat!(env!("OUT_DIR"), "/journal_sql_macros.rs"));
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use std::{path::Path, time::Duration};
 use sync_extend_core_model::*;
 
 const MAX_OPERATION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_OPS: u64 = 10_000;
-const SCHEMA_VERSION: u32 = 76;
+const SCHEMA_VERSION: u32 = 77;
 
 #[derive(Debug, thiserror::Error)]
 pub enum JournalError {
@@ -72,6 +72,8 @@ pub enum JournalError {
 pub type Result<T> = std::result::Result<T, JournalError>;
 
 mod unix_recovered_retention;
+mod native_history_retirement;
+pub use native_history_retirement::OriginalUnixMaintenanceBoundary;
 
 #[cfg(any(windows, target_os = "linux"))]
 #[allow(unsafe_code)]
@@ -81,16 +83,24 @@ mod raw_open;
 mod unix_schema076_exclusion;
 
 #[cfg(target_os = "linux")]
-pub use backup_image::{NativeHistoryPreparedProjectionEvidence, PreparedNativeHistoryProjectionImage};
+pub use backup_image::{
+    NativeHistoryPreparedProjectionEvidence, PreparedNativeHistoryProjectionImage,
+};
 #[cfg(windows)]
 mod fresh_native_wal;
 #[cfg(windows)]
-pub use fresh_native_wal::{FreshNativeWalConnection, FreshNativeWalOpenFailure, FreshNativeWalCloseFailure};
+pub use fresh_native_wal::{
+    FreshNativeWalCloseFailure, FreshNativeWalConnection, FreshNativeWalOpenFailure,
+};
 
 #[cfg(target_os = "linux")]
 mod unix_original_journal;
 #[cfg(target_os = "linux")]
-pub use unix_original_journal::{OriginalUnixJournalObservation, OriginalUnixPlannerCloseFailure, OriginalUnixRestoredJournal, OriginalUnixRestoredJournalFailure, PreparedOriginalUnixLocalCommit, OriginalUnixHistoryRetention, OriginalUnixRetainedMember, OriginalUnixRetentionBoundary};
+pub use unix_original_journal::{
+    OriginalUnixHistoryRetention, OriginalUnixJournalObservation, OriginalUnixPlannerCloseFailure,
+    OriginalUnixRestoredJournal, OriginalUnixRetainedMember, OriginalUnixRetentionBoundary,
+    OriginalUnixRestoredJournalFailure, PreparedOriginalUnixLocalCommit,
+};
 
 /// Pure-memory initialization accounting, not a writer or native certificate.
 #[cfg(target_os = "linux")]
@@ -256,27 +266,26 @@ pub use remote_publication::RemotePublicationProof;
 mod remote_replay;
 pub use remote_replay::{RemoteReplayDisposition, RemoteReplayReport};
 mod remote_rename;
+pub use remote_rename::{remote_rename_transaction, RemoteRenameReceipt, RemoteRenameStage};
 #[cfg(windows)]
 pub use remote_rename::{RemoteRenameObservation, RemoteRenameSource};
-pub use remote_rename::{RemoteRenameReceipt, RemoteRenameStage, remote_rename_transaction};
 mod remote_replace;
+pub use remote_replace::{remote_replace_transaction, RemoteReplaceReceipt, RemoteReplaceStage};
 #[cfg(windows)]
 pub use remote_replace::{
     RemoteReplaceCreation, RemoteReplaceFileView, RemoteReplaceObservation, RemoteReplaceReadiness,
     RemoteReplaceSource,
 };
-pub use remote_replace::{RemoteReplaceReceipt, RemoteReplaceStage, remote_replace_transaction};
 mod remote_delete;
+pub use remote_delete::{remote_delete_transaction, RemoteDeleteReceipt, RemoteDeleteStage};
 #[cfg(windows)]
 pub use remote_delete::{RemoteDeleteObservation, RemoteDeleteSource};
-pub use remote_delete::{RemoteDeleteReceipt, RemoteDeleteStage, remote_delete_transaction};
+mod storage_generation;
 mod storage_page_handoff;
 mod storage_policy;
-mod storage_generation;
 pub use storage_generation::{StorageDeploymentGeneration, STORAGE_DEPLOYMENT_GENERATION_KEY};
 mod storage_retirement;
 mod storage_retirement_unix;
-pub use storage_retirement_unix::UnixStorageRetirementAdmission;
 #[cfg(target_os = "linux")]
 pub use storage_retirement_unix::native::UnixStorageRetirementNativeTerminal;
 pub use storage_retirement_unix::native::{
@@ -285,18 +294,19 @@ pub use storage_retirement_unix::native::{
     UnixStorageRetirementNativeKind, UnixStorageRetirementNativePayloadSlot,
     UnixStorageRetirementNativeRelease, UnixStorageRetirementNativeState,
 };
+pub use storage_retirement_unix::UnixStorageRetirementAdmission;
 mod storage_snapshot_handoff;
-pub use storage_retirement::StorageRetirementAdmission;
 pub use storage_retirement::disposal::StorageRetirementDisposalReport;
 #[cfg(windows)]
 pub use storage_retirement::owner::StorageRetirementOwnerCreation;
 pub use storage_retirement::owner::StorageRetirementOwnerReceipt;
 pub use storage_retirement::payload::StorageRetirementPayloadReport;
 pub use storage_retirement::terminal::StorageRetirementTerminalReport;
+pub use storage_retirement::StorageRetirementAdmission;
 mod storage_traffic;
-pub use storage_traffic::StorageTrafficLedger;
+pub use storage_traffic::{StorageTrafficLedger, VerifiedStorageTrafficImage};
 #[cfg(target_os = "linux")]
-pub use storage_traffic::StorageTrafficLedgerClosed;
+pub use storage_traffic::{StorageTrafficLedgerCloseFailure, StorageTrafficLedgerClosed};
 mod storage_pull_attempt_budget;
 pub use storage_pull_attempt_budget::{
     StoragePullAttemptLedger, StoragePullAttemptPolicy, StoragePullAttemptStatus,
@@ -316,6 +326,15 @@ pub enum ReceiveOutcome {
     Pending,
     Received,
 }
+
+#[cfg(target_os = "linux")]
+mod linux_storage_close;
+#[cfg(target_os = "linux")]
+pub use linux_storage_close::{ClosedLinuxStorageJournal, LinuxStorageJournalCloseFailure};
+#[cfg(target_os = "linux")]
+mod linux_storage_open;
+#[cfg(target_os = "linux")]
+pub use linux_storage_open::LinuxStorageJournalOpenFailure;
 
 pub struct Journal {
     #[cfg(any(windows, target_os = "linux"))]
@@ -715,12 +734,16 @@ impl Journal {
         #[cfg(unix)]
         let mut exclusion = if path == Path::new(":memory:") {
             if unix_writer.is_some() || unix_worktree.is_some() {
-                return Err(JournalError::Invariant("memory Journal has no Unix pathname owners"));
+                return Err(JournalError::Invariant(
+                    "memory Journal has no Unix pathname owners",
+                ));
             }
             None
         } else {
             Some(unix_schema076_exclusion::Schema076Exclusion::pre_open(
-                path, unix_writer, unix_worktree,
+                path,
+                unix_writer,
+                unix_worktree,
             )?)
         };
         let mut flags =
@@ -759,7 +782,13 @@ impl Journal {
         budget: &sync_extend_platform_fs::LinuxMetadataBudget,
         max_storage_entries: usize,
     ) -> Result<Self> {
-        Self::open_with_linux_metadata_budget_and_owners(budget, max_storage_entries, None, None, None)
+        Self::open_with_linux_metadata_budget_and_owners(
+            budget,
+            max_storage_entries,
+            None,
+            None,
+            None,
+        )
     }
 
     /// The actual Unix Files accompany this held metadata opener as well as
@@ -772,7 +801,11 @@ impl Journal {
         worktree: Option<(&Path, Option<&std::fs::File>)>,
     ) -> Result<Self> {
         Self::open_with_linux_metadata_budget_and_owners(
-            budget, max_storage_entries, Some(writer), worktree, None,
+            budget,
+            max_storage_entries,
+            Some(writer),
+            worktree,
+            None,
         )
     }
 
@@ -789,45 +822,46 @@ impl Journal {
         // Exclude original owners before VFS registration, SQLite open, and
         // every configuring PRAGMA. The VFS retains its actual original IO.
         let mut exclusion = unix_schema076_exclusion::Schema076Exclusion::pre_open(
-            budget.database_path(), unix_writer, unix_worktree,
+            budget.database_path(),
+            unix_writer,
+            unix_worktree,
         )?;
-        let result = (|| {
-            let vfs = budget.register_vfs()?;
-            let connection = Connection::open_with_flags_and_vfs(
-                budget.database_path(),
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
-                    | rusqlite::OpenFlags::SQLITE_OPEN_FULL_MUTEX,
-                vfs.name(),
-            )?;
-            exclusion.complete_after_open(&connection)?;
-            connection.pragma_update(None, "temp_store", "MEMORY")?;
-            connection.pragma_update(None, "mmap_size", 0)?;
-            connection.pragma_update(None, "cache_size", -4096)?;
-            if budget.is_storage_only() {
-                // Without dirty-page spilling, each initialized page contributes
-                // at most one WAL frame per committed migration/identity transaction.
-                // Other existing Linux metadata roles keep their original options.
-                connection.pragma_update(None, "cache_spill", false)?;
-                connection.pragma_update(None, "auto_vacuum", 0)?;
-            }
-            vfs.verify()?;
-            let mut journal = Self::initialize_connection(
-                budget.database_path(),
-                max_storage_entries,
-                connection,
-                Some(vfs),
-            )?;
-            if let Some(original) = original_cas {
-                journal.original_linux_cas_coordination = Some(original);
-                journal
-                    .linux_storage_cas_coordination_key()?
-                    .ok_or(JournalError::Invariant(
-                        "original Linux CAS coordination binding absent",
-                    ))?;
-            }
-            Ok(journal)
-        })();
+        let result =
+            (|| {
+                let vfs = budget.register_vfs()?;
+                let connection = Connection::open_with_flags_and_vfs(
+                    budget.database_path(),
+                    rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_CREATE
+                        | rusqlite::OpenFlags::SQLITE_OPEN_FULL_MUTEX,
+                    vfs.name(),
+                )?;
+                exclusion.complete_after_open(&connection)?;
+                connection.pragma_update(None, "temp_store", "MEMORY")?;
+                connection.pragma_update(None, "mmap_size", 0)?;
+                connection.pragma_update(None, "cache_size", -4096)?;
+                if budget.is_storage_only() {
+                    // Without dirty-page spilling, each initialized page contributes
+                    // at most one WAL frame per committed migration/identity transaction.
+                    // Other existing Linux metadata roles keep their original options.
+                    connection.pragma_update(None, "cache_spill", false)?;
+                    connection.pragma_update(None, "auto_vacuum", 0)?;
+                }
+                vfs.verify()?;
+                let mut journal = Self::initialize_connection(
+                    budget.database_path(),
+                    max_storage_entries,
+                    connection,
+                    Some(vfs),
+                )?;
+                if let Some(original) = original_cas {
+                    journal.original_linux_cas_coordination = Some(original);
+                    journal.linux_storage_cas_coordination_key()?.ok_or(
+                        JournalError::Invariant("original Linux CAS coordination binding absent"),
+                    )?;
+                }
+                Ok(journal)
+            })();
         exclusion.finish(result)
     }
 
@@ -856,7 +890,11 @@ impl Journal {
             ));
         }
         Self::open_with_linux_metadata_budget_and_owners(
-            budget, max_storage_entries, None, None, Some(original),
+            budget,
+            max_storage_entries,
+            None,
+            None,
+            Some(original),
         )
     }
 
@@ -885,62 +923,20 @@ impl Journal {
         Ok(Some(original.original_key()?))
     }
 
-    /// Actual SQLite close and original loan FD closes for a v2 CAS callback
-    /// connection. A busy/failed close remains an error and grants no receipt.
+    /// Compatibility wrappers preserve failed actual originals. New owners
+    /// use the retaining forms to hold and retry the same terminal themselves.
     #[cfg(target_os = "linux")]
     pub fn close_linux_storage_cas_coordination(self) -> Result<()> {
-        let original = self.linux_storage_cas_coordination_key().and_then(|key| {
-            key.ok_or(JournalError::Invariant(
-                "original Linux CAS Journal binding required at close",
-            ))
-        });
-        let closed = self.close_linux_storage_owner_connection();
-        match (original, closed) {
-            (Ok(_), Ok(())) => Ok(()),
-            (Err(error), _) | (Ok(_), Err(error)) => Err(error),
-        }
+        self.close_linux_storage_cas_coordination_retaining()
+            .map(|_| ())
+            .map_err(LinuxStorageJournalCloseFailure::retain_and_report)
     }
 
-    /// Explicit close for an actual v1/v2 storage metadata connection. Its
-    /// full-FD VFS and every optional original coordination loan must end.
     #[cfg(target_os = "linux")]
     pub fn close_linux_storage_owner_connection(self) -> Result<()> {
-        let mut failure = self
-            .linux_metadata_receipt()
-            .and_then(|receipt| {
-                receipt.ok_or(JournalError::Invariant(
-                    "original full-FD Linux storage Journal required at close",
-                ))
-            })
-            .err();
-        let Self {
-            connection,
-            linux_metadata_vfs,
-            original_linux_cas_coordination,
-            ..
-        } = self;
-        if let Err((connection, error)) = connection.close() {
-            failure.get_or_insert(JournalError::from(error));
-            drop(connection);
-        }
-        match linux_metadata_vfs {
-            Some(vfs) => {
-                if let Err(error) = vfs.close_original() {
-                    failure.get_or_insert(error.into());
-                }
-            }
-            None => {
-                failure.get_or_insert(JournalError::Invariant(
-                    "original Linux CAS callback VFS absent at close",
-                ));
-            }
-        }
-        if let Some(original) = original_linux_cas_coordination {
-            if let Err(error) = original.close() {
-                failure.get_or_insert(error.into());
-            }
-        }
-        failure.map_or(Ok(()), Err)
+        self.close_linux_storage_owner_connection_retaining()
+            .map(|_| ())
+            .map_err(LinuxStorageJournalCloseFailure::retain_and_report)
     }
 
     #[cfg(target_os = "linux")]
@@ -962,8 +958,8 @@ impl Journal {
         max_storage_entries: usize,
     ) -> Result<StorageJournalBootstrapBudget> {
         use std::sync::{
-            Arc,
             atomic::{AtomicU64, Ordering},
+            Arc,
         };
         storage_policy::validate(max_storage_entries)?;
         if max_storage_entries < 3 {
@@ -1126,14 +1122,21 @@ impl Journal {
     }
 
     fn initialize_connection_inner(
-        path: &Path,
-        max_storage_entries: usize,
-        mut connection: Connection,
-        #[cfg(target_os = "linux")] linux_metadata_vfs: Option<
-            sync_extend_platform_fs::LinuxMetadataVfs,
-        >,
+        path: &Path, max_storage_entries: usize, connection: Connection,
+        #[cfg(target_os = "linux")] linux_metadata_vfs: Option<sync_extend_platform_fs::LinuxMetadataVfs>,
         #[cfg(target_os = "linux")] storage_bootstrap_memory: bool,
     ) -> Result<Self> {
+        Self::initialize_connection_in_place(path, max_storage_entries, &mut Some(connection),
+            #[cfg(target_os = "linux")] &mut linux_metadata_vfs.map(|vfs|vfs),
+            #[cfg(target_os = "linux")] storage_bootstrap_memory)
+    }
+
+    fn initialize_connection_in_place(
+        path: &Path, max_storage_entries: usize, connection_slot: &mut Option<Connection>,
+        #[cfg(target_os = "linux")] linux_metadata_vfs: &mut Option<sync_extend_platform_fs::LinuxMetadataVfs>,
+        #[cfg(target_os = "linux")] storage_bootstrap_memory: bool,
+    ) -> Result<Self> {
+        let connection = connection_slot.as_mut().expect("same acquired SQLite connection");
         backup_image::inspection_deadline::check()?;
         // Retain bounded bytecode and committed descriptive read proofs only
         // after the original identity and Linux VFS opening checks.
@@ -1161,23 +1164,28 @@ impl Journal {
         }
         if opening_version == 72 {
             connection.pragma_update(None, "foreign_keys", true)?;
-            backup_image::native_history_persistence::migrate_schema73(&mut connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+            backup_image::native_history_persistence::migrate_schema73(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
         }
         if matches!(opening_version, 72 | 73) {
             connection.pragma_update(None, "foreign_keys", true)?;
-            backup_image::native_history_persistence::migrate_schema74(&mut connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+            backup_image::native_history_persistence::migrate_schema74(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
         }
         if matches!(opening_version, 72 | 73 | 74) {
             connection.pragma_update(None, "foreign_keys", true)?;
-            backup_image::native_history_persistence::migrate_schema75(&mut connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+            backup_image::native_history_persistence::migrate_schema75(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
         }
         if matches!(opening_version, 72 | 73 | 74 | 75) {
             connection.pragma_update(None, "foreign_keys", true)?;
-            backup_image::native_history_persistence::migrate_schema76(&mut connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+            backup_image::native_history_persistence::migrate_schema76(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+        }
+        if matches!(opening_version, 72 | 73 | 74 | 75 | 76) {
+            connection.pragma_update(None, "foreign_keys", true)?;
+            backup_image::native_history_persistence::migrate_schema77(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
         }
         if opening_version == SCHEMA_VERSION {
             backup_image::validate_current_catalog(&connection)?;
@@ -1565,21 +1573,24 @@ impl Journal {
             tx.commit()?;
         }
         if version < 73 {
-            backup_image::native_history_persistence::migrate_schema73(&mut connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+            backup_image::native_history_persistence::migrate_schema73(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
         }
         if version < 74 {
-            backup_image::native_history_persistence::migrate_schema74(&mut connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+            backup_image::native_history_persistence::migrate_schema74(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
         }
         if version < 75 {
-            backup_image::native_history_persistence::migrate_schema75(&mut connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+            backup_image::native_history_persistence::migrate_schema75(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
         }
         if version < 76 {
-            backup_image::native_history_persistence::migrate_schema76(&mut connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut connection)?;
+            backup_image::native_history_persistence::migrate_schema76(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
         }
+        let latest_version:u32=connection.pragma_query_value(None,"user_version",|row|row.get(0))?;
+        if latest_version==76 { backup_image::native_history_persistence::migrate_schema77(&mut *connection)?; }
+
         backup_image::native_history_persistence::schema::validate(&connection)?;
         deletion_retention::validate_schema(&connection)?;
         let deletion_retention_archive = deletion_retention::archive::Gate::register(&connection)?;
@@ -1730,10 +1741,10 @@ impl Journal {
             std::fs::canonicalize(path)?
         };
         Ok(Self {
-            connection: connection.into(),
+            connection: connection_slot.take().expect("configured original connection").into(),
             webdav_native_read_charges: webdav_native::DavReadChargeCache::default(),
             #[cfg(target_os = "linux")]
-            linux_metadata_vfs,
+            linux_metadata_vfs: linux_metadata_vfs.take(),
             #[cfg(target_os = "linux")]
             original_linux_cas_coordination: None,
             original_local_history_issuer: std::sync::Arc::new(()),
@@ -1844,6 +1855,105 @@ impl Journal {
                 ("storage_role", "storage-v1"),
             ],
         )
+    }
+
+    /// Preflight the only Journal family currently supported by Storage restore.
+    /// This accepts exactly the three immutable identity rows; it never admits
+    /// arbitrary archived rows or serialized database replacement.
+    pub fn validate_fresh_storage_identity_rows(
+        rows: &[JournalStoredRow],
+        space: &SpaceId,
+        device: &DeviceId,
+    ) -> Result<()> {
+        let expected = [
+            ("space_id", space.as_str()),
+            ("device_id", device.as_str()),
+            ("storage_role", "storage-v1"),
+        ];
+        if rows.len() != expected.len() {
+            return Err(JournalError::Invariant(
+                "Storage restore supports only the three fresh identity rows",
+            ));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        for row in rows {
+            if row.table() != "local_state"
+                || row.primary_key().len() != 1
+                || row.columns().len() != 2
+            {
+                return Err(JournalError::Invariant(
+                    "Storage restore Journal family is unsupported",
+                ));
+            }
+            let key = row
+                .columns()
+                .iter()
+                .find(|column| column.name == "key")
+                .and_then(|column| match &column.value {
+                    JournalStorageColumnValue::Text(value) => Some(value.as_str()),
+                    _ => None,
+                })
+                .ok_or(JournalError::Invariant(
+                    "Storage restore Journal identity key differs",
+                ))?;
+            let value = row
+                .columns()
+                .iter()
+                .find(|column| column.name == "value")
+                .and_then(|column| match &column.value {
+                    JournalStorageColumnValue::Text(value) => Some(value.as_str()),
+                    _ => None,
+                })
+                .ok_or(JournalError::Invariant(
+                    "Storage restore Journal identity value differs",
+                ))?;
+            if row.columns().iter().any(|column| {
+                !matches!(column.name.as_str(), "key" | "value")
+            }) || row.primary_key()[0] != key
+                || !expected.contains(&(key, value))
+                || !seen.insert(key)
+            {
+                return Err(JournalError::Invariant(
+                    "Storage restore Journal identity projection differs",
+                ));
+            }
+        }
+        if seen.len() != expected.len() {
+            return Err(JournalError::Invariant(
+                "Storage restore Journal identity rows are incomplete",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Produce the exact identity through the normal fresh Journal INSERT
+    /// producer, then compare the complete audited rows including fingerprints.
+    /// The fresh Journal must be empty; any unsupported archive family is
+    /// rejected by `validate_fresh_storage_identity_rows` before writes.
+    pub fn restore_fresh_storage_identity_rows(
+        &mut self,
+        space: &SpaceId,
+        device: &DeviceId,
+        rows: &[JournalStoredRow],
+    ) -> Result<()> {
+        Self::validate_fresh_storage_identity_rows(rows, space, device)?;
+        let max = self.max_storage_entries;
+        let bounds = TreeRestoreInventoryLimits {
+            max_rows: max,
+            max_logical_bytes: (max as u64).saturating_mul(1024),
+        };
+        if !self.storage_inventory(space, max, bounds)?.rows().is_empty() {
+            return Err(JournalError::Invariant(
+                "Storage restore requires an empty fresh Journal",
+            ));
+        }
+        self.initialize_storage(space, device)?;
+        if self.storage_inventory(space, max, bounds)?.rows() != rows {
+            return Err(JournalError::Invariant(
+                "Storage restored Journal identity rows differ from archive",
+            ));
+        }
+        Ok(())
     }
 
     fn initialize_identity(&mut self, space: &SpaceId, identity: &[(&str, &str)]) -> Result<()> {
@@ -2396,7 +2506,7 @@ impl Journal {
                 WHERE c.transaction_id IS NULL
              UNION SELECT content_id FROM tree_restore_objects
              UNION SELECT content_id FROM tree_restore_original_objects
-             UNION SELECT content_id FROM native_history_hold_objects WHERE kind='cas_chunk' ORDER BY content_id",
+             ORDER BY content_id",
         )?;
         let ids: Vec<String> = statement
             .query_map([], |r| r.get(0))?
@@ -2405,6 +2515,7 @@ impl Journal {
             .into_iter()
             .map(|id| id.parse())
             .collect::<sync_extend_core_model::Result<std::collections::BTreeSet<ContentId>>>()?;
+        protected.extend(native_history_retirement::effective_chunk_lengths(&self.connection)?.into_keys());
         protected.extend(history_reservation::original_reserved_content(
             &self.connection,
         )?);
@@ -3266,6 +3377,11 @@ fn storage_metadata_budget_usage_using_dav_read(
     let (delete_rows, delete_bytes) = remote_delete::metadata_budget(connection)?;
     let (replace_rows, replace_bytes) = remote_replace::metadata_budget(connection)?;
     let (retention_rows, retention_bytes) = deletion_retention::metadata_budget(connection)?;
+    let maintenance_version:u32=connection.pragma_query_value(None,"user_version",|r|r.get(0))?;
+    let maintenance=if maintenance_version>=77 {storage_inventory::reader::preflight(connection,native_history_retirement::schema::TABLES,
+        sync_extend_core_model::limits::MAX_ENTRIES,sync_extend_core_model::limits::MAX_ENTRIES as u64*1024)?}else{Vec::new()};
+    let maintenance_rows=maintenance.iter().try_fold(0u64,|n,t|storage_inventory::reader::add(n,t.rows))?;
+    let maintenance_bytes=maintenance.iter().try_fold(0u64,|n,t|storage_inventory::reader::add(n,t.logical_bytes))?;
     let (conflict_rows, conflict_bytes) = conflict_resolution::metadata_budget(connection)?;
     let dav_tables = storage_inventory::reader::preflight(
         connection,
@@ -3330,6 +3446,7 @@ fn storage_metadata_budget_usage_using_dav_read(
             .and_then(|n| n.checked_add(delete_rows))
             .and_then(|n| n.checked_add(replace_rows))
             .and_then(|n| n.checked_add(retention_rows))
+            .and_then(|n|n.checked_add(maintenance_rows))
             .and_then(|n| n.checked_add(conflict_rows))
             .and_then(|n| n.checked_add(dav_rows))
             .and_then(|n| n.checked_add(original_history.rows))
@@ -3343,6 +3460,7 @@ fn storage_metadata_budget_usage_using_dav_read(
             .and_then(|n| n.checked_add(delete_bytes))
             .and_then(|n| n.checked_add(replace_bytes))
             .and_then(|n| n.checked_add(retention_bytes))
+            .and_then(|n|n.checked_add(maintenance_bytes))
             .and_then(|n| n.checked_add(conflict_bytes))
             .and_then(|n| n.checked_add(dav_bytes))
             .and_then(|n| n.checked_add(original_history.logical_bytes))
@@ -3420,29 +3538,31 @@ pub use mutation::{
 mod cleanup;
 pub use cleanup::{CleanupIntent, CleanupPlan, CleanupState};
 mod read_lease;
-pub use read_lease::{ReadLease, ReadLeaseIntent, ReadLeaseState, read_lease_expiry};
+pub use read_lease::{read_lease_expiry, ReadLease, ReadLeaseIntent, ReadLeaseState};
 mod snapshot_retention;
 pub use snapshot_retention::RetainedSnapshot;
 mod readonly_restore_preview;
 #[cfg(target_os = "linux")]
 pub use readonly_restore_preview::ReadOnlyRestorePreviewJournal;
 pub use readonly_restore_preview::{
-    ReadOnlyRestorePreviewSource, ReadOnlySnapshotPreviewLimits, ReadOnlySnapshotPreviewSource,
-    validate_preview_manifest,
+    validate_preview_manifest, ReadOnlyRestorePreviewSource, ReadOnlySnapshotPreviewLimits,
+    ReadOnlySnapshotPreviewSource,
 };
 mod snapshot_pruning;
 pub use snapshot_pruning::{SnapshotAudit, SnapshotPruning};
 mod gc_mark;
-pub use gc_mark::{GcCheck, GcMark, GcMarkAudit, GcObservation, GcState, gc_grace_until};
+pub use gc_mark::{gc_grace_until, GcCheck, GcMark, GcMarkAudit, GcObservation, GcState};
 mod gc_authorization;
 pub use gc_authorization::{
-    GcAuthorization, GcAuthorizationAudit, GcAuthorizationState, GcBoundary,
-    gc_authorization_expiry,
+    gc_authorization_expiry, GcAuthorization, GcAuthorizationAudit, GcAuthorizationState,
+    GcBoundary,
 };
 mod gc_execution;
 pub use gc_execution::{GcExecutionAudit, GcExecutionIntent, GcExecutionState};
 mod cas_access;
 pub use cas_access::CasAccessGuard;
+#[cfg(target_os = "linux")]
+pub use cas_access::{LinuxCasAccessCloseFailure, LinuxCasAccessCloseTracker};
 mod gc_quarantine;
 pub use gc_quarantine::{GcQuarantineAudit, GcQuarantineIntent, GcQuarantineState};
 mod gc_disposal;
@@ -3801,21 +3921,23 @@ mod archived_source_paths;
 mod archived_windows_path;
 mod backup_image;
 mod recovered_history_tables;
-#[cfg(windows)]
-pub use backup_image::CreatedJournalRestore;
-pub use backup_image::{
-    ArchivedReadLeaseHold, ImmutableNativeHistorySourceProof, JournalBackupImage,
-    NativeHistoryCasReference, NativeHistoryCatalogDefinition, NativeHistoryColumnKind,
-    NativeHistoryColumnSpec, NativeHistoryFamilyRegistry, NativeHistoryHoldSpec,
-    NativeHistoryProjectionPlan, NativeHistoryReferenceKind, NativeHistoryRootColumnMapping,
-    NativeHistoryRootMapping, NativeHistoryRowKey, NativeHistorySliceSpec,
-    NativeHistorySourceTable, NativeHistoryTableRule, NodeInspectionBounds, OriginalStorageControlBudget, PortableNodeImageScope,
-};
 pub use backup_image::native_history_persistence::{
+    StorageFreshWriterAdmissionRequest, StorageFreshWriter, StorageHistoryRestoreReceipt,
     NativeHistoryAuthorityObservation, NativeHistoryFreshWriter,
     NativeHistoryFreshWriterAdmissionRequest, NativeHistoryFreshWriterAuthorityObservation,
     NativeHistoryFreshWriterInspection, NativeHistoryFreshWriterState, NativeHistorySourceBinding,
     PersistedNativeHistorySource,
+};
+#[cfg(windows)]
+pub use backup_image::CreatedJournalRestore;
+pub use backup_image::{
+    StorageJournalCapture, ArchivedReadLeaseHold, ImmutableNativeHistorySourceProof, JournalBackupImage,
+    NativeHistoryCasReference, NativeHistoryCatalogDefinition, NativeHistoryColumnKind,
+    NativeHistoryColumnSpec, NativeHistoryFamilyRegistry, NativeHistoryHoldSpec,
+    NativeHistoryProjectionPlan, NativeHistoryReferenceKind, NativeHistoryRootColumnMapping,
+    NativeHistoryRootMapping, NativeHistoryRowKey, NativeHistorySliceSpec,
+    NativeHistorySourceTable, NativeHistoryTableRule, NodeInspectionBounds,
+    OriginalStorageControlBudget, PortableNodeImageScope,
 };
 pub use recovered_history_tables::{
     RecoveredArchiveTableSummaries, RecoveredHistoryTable, RecoveredHistoryTables,
@@ -3826,9 +3948,9 @@ pub use recovered_history_tables::{
 mod original_coordination;
 
 #[cfg(any(windows, target_os = "linux"))]
-mod original_observation_budget;
-#[cfg(any(windows, target_os = "linux"))]
 mod journal_connection_owner;
+#[cfg(any(windows, target_os = "linux"))]
+mod original_observation_budget;
 
 #[cfg(windows)]
 mod original_observation_terminal;
@@ -3932,7 +4054,8 @@ impl Journal {
             }
             backup_image::native_history_persistence::schema::validate(&connection)?;
             deletion_retention::validate_schema(&connection)?;
-            let deletion_retention_archive = deletion_retention::archive::Gate::register(&connection)?;
+            let deletion_retention_archive =
+                deletion_retention::archive::Gate::register(&connection)?;
             let deletion_retention_issuance = storage_retirement::gate::Gate::register(
                 &connection,
                 "sync_deletion_retention_issue",
@@ -4184,6 +4307,6 @@ mod recovered_retention;
 #[cfg(windows)]
 pub use original_write_transition::{RecoveredMetadataOutcome, RecoveredRetentionPlan};
 pub use recovered_retention::{
-    MAX_RECOVERED_PINS, RecoveredRetentionAudit, RecoveredRetentionMapping,
-    RecoveredRetentionRelease,
+    RecoveredRetentionAudit, RecoveredRetentionMapping, RecoveredRetentionRelease,
+    MAX_RECOVERED_PINS,
 };

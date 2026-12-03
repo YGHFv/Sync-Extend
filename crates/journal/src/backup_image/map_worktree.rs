@@ -42,8 +42,8 @@ impl JournalBackupImage {
         if self.schema_version() == crate::SCHEMA_VERSION {
             return Self::from_current_node_image(self.bytes().to_vec(), self.digest(), max_image_bytes, space, remaining_bounds()?);
         }
-        if !matches!(self.schema_version(), 74 | 75) || crate::SCHEMA_VERSION != 76 {
-            return Err(JournalError::Invariant("exact portable schema74/75 to76 transition"));
+        if !matches!(self.schema_version(), 74..=76) || crate::SCHEMA_VERSION != 77 {
+            return Err(JournalError::Invariant("exact portable schema74/75/76 to77 transition"));
         }
         let original_rows = self.with_portable_source_rows(space, remaining_bounds()?, |_, rows| Ok(rows.to_vec()))?;
         let mut memory = rusqlite::Connection::open_in_memory()?;
@@ -65,7 +65,10 @@ impl JournalBackupImage {
         if self.schema_version() == 74 {
             super::native_history_source_audit::migrate_schema75_before(&mut memory, deadline, bounds.max_vm_instructions)?;
         }
-        super::native_history_source_audit::migrate_schema76_before(&mut memory, deadline, bounds.max_vm_instructions)?;
+        if self.schema_version() <= 75 {
+            super::native_history_source_audit::migrate_schema76_before(&mut memory, deadline, bounds.max_vm_instructions)?;
+        }
+        super::native_history_source_audit::migrate_schema77_before(&mut memory, deadline, bounds.max_vm_instructions)?;
         // The migration clears its private meter only after its own cleanup.
         // Reapply readonly limits/hook before any sizing/serialization query.
         super::readonly::configure_inspection(&mut memory, remaining_bounds()?)?;

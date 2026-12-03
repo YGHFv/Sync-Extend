@@ -6,7 +6,7 @@ use rusqlite::{Connection, types::ValueRef};
 use sync_extend_core_model::{Manifest, Operation};
 mod creation;
 
-const CATALOG_VERSION: u32 = 76;
+const CATALOG_VERSION: u32 = 77;
 const PAGE: u64 = 4096;
 const FRAME: u64 = PAGE + 24;
 // SQLite's index minLocal, with usableSize=4096 and reserved byte count zero.

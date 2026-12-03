@@ -5,6 +5,10 @@ pub use application_budget::{
     SignedTransportAttemptPolicy, TransportAttemptPolicy, TransportAttemptStatus,
 };
 mod connection;
+#[cfg(target_os = "linux")]
+mod original_listener;
+#[cfg(target_os = "linux")]
+pub use original_listener::{ClosedOriginalListener, OriginalListener, OriginalListenerCloseFailure};
 mod observation;
 pub use observation::{
     latest_connection_observation, register_connection_observations, AuthenticatedConnectionSample,
@@ -93,6 +97,9 @@ pub enum TransportError {
     Protocol(&'static str),
     #[error("QUIC connection failed: {0}")]
     Connection(String),
+    #[cfg(target_os = "linux")]
+    #[error("original QUIC driver failed to join: {0}")]
+    OriginalDriverJoin(#[source] tokio::task::JoinError),
 }
 
 pub type Result<T> = std::result::Result<T, TransportError>;

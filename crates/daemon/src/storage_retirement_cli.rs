@@ -6,6 +6,39 @@ use sync_extend_reconcile::StorageNode;
 #[cfg(target_os = "linux")]
 #[derive(Subcommand)]
 pub enum LinuxOwnerAction {
+    /// Run the actual acquired ordinary owner on its acquiring thread. This does
+    /// not import a sealed installation or enable recovered Storage admission.
+    Run {
+        #[arg(long)]
+        forwarder: std::path::PathBuf,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1000000))]
+        max_sessions: u32,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        session_timeout_secs: u64,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        max_lifetime_secs: u64,
+        /// Cumulative bytes across actual stdout and stderr pipes.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1048576))]
+        max_output_bytes: u32,
+        /// Part of max-output-bytes reserved for actual terminal diagnostics.
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1048575))]
+        terminal_output_reserve_bytes: u32,
+    },
+    /// Stop the actual listener, export its retained Storage graph to a fresh private archive, then close it.
+    Capture {
+        #[arg(long)]
+        forwarder: std::path::PathBuf,
+        #[arg(long)]
+        output: std::path::PathBuf,
+        #[arg(long = "migration-limits", id = "migration_limits")]
+        limits: std::path::PathBuf,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
+        max_lifetime_secs: u64,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1048576))]
+        max_output_bytes: u32,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1048575))]
+        terminal_output_reserve_bytes: u32,
+    },
     /// Observe exact production bootstrap minima without opening a native owner.
     BootstrapBudget,
     /// Initialize a fresh empty metadata root with exactly three storage identity rows.
@@ -126,21 +159,28 @@ pub fn run_linux_owner_before_threads(
     action: &LinuxOwnerAction,
     owner_timeout_ms: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    // Exactly one invocation epoch, created before config/owner operations.
-    // Retry and rollback cannot replace this deadline with a fresh timeout.
-    let entry = std::time::Instant::now();
-    if !(1..=60_000).contains(&owner_timeout_ms) {
-        return Err("owner-timeout-ms must be in 1..=60000".into());
-    }
-    let parent = sync_extend_platform_fs::LinuxStorageCloseBudget::from_deadline(
-        entry + std::time::Duration::from_millis(owner_timeout_ms),
-        std::time::Duration::from_millis(40),
-    );
-    check_owner_invocation(parent)?;
+    let entered = std::time::Instant::now();
+    if !(1..=60_000).contains(&owner_timeout_ms) { return Err("owner-timeout-ms must be in 1..=60000".into()); }
     use std::sync::Arc;
     use sync_extend_reconcile::{read_linux_storage_owner_config_until, LinuxStorageOwner};
+    use super::storage::owner_acquire::RetainedPreServiceStorage;
+    if let LinuxOwnerAction::Run { forwarder, max_sessions, session_timeout_secs,
+        max_lifetime_secs, max_output_bytes, terminal_output_reserve_bytes } = action {
+        return run_acquired_linux_service(config_path, forwarder, *max_sessions,
+            *session_timeout_secs, *max_lifetime_secs, *max_output_bytes, *terminal_output_reserve_bytes, None);
+    }
+    if let LinuxOwnerAction::Capture { forwarder, output, limits, max_lifetime_secs, max_output_bytes, terminal_output_reserve_bytes } = action {
+        return run_acquired_linux_service(config_path, forwarder, 0, 1, *max_lifetime_secs,
+            *max_output_bytes, *terminal_output_reserve_bytes, Some((output.as_path(), limits.as_path())));
+    }
+    // The ordinary operator branch has one absolute command budget. Bootstrap,
+    // initialization, node loans and owner release never restart that clock.
+    let budget=sync_extend_platform_fs::LinuxStorageCloseBudget::from_deadline(
+        entered+std::time::Duration::from_millis(owner_timeout_ms),std::time::Duration::from_millis(40));
+    check_owner_invocation(budget)?;
     // Parse both complete typed inputs and IDs before owner/native acquisition.
     let parsed = match action {
+        LinuxOwnerAction::Run { .. } | LinuxOwnerAction::Capture { .. } => unreachable!("handled before ordinary owner inspection"),
         LinuxOwnerAction::BootstrapBudget => ParsedLinuxOwnerAction::BootstrapBudget,
         LinuxOwnerAction::Init => ParsedLinuxOwnerAction::Init,
         LinuxOwnerAction::Status => ParsedLinuxOwnerAction::Status,
@@ -150,10 +190,10 @@ pub fn run_linux_owner_before_threads(
             content_id,
         } => ParsedLinuxOwnerAction::Inspect(storage_id.parse()?, content_id.parse()?),
         LinuxOwnerAction::Admit { intent } => {
-            ParsedLinuxOwnerAction::Admit(Box::new(bounded_unix_input(intent, parent)?))
+            ParsedLinuxOwnerAction::Admit(Box::new(bounded_unix_input(intent,budget)?))
         }
         LinuxOwnerAction::Replay { request } => {
-            ParsedLinuxOwnerAction::Replay(Box::new(bounded_unix_input(request, parent)?))
+            ParsedLinuxOwnerAction::Replay(Box::new(bounded_unix_input(request,budget)?))
         }
         LinuxOwnerAction::History => ParsedLinuxOwnerAction::History,
         LinuxOwnerAction::NativeHistory => ParsedLinuxOwnerAction::NativeHistory,
@@ -162,7 +202,7 @@ pub fn run_linux_owner_before_threads(
             disposition,
             release,
         } => ParsedLinuxOwnerAction::Execute(
-            Box::new(bounded_unix_input(intent, parent)?),
+            Box::new(bounded_unix_input(intent,budget)?),
             match disposition {
                 LinuxRetirementDisposition::Delete => {
                     sync_extend_journal::UnixStorageRetirementNativeDisposition::Delete
@@ -178,13 +218,13 @@ pub fn run_linux_owner_before_threads(
         }
     };
     let initialize = matches!(&parsed, ParsedLinuxOwnerAction::Init);
-    let config = read_linux_storage_owner_config_until(config_path, parent)?;
+    let config = read_linux_storage_owner_config_until(config_path,budget)?;
     if matches!(&parsed, ParsedLinuxOwnerAction::BootstrapBudget) {
         config.storage.validate()?;
-        let budget = sync_extend_journal::Journal::storage_bootstrap_physical_budget(
+        let bootstrap = sync_extend_journal::JournalBackupImage::with_original_inspection_deadline(budget.deadline(),||sync_extend_journal::Journal::storage_bootstrap_physical_budget(
             &config.storage.space_id,
             config.storage.max_metadata_entries,
-        )?;
+        ))?;
         let configured: sync_extend_platform_fs::LinuxMetadataLimits =
             config.metadata_limits.into();
         let liabilities = sync_extend_platform_fs::LinuxMetadataLimits {
@@ -196,16 +236,16 @@ pub fn run_linux_owner_before_threads(
             sum.checked_add(value)
                 .ok_or("configured physical liability overflow")
         })?;
-        let within = configured.main >= budget.main_bytes_minimum
-            && configured.wal >= budget.wal_bytes_minimum
-            && configured.shm >= budget.shm_bytes_minimum
-            && configured.rollback_journal >= budget.rollback_journal_bytes_minimum
-            && configured.owner_record >= budget.owner_record_bytes_minimum
-            && configured.total_physical >= budget.total_physical_bytes_minimum
+        let within = configured.main >= bootstrap.main_bytes_minimum
+            && configured.wal >= bootstrap.wal_bytes_minimum
+            && configured.shm >= bootstrap.shm_bytes_minimum
+            && configured.rollback_journal >= bootstrap.rollback_journal_bytes_minimum
+            && configured.owner_record >= bootstrap.owner_record_bytes_minimum
+            && configured.total_physical >= bootstrap.total_physical_bytes_minimum
             && configured.total_physical >= configured_total;
-        check_owner_invocation(parent)?;
+        check_owner_invocation(budget)?;
         super::print(&serde_json::json!({
-            "exact_production_bootstrap_minima":budget,
+            "exact_production_bootstrap_minima":bootstrap,
             "explicit_configured_limits":config.metadata_limits,
             "configured_class_physical_liabilities":liabilities,
             "configured_total_physical_liability":configured_total,
@@ -248,27 +288,26 @@ pub fn run_linux_owner_before_threads(
         )?,
         _ => {}
     }
-    check_owner_invocation(parent)?;
-    let acquired = if initialize {
-        LinuxStorageOwner::prepare_new_retaining(config, parent)
+    let owner = if initialize {
+        LinuxStorageOwner::prepare_new_retaining(config,budget)
     } else {
-        LinuxStorageOwner::reopen_existing_retaining(config, parent)
+        LinuxStorageOwner::reopen_existing_retaining(config,budget)
+    }.map_err(|failure| failure.close_remaining_with_budget(budget))?;
+    let metadata_before_journal_open=match owner.bind_parent_close_budget(budget).and_then(|_|owner.observation()){
+        Ok(observation)=>observation.metadata,
+        Err(error)=>return Err(Box::new(RetainedPreServiceStorage::owner_refused(error.into(),owner,budget).close_remaining(budget))),
     };
-    let owner = Arc::new(match acquired {
-        Ok(owner) => owner,
-        Err(failure) => return Err(Box::new(failure.close_remaining_with_budget(parent))),
-    });
-    // Every observation/open failure flows through the terminal owner close.
-    let report = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
-        check_owner_invocation(parent)?;
-        let metadata_before_journal_open = owner.observation()?.metadata;
-        let opened = if initialize {
-            StorageNode::initialize_with_linux_storage_owner(storage_config.clone(), owner.clone())
-        } else {
-            StorageNode::open_with_linux_storage_owner(storage_config.clone(), owner.clone())
-        };
-        let node = opened?;
-        let report = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+    let owner=Arc::new(owner);
+    let opened = if initialize {
+        StorageNode::initialize_with_linux_storage_owner_retaining(storage_config.clone(), Arc::clone(&owner),budget)
+    } else {
+        StorageNode::open_with_linux_storage_owner_retaining(storage_config.clone(), Arc::clone(&owner),budget)
+    };
+    let node=match opened{
+        Ok(node)=>node,
+        Err(failure)=>return Err(Box::new(RetainedPreServiceStorage::node_refused(failure,owner,budget).close_remaining(budget))),
+    };
+    let report = sync_extend_journal::JournalBackupImage::with_original_inspection_deadline(budget.deadline(),|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
             let result = match &parsed {
                 ParsedLinuxOwnerAction::BootstrapBudget => {
                     unreachable!("handled before owner acquisition")
@@ -297,7 +336,10 @@ pub fn run_linux_owner_before_threads(
                         (Err(error), Ok(())) => return Err(error.into()),
                         (Ok(_), Err(error)) => return Err(error.into()),
                         (Err(error), Err(closed)) => {
-                            return Err(owner_cli_errors(error.into(), closed.into()))
+                            return Err(format!(
+                                "{error}; original inspection closure refused: {closed}"
+                            )
+                            .into())
                         }
                     }
                 }
@@ -327,7 +369,10 @@ pub fn run_linux_owner_before_threads(
                             }),
                             (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error.into()),
                             (Err(error), Err(closed)) => {
-                                return Err(owner_cli_errors(error.into(), closed.into()))
+                                return Err(format!(
+                            "{error}; independent original terminal release/close refused: {closed}"
+                        )
+                                .into())
                             }
                         }
                     } else {
@@ -341,7 +386,10 @@ pub fn run_linux_owner_before_threads(
                             }),
                             (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
                             (Err(error), Err(closed)) => {
-                                return Err(owner_cli_errors(error.into(), closed.into()))
+                                return Err(format!(
+                                    "{error}; original terminal witness closure refused: {closed}"
+                                )
+                                .into())
                             }
                         }
                     }
@@ -385,33 +433,14 @@ pub fn run_linux_owner_before_threads(
                 "cleanup_authority":false,
                 "pending_resume_authority":false,
             }))
-        })();
-        // Expiry refuses success/new commands, while actual child closure is
-        // still attempted before the enclosing owner/namespace terminal.
-        let report = report.and_then(|report| {
-            check_owner_invocation(parent)?;
-            Ok(report)
-        });
-        let closed = node.close_linux_storage_owner_loan();
-        match (report, closed) {
-            (Ok(report), Ok(())) => Ok(report),
-            (Err(error), Ok(())) => Err(error),
-            (Ok(_), Err(error)) => Err(error.into()),
-            (Err(error), Err(closed)) => Err(owner_cli_errors(error, closed.into())),
+    });
+    match RetainedPreServiceStorage::finish_operation(report,node,owner,budget) {
+        Ok((report,node_closed,closed)) => {
+            let value=serde_json::json!({"result":report,"closed":closed.observation()});
+            check_owner_invocation(budget).and_then(|_|super::print(&value)).map_err(|error|
+                Box::new(super::storage::owner_acquire::ClosedOwnerActionOutputFailure::new(error,node_closed,closed)) as Box<dyn std::error::Error>)
         }
-    })();
-    // Arc refusal returns the exact Arc in the typed failure graph. No map_err
-    // consumes a still-live owner merely to manufacture a string diagnostic.
-    let closed = LinuxStorageOwner::finish_shared_retaining(owner, parent);
-    match (report, closed) {
-        (Ok(report), Ok(closed)) => {
-            check_owner_invocation(parent)?;
-            super::print(&serde_json::json!({"result":report,"closed":closed}))?;
-            Ok(())
-        }
-        (Err(error), Ok(_)) => Err(error),
-        (Ok(_), Err(error)) => Err(Box::new(error)),
-        (Err(error), Err(closed)) => Err(owner_cli_errors(error, Box::new(closed))),
+        Err(failure)=>Err(Box::new(failure)),
     }
 }
 
@@ -429,35 +458,119 @@ fn check_owner_invocation(
     Ok(())
 }
 
-/// Both original error objects survive, including a retaining owner failure.
 #[cfg(target_os = "linux")]
-#[derive(Debug)]
-struct OwnerCliErrors {
-    first: Box<dyn std::error::Error>,
-    later: Box<dyn std::error::Error>,
-}
-#[cfg(target_os = "linux")]
-impl std::fmt::Display for OwnerCliErrors {
-    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            out,
-            "{}; later original failure: {}",
-            self.first, self.later
-        )
+fn run_acquired_linux_service(
+    config_path: &Path, forwarder_path: &Path, max_sessions: u32,
+    session_timeout_secs: u64, max_lifetime_secs: u64,
+    max_output_bytes: u32, terminal_output_reserve_bytes: u32,
+    capture: Option<(&Path, &Path)>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    use std::{sync::Arc, time::{Duration, Instant}};
+    use sync_extend_reconcile::{read_linux_storage_owner_config_until, LinuxStorageOwner};
+    use super::storage::owner_output::{BoundedStorageOutput, OutputFailure};
+    let born = Instant::now();
+    if (capture.is_none() && !(1..=1_000_000).contains(&max_sessions))
+        || !(1..=86_400).contains(&session_timeout_secs)
+        || !(1..=86_400).contains(&max_lifetime_secs) {
+        return Err("explicit bounded acquired Storage service limits required".into());
     }
-}
-#[cfg(target_os = "linux")]
-impl std::error::Error for OwnerCliErrors {
-    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(self.first.as_ref())
+    let budget = sync_extend_platform_fs::LinuxStorageCloseBudget::from_deadline(
+        born + Duration::from_secs(max_lifetime_secs), Duration::from_millis(100));
+    // Both real inherited pipes are validated/reopened before any native owner.
+    // Their independent descriptions never change shared inherited OFD flags.
+    let mut output = BoundedStorageOutput::acquire(budget,max_output_bytes,terminal_output_reserve_bytes)?;
+    let result = (|| -> Result<(),Box<dyn std::error::Error>> {
+        if let Err(error) = output.preflight() {
+            let diagnostic = output.preflight_refused(error.as_ref());
+            return Err(OutputFailure::append(error,diagnostic));
+        }
+        let capture = capture.map(|(path, limits)| super::storage_migration_cli::StorageMigrationLimits::load(limits,budget)
+            .map(|bounds| (path,bounds))).transpose()?;
+        let config = read_linux_storage_owner_config_until(config_path,budget)?;
+        config.validate(false)?;
+        let (forwarder_bytes, _) = super::storage_migration_cli::read_input_closed(forwarder_path,65_536,budget)?;
+        let forwarder: sync_extend_transport::PeerIdentity = serde_json::from_slice(&forwarder_bytes)?;
+        forwarder.validate()?;
+        sync_extend_transport::ApplicationBudget::require_unselected_ledger_absent(&config.storage.data_dir)?;
+        let storage = config.storage.clone();
+        let owner = LinuxStorageOwner::reopen_existing_retaining(config,budget)
+            .map_err(|failure|failure.close_remaining_with_budget(budget))?;
+        use super::storage::owner_acquire::RetainedPreServiceStorage;
+        // Bind the original absolute budget before any post-owner check or
+        // child acquisition. Even a binding refusal keeps this exact owner.
+        let prepared = owner.bind_parent_close_budget(budget).map_err(|error|->Box<dyn std::error::Error>{error.into()})
+            .and_then(|_|output.verify());
+        if let Err(error) = prepared {
+            let mut retained=RetainedPreServiceStorage::owner_refused(error,owner,budget).close_remaining(budget);
+            if let Err(error)=output.diagnostic_sync(&retained.report()){retained.note(error)}
+            return Err(Box::new(retained));
+        }
+        let owner = Arc::new(owner);
+        let node = match StorageNode::open_with_linux_storage_owner_retaining(storage.clone(), Arc::clone(&owner),budget) {
+            Ok(node) => node,
+            Err(failure) => {
+                let mut retained=RetainedPreServiceStorage::node_refused(failure,owner,budget).close_remaining(budget);
+                if let Err(error)=output.diagnostic_sync(&retained.report()){retained.note(error)}
+                return Err(Box::new(retained));
+            }
+        };
+        // The original same acquiring thread drives every output wait and
+        // exact driver/owner terminal. No blocking writer task is created.
+        let runtime = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
+            Ok(runtime) => runtime,
+            Err(error) => {
+                let mut retained=RetainedPreServiceStorage::runtime_refused(error,node,owner,budget).close_remaining(budget);
+                if let Err(error)=output.diagnostic_sync(&retained.report()){retained.note(error)}
+                return Err(Box::new(retained));
+            }
+        };
+        if let Some((path, bounds)) = capture {
+            let retained = super::storage::owner_runtime::RetainedStoppedStorageService::quiesce_for_capture(
+                runtime, node, owner, storage, forwarder, 0, 1, budget, bounds, &mut output)
+                .capture().write_archive(path, budget).report_capture(&mut output);
+            return retained.finish_capture(budget, &mut output).map_err(|retained| Box::new(retained) as Box<dyn std::error::Error>);
+        }
+        let result = runtime.block_on(super::storage::owner_runtime::run_acquired(
+            node, owner, storage, forwarder, max_sessions, session_timeout_secs, budget, &mut output));
+        match result {
+            Ok(closed) => {
+                let written = runtime.block_on(output.write(&closed.report(),true));
+                let result = match written {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        let diagnostic = runtime.block_on(output.diagnostic(&closed.output_failure_report(error.as_ref())));
+                        Err(closed.output_refused(OutputFailure::append(error,diagnostic)))
+                    }
+                };
+                runtime.shutdown_background(); result
+            }
+            Err(failure) => {
+                let mut retained = super::storage::owner_runtime::RetainedAcquiredStorageService::new(failure,runtime);
+                retained.report_bounded(&mut output);
+                Err(Box::new(retained))
+            }
+        }
+    })();
+    let output_closed = output.finish();
+    match result {
+        Ok(()) => output_closed,
+        Err(error) => {
+            // Keep the consuming retry type directly recoverable by downcast,
+            // including a later output-close error. Formatting never consumes it.
+            let error=match error.downcast::<super::storage::owner_acquire::RetainedPreServiceStorage>() {
+                Ok(mut retained)=>{if let Err(error)=output_closed{retained.note(error)}return Err(retained)},
+                Err(error)=>error,
+            };
+            let error = match error.downcast::<super::storage::owner_runtime::RetainedStoppedStorageService>() {
+                Ok(mut retained) => { if let Err(error) = output_closed { retained.note_output_failure(error); } return Err(retained); }
+                Err(error) => error,
+            };
+            match error.downcast::<super::storage::owner_runtime::RetainedAcquiredStorageService>() {
+                Ok(mut retained)=>{if let Err(error)=output_closed{retained.note_output_failure(error)}Err(retained)},
+                Err(error)=>Err(OutputFailure::append(error,output_closed)),
+            }
+        }
     }
-}
-#[cfg(target_os = "linux")]
-fn owner_cli_errors(
-    first: Box<dyn std::error::Error>,
-    later: Box<dyn std::error::Error>,
-) -> Box<dyn std::error::Error> {
-    Box::new(OwnerCliErrors { first, later })
 }
 
 #[derive(Subcommand)]

@@ -625,6 +625,7 @@ fn typed_families_inner(
         crate::recovered_retention::audit(connection)?;
         crate::unix_recovered_retention::audit(connection)?;
     }
+    crate::native_history_retirement::audit(connection)?;
     // This read adapter reuses the original Final/context/THAWED/progress
     // validators. Its public Journal wrapper retains its original behavior.
     crate::history_reservation::audit_source_native_terminals(connection, bounds.max_entries)
@@ -663,6 +664,7 @@ pub(crate) fn typed_local_state(
                 || name.starts_with(crate::recovered_retention::RETAIN)
                 || name.starts_with(crate::recovered_retention::RELEASE)
                 || name.starts_with(crate::unix_recovered_retention::RETAIN)
+                || name.starts_with(crate::unix_recovered_retention::CONTROL)
                 || name.starts_with(crate::unix_recovered_retention::RELEASE) => {}
             _ if name.starts_with("original.linux-native.") => {
                 let expected = [
@@ -842,6 +844,14 @@ fn local_anchor(
         }
         _ if name.starts_with(crate::unix_recovered_retention::RETAIN) => {
             (name.to_owned(), "reference_reservation")
+        }
+        _ if name.starts_with(crate::unix_recovered_retention::CONTROL) => {
+            let control: crate::unix_recovered_retention::UnixRecoveredRetentionControl =
+                serde_json::from_str(text(row, "value")?)?;
+            (
+                format!("{}{}", crate::unix_recovered_retention::RETAIN, control.retention_id),
+                "reference_reservation",
+            )
         }
         _ if name.starts_with(crate::unix_recovered_retention::RELEASE) => {
             let owner = name
@@ -1796,7 +1806,7 @@ fn nested_sources(
     for (digest, _) in headers {
         super::inspection_deadline::check()?;
         let digest = digest.parse::<ContentId>()?;
-        let stored = super::native_history_persistence::inspect_source(database, &digest)?;
+        let stored = super::native_history_persistence::inspect_source_shared(database, &digest)?;
         if space.is_some_and(|space| stored.space() != space) {
             return Err(invalid("native history nested source space"));
         }
@@ -1896,7 +1906,7 @@ fn nested_sources_readonly(
         super::inspection_deadline::check()?;
         budget.check_time()?;
         let digest = digest.parse::<ContentId>()?;
-        let stored = super::native_history_persistence::inspect_source(database, &digest)?;
+        let stored = super::native_history_persistence::inspect_source_shared(database, &digest)?;
         if space.is_some_and(|space| stored.space() != space) {
             return Err(invalid("native history nested source space"));
         }
@@ -2506,6 +2516,13 @@ pub(super) fn migrate_schema75(database: &mut Connection) -> Result<()> {
 
 /// Rebuild only the registered catalog; all source rows, holds and original
 /// cells retain the existing bounded atomic before/after comparison.
+pub(super) fn migrate_schema77(database:&mut Connection)->Result<()> {
+    migrate_registered_catalog(database,76,77,journal_sql!("migration-077.sql"),None)
+}
+pub(super) fn migrate_schema77_before(database:&mut Connection,deadline:std::time::Instant,max_vm_instructions:u64)->Result<()> {
+    if max_vm_instructions<1_000 || std::time::Instant::now()>=deadline {return Err(invalid("portable migration original budget exhausted"));}
+    migrate_registered_catalog(database,76,77,journal_sql!("migration-077.sql"),Some((deadline,max_vm_instructions)))
+}
 pub(super) fn migrate_schema76(database: &mut Connection) -> Result<()> {
     migrate_registered_catalog(database, 75, 76, journal_sql!("migration-076.sql"), None)
 }

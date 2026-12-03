@@ -45,6 +45,30 @@ impl Drop for WorkScope {
     }
 }
 impl OriginalStorageControlBudget {
+    /// Inspect existing enclosing work meters without issuing or replenishing
+    /// any allowance. Immutable projections execute no SQL progress callback,
+    /// so their fast path must still refuse an already exhausted outer meter.
+    pub fn check_enclosing() -> Result<()> {
+        check()?;
+        let now = Instant::now();
+        WORK.with(|stack| {
+            let mut refused = false;
+            for budget in stack.borrow().iter() {
+                if budget.exhausted.get() || budget.remaining.get() < 1_000
+                    || now >= budget.deadline
+                {
+                    budget.exhausted.set(true);
+                    refused = true;
+                }
+            }
+            if refused {
+                Err(JournalError::Invariant("original storage control work exhausted"))
+            } else {
+                Ok(())
+            }
+        })
+    }
+
     pub fn new(deadline: Instant, max_vm_instructions: u64) -> Result<Self> {
         if !(1_000..=100_000_000).contains(&max_vm_instructions) || Instant::now() >= deadline {
             return Err(JournalError::Invariant(

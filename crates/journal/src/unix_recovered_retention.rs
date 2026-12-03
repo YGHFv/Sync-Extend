@@ -5,7 +5,7 @@
 //! Actual original-generation/member verification belongs to the retained native
 //! producer. The Linux original-Journal child owns the native writer; this
 //! portable decoder never restores its session or member-close permissions.
-use crate::{JournalError, JournalStorageColumnValue, JournalStoredRow, Result};
+use crate::{JournalError, JournalStorageColumn, JournalStorageColumnValue, JournalStoredRow, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -39,11 +39,132 @@ pub(crate) struct UnixRecoveredRetentionControl {
     pub(crate) after_gc: BTreeSet<EntryId>,
     pub(crate) new_gc: BTreeSet<EntryId>,
     pub(crate) members: BTreeMap<ContentId, (NativeKey, NativeKey)>,
+    // This is a bounded row-value commitment witness, not native authority.
+    // It proves the exact insertion-only relationship to a closed frame's
+    // complete rows digest, including the unchanged noncontrol rows.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) before_fingerprints: Vec<ContentId>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) effect_positions: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) control_position: Option<u32>,
 }
 impl UnixRecoveredRetentionControl {
     pub(crate) fn digest(&self) -> Result<ContentId> {
         Ok(ContentId::hash(&serde_json::to_vec(self)?))
     }
+
+    pub(crate) fn effect_rows(&self, mapping: &UnixRecoveredRetentionMapping,
+        release: Option<&UnixRecoveredRetentionRelease>) -> Result<RetentionRows> {
+        if self.mapping != mapping.digest()? || self.retention_id != mapping.retention_id
+            || self.members.keys().ne(mapping.pins.keys())
+        { return Err(invalid()); }
+        let mut rows = RetentionRows::new();
+        let (name, value) = match self.action.as_str() {
+            "retain" if self.before_rows == mapping.before_rows && self.generation == mapping.generation && self.generation_record == mapping.generation_record =>
+                (format!("{RETAIN}{}", mapping.retention_id), serde_json::to_string(mapping)?),
+            "release" if self.new_gc.is_empty() => {
+                let release = release.ok_or_else(invalid)?;
+                if release.before_rows != self.before_rows || release.retention_id != self.retention_id
+                    || release.mapping != self.mapping || release.generation != self.generation
+                    || release.generation_record != self.generation_record || !(release.tag.ends_with(".v2") || release.tag.ends_with(".v3") || release.tag.ends_with(".successor.v1"))
+                { return Err(invalid()); }
+                (format!("{RELEASE}{}", mapping.retention_id), serde_json::to_string(release)?)
+            },
+            _ => return Err(invalid()),
+        };
+        let (key, columns) = state_row(name, value); rows.insert(key, columns);
+        for id in &self.new_gc {
+            rows.insert(("gc_invalidations".into(), vec![id.to_string()]),
+                vec![text("mark_id", id.to_string())]);
+        }
+        Ok(rows)
+    }
+
+    /// Reconstruct only the uniquely permitted inserted rows. Every old row
+    /// commitment remains in the same relative position. A forged counter,
+    /// endpoint, or noncontrol basis cannot replace this complete-row proof.
+    pub(crate) fn after_rows(&self, mapping: &UnixRecoveredRetentionMapping,
+        release: Option<&UnixRecoveredRetentionRelease>) -> Result<ContentId> {
+        if self.before_fingerprints.is_empty()
+            || self.before_fingerprints.len() > sync_extend_core_model::limits::MAX_ENTRIES
+            || fingerprints_digest(&self.before_fingerprints) != self.before_rows
+        { return Err(invalid()); }
+        let effects = row_commitments(&self.effect_rows(mapping, release)?)?;
+        if effects.len() != self.effect_positions.len() { return Err(invalid()); }
+        let mut fingerprints = self.before_fingerprints.clone();
+        let mut previous = None;
+        for ((_, fingerprint), position) in effects.into_iter().zip(&self.effect_positions) {
+            let position = *position as usize;
+            if previous.is_some_and(|old| position <= old) || position > fingerprints.len() {
+                return Err(invalid());
+            }
+            fingerprints.insert(position, fingerprint); previous = Some(position);
+        }
+        if fingerprints_digest(&fingerprints) != self.after_effect_rows { return Err(invalid()); }
+        let (key, columns) = state_row(format!("{CONTROL}{:04}", self.revision), serde_json::to_string(self)?);
+        let fingerprint = row_fingerprint(&key, &columns)?;
+        let position = self.control_position.ok_or_else(invalid)? as usize;
+        if position > fingerprints.len() { return Err(invalid()); }
+        fingerprints.insert(position, fingerprint);
+        Ok(fingerprints_digest(&fingerprints))
+    }
+}
+
+pub(crate) type RetentionRowKey = (String, Vec<String>);
+pub(crate) type RetentionRows = BTreeMap<RetentionRowKey, Vec<JournalStorageColumn>>;
+fn text(name: &str, value: String) -> JournalStorageColumn {
+    JournalStorageColumn { name: name.into(), value: JournalStorageColumnValue::Text(value) }
+}
+pub(crate) fn state_row(name: String, value: String) -> (RetentionRowKey, Vec<JournalStorageColumn>) {
+    (("local_state".into(), vec![name.clone()]), vec![text("key", name), text("value", value)])
+}
+pub(crate) fn row_fingerprint(key: &RetentionRowKey, columns: &[JournalStorageColumn]) -> Result<ContentId> {
+    crate::storage_inventory::reader::hash(&(
+        "sync-extend.actual-journal-row-values.v1", &key.0, &key.1, columns,
+    ))
+}
+pub(crate) fn fingerprints_digest(fingerprints: &[ContentId]) -> ContentId {
+    let mut hash = blake3::Hasher::new();
+    hash.update(b"sync-extend.actual-unix-session-complete-rows.v1");
+    hash.update(&(fingerprints.len() as u64).to_le_bytes());
+    for fingerprint in fingerprints { hash.update(fingerprint.as_str().as_bytes()); }
+    ContentId::from_hasher(&hash)
+}
+
+/// The same table order, declared primary-key types, column order, and row
+/// fingerprint spelling as the actual complete capacity reader. Numeric SQL
+/// keys are ordered numerically; text keys use SQLite's binary text order.
+pub(crate) fn row_commitments(rows: &RetentionRows) -> Result<Vec<(RetentionRowKey, ContentId)>> {
+    use crate::storage_inventory::reader::ColumnKind;
+    #[derive(Eq, PartialEq, Ord, PartialOrd)]
+    enum Key { Integer(u64), Text(String) }
+    let mut result = Vec::with_capacity(rows.len());
+    for spec in crate::storage_inventory::tables() {
+        let mut primary: Vec<_> = spec.columns.iter().filter(|column| column.primary_key != 0).collect();
+        primary.sort_by_key(|column| column.primary_key);
+        let mut table = Vec::new();
+        for (key, columns) in rows.iter().filter(|((table, _), _)| table == spec.name) {
+            crate::backup_image::inspection_deadline::check()?;
+            if key.1.len() != primary.len() || columns.len() != spec.columns.len()
+                || columns.iter().zip(spec.columns).any(|(actual, expected)| actual.name != expected.name)
+            { return Err(invalid()); }
+            let mut order = Vec::new();
+            for (value, column) in key.1.iter().zip(&primary) {
+                let actual = &columns.iter().find(|actual| actual.name == column.name).ok_or_else(invalid)?.value;
+                order.push(match (column.kind, actual) {
+                    (ColumnKind::Integer, JournalStorageColumnValue::Integer(number)) if value == &number.to_string() => Key::Integer(*number),
+                    (ColumnKind::Text(_) | ColumnKind::Utf8 { .. }, JournalStorageColumnValue::Text(text)) if value == text => Key::Text(text.clone()),
+                    _ => return Err(invalid()),
+                });
+            }
+            table.push((order, key.clone(), row_fingerprint(key, columns)?));
+        }
+        table.sort_by(|a, b| a.0.cmp(&b.0));
+        result.extend(table.into_iter().map(|(_, key, digest)| (key, digest)));
+    }
+    if result.len() != rows.len() { return Err(invalid()); }
+    Ok(result)
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -81,7 +202,12 @@ pub(crate) struct UnixRecoveredRetentionRelease {
     pub(crate) before_rows: ContentId,
     pub(crate) native_keys: [NativeKey; 7],
     pub(crate) released_at_ms: u64,
+    // v1/v2 canonical bytes omit this field. Only v3 describes transfer of
+    // actual member custody, never successful original descriptor closure.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub(crate) custody_transferred: bool,
 }
+fn is_false(value: &bool) -> bool { !*value }
 
 pub(crate) struct UnixRecoveredRetentionAudit {
     pub(crate) mapping: UnixRecoveredRetentionMapping,
@@ -158,7 +284,8 @@ impl UnixRecoveredRetentionRelease {
     pub(crate) fn validate(&self) -> Result<()> {
         keys(&self.native_keys)?;
         crate::sql_integer(self.released_at_ms)?;
-        if !matches!(self.tag.as_str(), "sync-extend.unix-recovered-retention-release.v1" | "sync-extend.unix-recovered-retention-release.v2" | "sync-extend.unix-recovered-retention-release.successor.v1")
+        if !matches!(self.tag.as_str(), "sync-extend.unix-recovered-retention-release.v1" | "sync-extend.unix-recovered-retention-release.v2" | "sync-extend.unix-recovered-retention-release.v3" | "sync-extend.unix-recovered-retention-release.successor.v1")
+            || self.custody_transferred != self.tag.ends_with(".v3")
             || self.generation >= 64
             || serde_json::to_vec(self)?.len() > MAX_RECORD_BYTES
         {
@@ -213,6 +340,10 @@ impl Records {
                 || control.before_gc.len() > sync_extend_core_model::limits::MAX_ENTRIES
                 || control.after_gc.len() > sync_extend_core_model::limits::MAX_ENTRIES
                 || control.new_gc.len() > sync_extend_core_model::limits::MAX_ENTRIES
+                || control.before_fingerprints.is_empty() != control.control_position.is_none()
+                || control.effect_positions.is_empty() != control.control_position.is_none()
+                || control.before_fingerprints.len() > sync_extend_core_model::limits::MAX_ENTRIES
+                || control.control_position.is_some() && control.effect_positions.len() != control.new_gc.len() + 1
                 || control.after_gc != control.before_gc.union(&control.new_gc).cloned().collect::<BTreeSet<_>>()
                 || !control.before_gc.is_disjoint(&control.new_gc)
                 || serde_json::to_string(&control)? != value
@@ -232,16 +363,18 @@ impl Records {
         let mut revision = 0;
         let mut retained = BTreeMap::new();
         let mut released = BTreeSet::new();
+        let mut previous_endpoint: Option<(u32, ContentId, Option<ContentId>)> = None;
         for control in self.controls.values() {
             revision += 1;
             let mapping = self.mappings.get(&control.retention_id).ok_or_else(invalid)?;
             if control.revision != revision || control.previous != previous
                 || control.mapping != mapping.digest()?
                 || control.members.keys().ne(mapping.pins.keys())
+                || control.control_position.is_none() && (previous_endpoint.as_ref().is_some_and(|(_, _, rows)| rows.is_some())
+                    || control.action == "release" && self.releases.get(&control.retention_id).is_some_and(|r| r.custody_transferred))
             { return Err(invalid()); }
             if control.action == "retain" {
-                if control.generation != mapping.generation || control.generation_record != mapping.generation_record
-                    || control.before_rows != mapping.before_rows
+                if control.generation != mapping.generation || control.generation_record != mapping.generation_record || control.before_rows != mapping.before_rows
                     || retained.insert(control.retention_id.clone(), control).is_some()
                 { return Err(invalid()); }
             } else if retained.get(&control.retention_id).is_none_or(|retained| retained.members != control.members)
@@ -249,6 +382,15 @@ impl Records {
                 || self.releases.get(&control.retention_id).is_none_or(|r| r.generation != control.generation || r.generation_record != control.generation_record || r.before_rows != control.before_rows)
                 || !control.new_gc.is_empty()
             { return Err(invalid()); }
+            let after = if control.control_position.is_some() {
+                Some(control.after_rows(mapping, self.releases.get(&control.retention_id))?)
+            } else { None };
+            if previous_endpoint.as_ref().is_some_and(|(generation, record, rows)| {
+                *generation > control.generation
+                    || *generation == control.generation
+                        && (record != &control.generation_record || rows.as_ref().is_some_and(|r| r != &control.before_rows))
+            }) { return Err(invalid()); }
+            previous_endpoint = Some((control.generation, control.generation_record.clone(), after));
             previous = Some(control.digest()?);
         }
         let mut result = Vec::new();
@@ -260,7 +402,7 @@ impl Records {
                 if release.mapping != mapping.digest()?
                     || release.tag.ends_with(".successor.v1") && !released.contains(&id)
                     || release.pins != mapping.pins_digest()?
-                    || if release.tag.ends_with(".v2") {
+                    || if release.tag.ends_with(".v2") || release.tag.ends_with(".v3") {
                         release.generation != mapping.generation
                             || release.generation_record != mapping.generation_record
                             || !released.contains(&id)
@@ -299,24 +441,37 @@ pub(crate) fn audit_source(connection: &Connection) -> Result<Vec<UnixRecoveredR
 }
 
 pub(crate) fn audit(connection: &Connection) -> Result<Vec<UnixRecoveredRetentionAudit>> {
+    // The maintenance decoder calls the typed core below while validating its
+    // records. Public consumers enter here, so retirement evidence is fully
+    // checked once without effective-hold -> retention -> effective recursion.
+    crate::native_history_retirement::audit(connection)?;
+    audit_for_maintenance(connection)
+}
+
+pub(crate) fn audit_for_maintenance(connection: &Connection) -> Result<Vec<UnixRecoveredRetentionAudit>> {
     let mut query = connection.prepare(
         "SELECT CASE WHEN length(CAST(key AS BLOB))<=256 THEN key ELSE '' END,
          CASE WHEN length(CAST(value AS BLOB))<=65536 THEN value ELSE '' END
          FROM main.local_state WHERE instr(key,?1)=1 ORDER BY key LIMIT 513",
     )?;
     let mut records = Records::default();
+    let mut baselines=BTreeMap::new();
     for row in query.query_map([PREFIX], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })? {
         let (key, value) = row?;
         records.insert(&key, &value)?;
+        if key.starts_with(CONTROL){
+            let control:UnixRecoveredRetentionControl=serde_json::from_str(&value)?;
+            if control.action=="retain"{baselines.insert(control.retention_id,control.before_fingerprints.into_iter().collect::<BTreeSet<_>>());}
+        }
     }
     let records = records.finish()?;
     if records.is_empty() {
         return Ok(records);
     }
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if version != 76 {
+    if !matches!(version,76|77) {
         return Err(invalid());
     }
     let view = crate::JournalReadView { connection, dav_read_charge_cache: None };
@@ -347,8 +502,27 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<UnixRecoveredRetentio
         if !root {
             return Err(invalid());
         }
-        // Typed source holds remain retained even after this live mapping has
-        // an exact release. Native-marker/whole-file digests are never CAS pins.
+        // Historical mappings remain unchanged. A later generation may omit
+        // only an object whose exact completed-disposal row already belonged
+        // to that mapping's complete before-row witness. The outer maintenance
+        // audit validates every such completion, retirement and native key.
+        let mut completed_before=BTreeSet::new();
+        if version==77 {
+            if let Some(baseline)=baselines.get(&mapping.retention_id){
+                let mut disposals=connection.prepare("SELECT retirement_hash,content_id,record_hash,CASE WHEN length(CAST(record_json AS BLOB))<=4096 THEN record_json ELSE '' END FROM main.unix_original_cas_disposals WHERE stage='complete' ORDER BY retirement_hash,content_id LIMIT 513")?;
+                for (index,value) in disposals.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?)))?.enumerate(){
+                    crate::backup_image::inspection_deadline::check()?;
+                    if index>=crate::native_history_retirement::MAX_STEPS{return Err(invalid());}
+                    let(retirement,content,hash,json)=value?;
+                    let disposal:crate::native_history_retirement::DisposalRecord=serde_json::from_str(&json)?;
+                    if disposal.stage!="complete" || disposal.retirement.as_str()!=retirement || disposal.content.as_str()!=content
+                        || disposal.digest()?.as_str()!=hash || serde_json::to_string(&disposal)?!=json{return Err(invalid());}
+                    let key=("unix_original_cas_disposals".into(),vec![retirement,content,"complete".into()]);
+                    let fingerprint=row_fingerprint(&key,&crate::native_history_retirement::disposal_columns(&disposal)?)?;
+                    if baseline.contains(&fingerprint){completed_before.insert(disposal.content);}
+                }
+            }
+        }
         let mut holds = connection.prepare(
             "SELECT content_id,min(length),max(length) FROM main.native_history_hold_objects
              WHERE source_digest=?1 AND kind='cas_chunk'
@@ -362,7 +536,7 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<UnixRecoveredRetentio
             count += 1;
             let id: ContentId = id.parse()?;
             if count > MAX_PINS || minimum != maximum || !(1..=MAX_CHUNK_BYTES).contains(&minimum)
-                || mapping.pins.get(&id) != Some(&minimum)
+                || mapping.pins.get(&id) != Some(&minimum) && !(mapping.pins.get(&id).is_none() && completed_before.contains(&id))
             {
                 return Err(invalid());
             }
@@ -402,7 +576,7 @@ impl crate::JournalBackupImage {
             }
         };
         let mut records = Records::default();
-        let mut result = BTreeMap::new();
+        let mut result = crate::native_history_retirement::required_chunk_lengths_from_audited_rows(rows,maximum)?;
         let mut visits = 0usize;
         let mut insert = |id: ContentId, length: u32| -> Result<()> {
             visits = visits.checked_add(1).filter(|n| *n <= maximum).ok_or_else(invalid)?;
@@ -420,17 +594,12 @@ impl crate::JournalBackupImage {
                 if key.starts_with(PREFIX) {
                     records.insert(&key, &text(row, "value")?)?;
                 }
-            } else if row.table() == "native_history_hold_objects" && text(row, "kind")? == "cas_chunk" {
-                let length = match row.columns().iter().find(|column| column.name == "length").map(|column| &column.value) {
-                    Some(JournalStorageColumnValue::Integer(value)) => u32::try_from(*value).map_err(|_| invalid())?,
-                    _ => return Err(invalid()),
-                };
-                insert(text(row, "content_id")?.parse()?, length)?;
             }
         }
         // Released top-level mappings still describe immutable historical
         // members; their typed lengths do not release any inert source hold.
         for record in records.finish()? {
+            if record.release.is_some(){continue;}
             for (id, length) in record.mapping.pins {
                 insert(id, length)?;
             }

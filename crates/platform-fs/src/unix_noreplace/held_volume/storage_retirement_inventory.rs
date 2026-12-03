@@ -1,6 +1,6 @@
 //! A typed metadata allowance for bounded retirement prefixes, never a creator.
 use super::{
-    directory_names, inventory_file_length, inventory_limit, key, name, open_directory_at, refuse,
+    inventory_file_length, inventory_limit, key, name, open_directory_at, refuse,
     same_image, same_slot, slot, validate_hex, Graph, LinuxStorageCasExpectedLayout,
     LinuxStorageCasInventory, LinuxStorageCasLimits, CHUNK_BYTES, MAX_ENTRIES,
 };
@@ -98,7 +98,8 @@ pub(super) fn require_only_durable_temporaries(
     limits: LinuxStorageCasLimits,
 ) -> io::Result<()> {
     bounded_inventory(graph, limits, Some(context))?;
-    for component in directory_names(&graph.temporary, limits.max_entries)? {
+    for component in super::directory_names_with_budget(&graph.temporary, limits.max_entries, graph.invocation_budget)? {
+        super::check_inventory_budget(graph.invocation_budget)?;
         if !context.prefixes.iter().any(|prefix| {
             !prefix.phase.released()
                 && (component == format!("retirement-{}.owner", prefix.activation_id)
@@ -271,6 +272,18 @@ pub(super) fn bounded_inventory(
     limits: LinuxStorageCasLimits,
     context: Option<&LinuxStorageRetirementInventoryContext>,
 ) -> io::Result<LinuxStorageCasInventory> {
+    bounded_inventory_with_budget(graph,limits,context,graph.invocation_budget)
+}
+pub(super) fn bounded_inventory_with_budget(
+    graph:&Graph,limits:LinuxStorageCasLimits,context:Option<&LinuxStorageRetirementInventoryContext>,
+    budget:Option<crate::LinuxStorageCloseBudget>,
+)->io::Result<LinuxStorageCasInventory> {
+    let budget = match (graph.invocation_budget, budget) {
+        (Some(original), Some(parent)) => Some(original.tighten(parent)),
+        (original @ Some(_), None) => original,
+        (None, parent) => parent,
+    };
+    super::check_inventory_budget(budget)?;
     limits.validate()?;
     graph.verify()?;
     if let Some(context) = context {
@@ -285,7 +298,8 @@ pub(super) fn bounded_inventory(
         temporary_bytes: 0,
     };
     let mut observed_shards = BTreeSet::new();
-    for shard in directory_names(&graph.objects, limits.max_entries)? {
+    for shard in super::directory_names_with_budget(&graph.objects, limits.max_entries,budget)? {
+        super::check_inventory_budget(budget)?;
         validate_hex(&shard, 2)?;
         let original = open_directory_at(&graph.objects, &name(&shard)?)?;
         same_image(&original, &graph.owner, true)?;
@@ -294,13 +308,14 @@ pub(super) fn bounded_inventory(
             .iter()
             .filter(|prefix| prefix.content.starts_with(&shard))
             .collect::<Vec<_>>();
-        let components = directory_names(&original, limits.max_entries)?;
+        let components = super::directory_names_with_budget(&original, limits.max_entries,budget)?;
         if components.is_empty() && known.is_empty() {
             return Err(refuse(
                 "unfinished unknown empty storage shard is preserved and refused",
             ));
         }
         for prefix in &known {
+            super::check_inventory_budget(budget)?;
             verify_prefix(graph, &original, prefix)?;
             // Unlink changes the named inventory before the original held
             // descriptor closes. Keep that physical liability until the
@@ -343,6 +358,7 @@ pub(super) fn bounded_inventory(
             }
         }
         for component in components {
+            super::check_inventory_budget(budget)?;
             validate_hex(&component, 64)?;
             if !component.starts_with(&shard) {
                 return Err(refuse("inside CAS payload differs from its exact shard"));
@@ -367,7 +383,8 @@ pub(super) fn bounded_inventory(
     {
         return Err(refuse("audited original retirement shard is absent"));
     }
-    for component in directory_names(&graph.temporary, limits.max_entries)? {
+    for component in super::directory_names_with_budget(&graph.temporary, limits.max_entries,budget)? {
+        super::check_inventory_budget(budget)?;
         let length = inventory_file_length(&graph.temporary, &name(&component)?, graph)?;
         let payload = prefixes
             .iter()
@@ -411,5 +428,6 @@ pub(super) fn bounded_inventory(
     if let Some(context) = context {
         context.verify_graph(graph)?;
     }
+    super::check_inventory_budget(budget)?;
     Ok(result)
 }

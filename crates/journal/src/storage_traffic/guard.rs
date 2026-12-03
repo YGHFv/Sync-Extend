@@ -271,7 +271,8 @@ pub(super) fn configure_limits(
             let Ok(mut budget) = observed.lock() else {
                 return true;
             };
-            if budget.1 < 1000 || budget.0.elapsed() >= QUERY_TIME {
+            let shared_refused = crate::backup_image::inspection_deadline::progress();
+            if budget.1 < 1000 || budget.0.elapsed() >= QUERY_TIME || shared_refused {
                 return true;
             }
             budget.1 -= 1000;
@@ -372,108 +373,124 @@ impl StorageTrafficLedger {
             JournalError::Invariant("storage traffic query progress budget poisoned")
         })? = (Instant::now(), instruction_limit(config)?);
         self.verify_native()?;
-        fn schema(connection: &Connection, maximum: usize) -> Result<Vec<SchemaRow>> {
-            let mut query = connection.prepare(
-                "SELECT
+        validate_read_policy(&self.connection, config, device, &|| {
+            self.require_work_remaining()
+        })
+    }
+
+    pub(super) fn bounded_row_counts(&self, config: &StorageNodeConfig) -> Result<usize> {
+        bounded_row_counts(&self.connection, config, &|| self.require_work_remaining())
+    }
+}
+
+pub(super) fn validate_read_policy(
+    connection: &Connection,
+    config: &StorageNodeConfig,
+    device: &DeviceId,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<usize> {
+    fn schema(connection: &Connection, maximum: usize) -> Result<Vec<SchemaRow>> {
+        let mut query = connection.prepare(
+            "SELECT
                  CASE WHEN length(CAST(type AS BLOB))<=64 THEN type ELSE '' END,
                  CASE WHEN length(CAST(name AS BLOB))<=256 THEN name ELSE '' END,
                  CASE WHEN length(CAST(tbl_name AS BLOB))<=256 THEN tbl_name ELSE '' END,
                  CASE WHEN length(CAST(sql AS BLOB))<=65536 THEN sql ELSE NULL END
                  FROM sqlite_schema ORDER BY type,name LIMIT ?1",
-            )?;
-            let rows = query.query_map([crate::sql_integer(maximum as u64)?], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<_>>()?)
-        }
-        let expected = Connection::open_in_memory()?;
-        expected.execute_batch(journal_sql!("storage-traffic-schema.sql"))?;
-        let expected_schema = schema(&expected, 65)?;
-        if expected_schema.is_empty()
-            || expected_schema.len() > 64
-            || schema(&self.connection, expected_schema.len() + 1)? != expected_schema
-            || self
-                .connection
-                .query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))?
-                != 1
-        {
-            return Err(JournalError::Invariant(
-                "storage traffic exact schema changed",
-            ));
-        }
-        let mut query = self.connection.prepare(
-            "SELECT
+        )?;
+        let rows = query.query_map([crate::sql_integer(maximum as u64)?], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+    let expected = Connection::open_in_memory()?;
+    expected.execute_batch(journal_sql!("storage-traffic-schema.sql"))?;
+    let expected_schema = schema(&expected, 65)?;
+    if expected_schema.is_empty()
+        || expected_schema.len() > 64
+        || schema(connection, expected_schema.len() + 1)? != expected_schema
+        || connection.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? != 1
+    {
+        return Err(JournalError::Invariant(
+            "storage traffic exact schema changed",
+        ));
+    }
+    let mut query = connection.prepare(
+        "SELECT
              CASE WHEN length(CAST(space AS BLOB))<=64 THEN space ELSE '' END,
              CASE WHEN length(CAST(device AS BLOB))<=64 THEN device ELSE '' END,
              CASE WHEN length(CAST(policy AS BLOB))<=64 THEN policy ELSE '' END,
              max_bytes,expires FROM owner LIMIT 2",
-        )?;
-        let owners = query
-            .query_map([], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    super::sql_nonnegative(row.get::<_, i64>(3)?, 3)?,
-                    super::sql_nonnegative(row.get::<_, i64>(4)?, 4)?,
-                ))
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        let expected = (
-            config.space_id.to_string(),
-            device.to_string(),
-            config.fingerprint()?.to_string(),
-            config.max_traffic_bytes,
-            config.expires_at_ms,
-        );
-        if owners.as_slice() != std::slice::from_ref(&expected) {
-            return Err(JournalError::Invariant(
-                "storage traffic policy/owner changed",
-            ));
-        }
-        let count = self.bounded_row_counts(config)?;
-        let metadata_bytes: u64 = self.connection.query_row(
-            "SELECT COALESCE(SUM(length(CAST(envelope AS BLOB))),0) FROM
+    )?;
+    let owners = query
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                super::sql_nonnegative(row.get::<_, i64>(3)?, 3)?,
+                super::sql_nonnegative(row.get::<_, i64>(4)?, 4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let expected = (
+        config.space_id.to_string(),
+        device.to_string(),
+        config.fingerprint()?.to_string(),
+        config.max_traffic_bytes,
+        config.expires_at_ms,
+    );
+    if owners.as_slice() != std::slice::from_ref(&expected) {
+        return Err(JournalError::Invariant(
+            "storage traffic policy/owner changed",
+        ));
+    }
+    let count = bounded_row_counts(connection, config, check)?;
+    let metadata_bytes: u64 = connection.query_row(
+        "SELECT COALESCE(SUM(length(CAST(envelope AS BLOB))),0) FROM
              (SELECT envelope FROM pages UNION ALL SELECT envelope FROM snapshots)",
-            [],
-            |row| super::sql_nonnegative(row.get::<_, i64>(0)?, 0),
-        )?;
-        if metadata_bytes > config.max_metadata_entries as u64 * 1024 {
-            return Err(JournalError::Invariant("storage aggregate metadata bounds"));
-        }
-        self.require_work_remaining()?;
-        Ok(count)
+        [],
+        |row| super::sql_nonnegative(row.get::<_, i64>(0)?, 0),
+    )?;
+    if metadata_bytes > config.max_metadata_entries as u64 * 1024 {
+        return Err(JournalError::Invariant("storage aggregate metadata bounds"));
     }
+    check()?;
+    Ok(count)
+}
 
-    pub(super) fn bounded_row_counts(&self, config: &StorageNodeConfig) -> Result<usize> {
-        let maximum = config
-            .max_metadata_entries
-            .checked_add(1)
+pub(super) fn bounded_row_counts(
+    connection: &Connection,
+    config: &StorageNodeConfig,
+    check: &dyn Fn() -> Result<()>,
+) -> Result<usize> {
+    let maximum = config
+        .max_metadata_entries
+        .checked_add(1)
+        .ok_or(JournalError::Invariant(
+            "storage traffic row bound overflow",
+        ))?;
+    let limit = crate::sql_integer(maximum as u64)?;
+    let mut total = 0usize;
+    for sql in [
+        "SELECT count(*) FROM (SELECT 1 FROM pages LIMIT ?1)",
+        "SELECT count(*) FROM (SELECT 1 FROM snapshots LIMIT ?1)",
+        "SELECT count(*) FROM (SELECT 1 FROM traffic LIMIT ?1)",
+    ] {
+        let count: u64 = connection.query_row(sql, [limit], |row| {
+            super::sql_nonnegative(row.get::<_, i64>(0)?, 0)
+        })?;
+        total = total
+            .checked_add(usize::try_from(count).map_err(|_| {
+                JournalError::Invariant("storage traffic retained row count overflow")
+            })?)
             .ok_or(JournalError::Invariant(
-                "storage traffic row bound overflow",
+                "storage traffic aggregate row count overflow",
             ))?;
-        let limit = crate::sql_integer(maximum as u64)?;
-        let mut total = 0usize;
-        for sql in [
-            "SELECT count(*) FROM (SELECT 1 FROM pages LIMIT ?1)",
-            "SELECT count(*) FROM (SELECT 1 FROM snapshots LIMIT ?1)",
-            "SELECT count(*) FROM (SELECT 1 FROM traffic LIMIT ?1)",
-        ] {
-            let count: u64 = self.connection.query_row(sql, [limit], |row| {
-                super::sql_nonnegative(row.get::<_, i64>(0)?, 0)
-            })?;
-            total = total
-                .checked_add(usize::try_from(count).map_err(|_| {
-                    JournalError::Invariant("storage traffic retained row count overflow")
-                })?)
-                .ok_or(JournalError::Invariant(
-                    "storage traffic aggregate row count overflow",
-                ))?;
-            if total > config.max_metadata_entries {
-                return Err(JournalError::Invariant("storage traffic bounds exceeded"));
-            }
+        if total > config.max_metadata_entries {
+            return Err(JournalError::Invariant("storage traffic bounds exceeded"));
         }
-        self.require_work_remaining()?;
-        Ok(total)
     }
+    check()?;
+    Ok(total)
 }

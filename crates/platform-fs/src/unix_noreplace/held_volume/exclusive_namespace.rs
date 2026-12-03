@@ -166,6 +166,15 @@ impl LinuxNamespaceCapability {
         Self::acquire_private_ext4_image_impl(image_path, mount_path, Some(expected_image), budget)
     }
 
+    pub fn acquire_storage_only_private_ext4_image_with_parent_budget(
+        image_path: &Path,
+        mount_path: &Path,
+        expected_image: UnixFileKey,
+        budget: LinuxStorageCloseBudget,
+    ) -> Result<Self, LinuxNamespaceAcquireFailure> {
+        Self::acquire_storage_only_private_ext4_image_retaining(image_path, mount_path, expected_image, budget)
+    }
+
     fn acquire_private_ext4_image_impl(
         image_path: &Path,
         mount_path: &Path,
@@ -173,6 +182,7 @@ impl LinuxNamespaceCapability {
         budget: LinuxStorageCloseBudget,
     ) -> Result<Self, LinuxNamespaceAcquireFailure> {
         let mut prefix = NamespacePrefix::new(mount_path.to_owned(), budget);
+        let mut stage = LinuxNamespaceAcquireStage::Preflight;
         let result = (|| -> io::Result<Self> {
             prefix.check_budget()?;
             if !image_path.is_absolute() || !mount_path.is_absolute() {
@@ -185,6 +195,7 @@ impl LinuxNamespaceCapability {
                     "dedicated single-thread privileged Linux owner required",
                 ));
             }
+            stage = LinuxNamespaceAcquireStage::ImageParent;
             let image_parent_path = image_path
                 .parent()
                 .ok_or_else(|| refusal("image parent absent"))?;
@@ -192,6 +203,7 @@ impl LinuxNamespaceCapability {
             private(prefix.image_parent.as_ref().expect("original parent"), true)?;
             let image_parent_key =
                 super::super::key(prefix.image_parent.as_ref().expect("original parent"))?;
+            stage = LinuxNamespaceAcquireStage::MountParent;
             prefix.mount_parent = Some(
                 prefix.open_directory(
                     mount_path
@@ -200,11 +212,13 @@ impl LinuxNamespaceCapability {
                 )?,
             );
             private(prefix.mount_parent.as_ref().expect("mount parent"), true)?;
+            stage = LinuxNamespaceAcquireStage::MountSlot;
             prefix.mount_slot = Some(prefix.open_directory(mount_path)?);
             private(prefix.mount_slot.as_ref().expect("mount slot"), true)?;
             if std::fs::read_dir(mount_path)?.next().is_some() {
                 return Err(refusal("empty original owner mount slot required"));
             }
+            stage = LinuxNamespaceAcquireStage::ImageOpen;
             prefix.check_budget()?;
             prefix.image = Some(
                 OpenOptions::new()
@@ -213,6 +227,7 @@ impl LinuxNamespaceCapability {
                     .custom_flags(libc::O_CLOEXEC | libc::O_NOFOLLOW)
                     .open(image_path)?,
             );
+            stage = LinuxNamespaceAcquireStage::ImageAudit;
             private(prefix.image(), false)?;
             let image_key = super::super::key(prefix.image())?;
             let image_length = prefix.image().metadata()?.len();
@@ -225,26 +240,32 @@ impl LinuxNamespaceCapability {
                         "storage original image was substituted before mount",
                     ));
                 }
+                stage = LinuxNamespaceAcquireStage::ImageLease;
                 prefix.acquire_lease()?;
+                stage = LinuxNamespaceAcquireStage::ImageAudit;
                 super::super::linux_metadata::LinuxMetadataBudget::preflight_storage_only_image(
                     prefix.image(),
                 )?;
                 prefix.lease()?.verify()?;
             }
+            stage = LinuxNamespaceAcquireStage::InitialNamespace;
             prefix.check_budget()?;
             prefix.initial_namespace = Some(File::open("/proc/self/ns/mnt")?);
+            stage = LinuxNamespaceAcquireStage::SetDumpable;
             prefix.check_budget()?;
             // SAFETY: nondumpable setting blocks unprivileged proc/root/fd access.
             if unsafe { libc::prctl(libc::PR_SET_DUMPABLE, 0, 0, 0, 0) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             prefix.nondumpable_acquired = true;
+            stage = LinuxNamespaceAcquireStage::Unshare;
             prefix.check_budget()?;
             // SAFETY: explicit dedicated owner acquires its new mount namespace.
             if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
                 return Err(io::Error::last_os_error());
             }
             prefix.namespace_changed = true;
+            stage = LinuxNamespaceAcquireStage::PrivatePropagation;
             let slash = CString::new("/").expect("fixed root");
             prefix.check_budget()?;
             // SAFETY: fixed root, private recursive flags, no data pointer.
@@ -260,6 +281,7 @@ impl LinuxNamespaceCapability {
             {
                 return Err(io::Error::last_os_error());
             }
+            stage = LinuxNamespaceAcquireStage::NamespaceDescriptor;
             prefix.check_budget()?;
             prefix.namespace = Some(File::open("/proc/self/ns/mnt")?);
             let namespace_key =
@@ -275,8 +297,10 @@ impl LinuxNamespaceCapability {
                 return Err(refusal("new owner namespace was not acquired"));
             }
             if prefix.lease.is_none() {
+                stage = LinuxNamespaceAcquireStage::ImageLease;
                 prefix.acquire_lease()?;
             }
+            stage = LinuxNamespaceAcquireStage::LoopControl;
             prefix.check_budget()?;
             prefix.control = Some(
                 OpenOptions::new()
@@ -295,6 +319,7 @@ impl LinuxNamespaceCapability {
             };
             let loop_number = u32::try_from(loop_number).map_err(|_| io::Error::last_os_error())?;
             let loop_path = PathBuf::from(format!("/dev/loop{loop_number}"));
+            stage = LinuxNamespaceAcquireStage::LoopDevice;
             prefix.check_budget()?;
             prefix.loop_device = Some(
                 OpenOptions::new()
@@ -313,6 +338,7 @@ impl LinuxNamespaceCapability {
             {
                 return Err(refusal("original Linux loop block descriptor required"));
             }
+            stage = LinuxNamespaceAcquireStage::LoopConfigure;
             let mut generation = [0u8; 16];
             prefix.check_budget()?;
             getrandom::fill(&mut generation)
@@ -359,6 +385,7 @@ impl LinuxNamespaceCapability {
                 return Err(io::Error::last_os_error());
             }
             prefix.loop_configured = true;
+            stage = LinuxNamespaceAcquireStage::Mount;
             let source = terminated(&loop_path)?;
             let target = terminated(mount_path)?;
             let filesystem = CString::new("ext4").expect("fixed filesystem");
@@ -378,8 +405,10 @@ impl LinuxNamespaceCapability {
                 return Err(io::Error::last_os_error());
             }
             prefix.mounted = true;
+            stage = LinuxNamespaceAcquireStage::MountPermission;
             prefix.check_budget()?;
             std::fs::set_permissions(mount_path, std::fs::Permissions::from_mode(0o700))?;
+            stage = LinuxNamespaceAcquireStage::VolumeOpen;
             prefix.acquire_volume()?;
             let loop_rdev = prefix
                 .loop_device
@@ -388,6 +417,7 @@ impl LinuxNamespaceCapability {
                 .metadata()?
                 .rdev();
             // Temporary original admission FDs are explicitly ended once.
+            stage = LinuxNamespaceAcquireStage::Close;
             prefix.close_temporary()?;
             let capability = Self {
                 volume: prefix.volume.take().expect("acquired volume"),
@@ -415,6 +445,7 @@ impl LinuxNamespaceCapability {
                 close_budget: Some(budget),
                 acquisition_closed_descriptors: prefix.closed_descriptors,
             };
+            stage = LinuxNamespaceAcquireStage::FinalOwnerAudit;
             let verified = capability
                 .verify()
                 .and_then(|_| check_parent_budget(budget));
@@ -425,6 +456,7 @@ impl LinuxNamespaceCapability {
             Ok(capability)
         })();
         result.map_err(|error| LinuxNamespaceAcquireFailure {
+            stage,
             terminal: LinuxNamespaceCloseFailure::new(error, prefix),
         })
     }
@@ -1038,9 +1070,39 @@ pub struct ClosedLinuxNamespaceResources {
     descriptors: usize,
 }
 impl ClosedLinuxNamespaceResources {
+    pub fn original_mount_and_loop_released(&self) -> bool {
+        true
+    }
+    pub fn original_namespace_descriptors_closed(&self) -> bool {
+        true
+    }
     pub fn actual_closed_descriptors(&self) -> usize {
         self.descriptors
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LinuxNamespaceAcquireStage {
+    Preflight,
+    ImageParent,
+    MountParent,
+    MountSlot,
+    ImageOpen,
+    ImageAudit,
+    InitialNamespace,
+    SetDumpable,
+    Unshare,
+    PrivatePropagation,
+    NamespaceDescriptor,
+    ImageLease,
+    LoopControl,
+    LoopDevice,
+    LoopConfigure,
+    Mount,
+    MountPermission,
+    VolumeOpen,
+    FinalOwnerAudit,
+    Close,
 }
 
 /// Original partial acquisition, including the exact startup lease/task and
@@ -1048,9 +1110,16 @@ impl ClosedLinuxNamespaceResources {
 #[must_use]
 #[derive(Debug)]
 pub struct LinuxNamespaceAcquireFailure {
+    stage: LinuxNamespaceAcquireStage,
     terminal: LinuxNamespaceCloseFailure,
 }
 impl LinuxNamespaceAcquireFailure {
+    pub fn stage(&self) -> LinuxNamespaceAcquireStage {
+        self.stage
+    }
+    pub fn has_retained_originals(&self) -> bool {
+        self.terminal.has_retained_originals()
+    }
     pub fn budget(&self) -> LinuxStorageCloseBudget {
         self.terminal.budget()
     }
@@ -1114,6 +1183,27 @@ impl std::fmt::Debug for LinuxNamespaceCloseFailure {
     }
 }
 impl LinuxNamespaceCloseFailure {
+    pub fn has_retained_originals(&self) -> bool {
+        !self.actual_closed()
+    }
+    pub fn actual_released(&self) -> bool {
+        self.actual_closed()
+    }
+    pub fn actual_closed_descriptors(&self) -> usize {
+        self.prefix.as_ref().map_or(0, |original| {
+            original.closed_descriptors + original.lease_closed_descriptors
+        })
+    }
+    pub fn original_mount_released(&self) -> bool {
+        self.prefix.as_ref().is_none_or(|original| !original.mounted)
+    }
+    pub fn original_loop_released(&self) -> bool {
+        self.prefix.as_ref().is_none_or(|original| !original.loop_configured)
+    }
+    pub fn close_remaining(self) -> Self {
+        let budget = self.budget();
+        self.close_remaining_with_budget(budget)
+    }
     fn new(error: io::Error, prefix: NamespacePrefix) -> Self {
         Self {
             first: Some(error),

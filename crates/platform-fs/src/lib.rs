@@ -13,8 +13,8 @@ pub use unix_noreplace::{
 mod unix_sqlite_ledger;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use unix_sqlite_ledger::{
-    UnixSqliteLedger, UnixSqliteLedgerClosed, UnixSqliteLedgerConnection,
-    UnixSqliteLedgerFileObservation, UnixSqliteLedgerObservation,
+    UnixSqliteLedger, UnixSqliteLedgerCloseFailure, UnixSqliteLedgerOpenFailure, UnixSqliteLedgerClosed,
+    UnixSqliteLedgerConnection, UnixSqliteLedgerFileObservation, UnixSqliteLedgerObservation,
 };
 
 #[cfg(target_os = "linux")]
@@ -34,11 +34,17 @@ pub use local_control::{
 
 #[cfg(target_os = "linux")]
 pub use unix_noreplace::{
-    HeldPrivateDirectory, HeldPrivateOriginal, HeldPrivateVolume, LinuxCleanupAbsenceObservation,
-    LinuxMetadataBudget, LinuxMetadataFileReceipt, LinuxMetadataLimits, LinuxMetadataReceipt,
-    LinuxMetadataVfs, LinuxNamespaceCapability, LinuxNativeAttempt, LinuxOutsideCleanupBoundary,
-    LinuxStorageCas, LinuxStorageCasCoordination, LinuxStorageCasCoordinationGuard,
-    LinuxStorageCasCoordinationLoan, LinuxStorageCasDirectoryGuard, LinuxStorageCasExpectedLayout,
+    HeldPrivateDirectory, HeldPrivateOriginal, HeldPrivateVolume, HeldPrivateVolumeOpenFailure,
+    HeldPrivateVolumeOpenStage, LinuxCleanupAbsenceObservation,
+    LinuxFilePermissions, LinuxMetadataBudget, LinuxMetadataBudgetCloseFailure, LinuxMetadataFileReceipt,
+    LinuxMetadataLimits, LinuxMetadataReceipt, LinuxMetadataVfs, LinuxMetadataVfsCloseFailure,
+    LinuxNamespaceAcquireFailure, LinuxNamespaceAcquireStage, LinuxNamespaceCapability,
+    LinuxNamespaceReleaseFailure, LinuxNamespaceReleased,
+    LinuxNativeAttempt, LinuxOutsideCleanupBoundary, LinuxStorageCas, LinuxStorageCasCloseFailure,
+    LinuxStorageCasCoordination, LinuxStorageCasCoordinationCloseFailure, LinuxStorageCasCoordinationAcquireFailure, LinuxStorageCasCoordinationAcquireStage,
+    LinuxStorageCasCoordinationGuard, LinuxStorageCasCoordinationGuardCloseFailure,
+    LinuxStorageCasCoordinationLoan, LinuxStorageCasDirectoryCloseFailure,
+    LinuxStorageCasDirectoryGuard, LinuxStorageCasExpectedLayout, LinuxStorageCasFileCloseFailure,
     LinuxStorageCasFileGuard, LinuxStorageCasFileObservation, LinuxStorageCasInventory,
     LinuxStorageCasLimits, LinuxStorageCasObservation, LinuxStorageCasStaged,
     LinuxStorageOutsideFileClosed, LinuxStorageRetirementBoundary,
@@ -84,6 +90,12 @@ mod linux_write_lease;
 #[cfg(target_os = "linux")]
 pub use linux_write_lease::LinuxStorageCloseBudget;
 
+#[cfg(target_os = "linux")]
+#[allow(unsafe_code)]
+mod linux_pipe_output;
+#[cfg(target_os = "linux")]
+pub use linux_pipe_output::LinuxPipeOutput;
+
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 mod protected_artifact_unix;
@@ -97,32 +109,31 @@ mod windows;
 
 #[cfg(any(windows, target_os = "linux"))]
 mod original_sqlite_dispatch;
+#[cfg(target_os = "linux")]
+pub use protected_artifact_unix::fresh_native::{
+    AcquiredUnixChildDirectory, AcquiredUnixChildDirectoryFailure, FailedUnixNativeFileCreation,
+    FreshUnixNativeFile, FreshUnixNativeFileFailure, FreshUnixNativeSqliteIo,
+    FreshUnixNativeSqliteIoFailure, FreshUnixSqliteOpenScope, ObservedUnixNativeFile,
+    OriginalUnixCasSentinel, OriginalUnixCloseFrames, OriginalUnixCloseFramesFailure,
+    OriginalUnixNamespace, OriginalUnixNamespaceCloseFailure, OriginalUnixNativeRoot,
+    OriginalUnixSqliteSessionBinding, OriginalUnixSqliteSessionLoan, OriginalUnixWriterLock,
+    ReacquiredUnixSqliteFile, ReacquiredUnixSqliteFileFailure, ReacquiredUnixSqliteLock,
+    SealedUnixNativeFile, UnixNativeFileSealFailure,
+};
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use protected_artifact_unix::{
-    ClosedUnixOriginalResources, UnixOriginalCloseAttempt, UnixOriginalResourceCloseFailure,
-    SealedUnixProtectedArtifact, UnixFailedArtifactCreation, UnixProtectedArtifactCreateFailure,
+    ClosedUnixOriginalResources, SealedUnixProtectedArtifact, UnixFailedArtifactCreation,
+    UnixOriginalCloseAttempt, UnixOriginalResourceCloseFailure, UnixProtectedArtifactCreateFailure,
     UnixProtectedArtifactCreator, UnixProtectedArtifactKey, UnixProtectedArtifactParent,
     UnixProtectedArtifactSealFailure, UnixProtectedArtifactSource,
 };
-#[cfg(target_os = "linux")]
-pub use protected_artifact_unix::fresh_native::{
-    AcquiredUnixChildDirectory, AcquiredUnixChildDirectoryFailure, FailedUnixNativeFileCreation, FreshUnixNativeFile, FreshUnixNativeFileFailure,
-    FreshUnixNativeSqliteIo, FreshUnixNativeSqliteIoFailure, FreshUnixSqliteOpenScope,
-    OriginalUnixSqliteSessionBinding, OriginalUnixSqliteSessionLoan,
-    ReacquiredUnixSqliteFile, ReacquiredUnixSqliteFileFailure, ReacquiredUnixSqliteLock,
-    ObservedUnixNativeFile,
-    OriginalUnixCloseFrames, OriginalUnixCloseFramesFailure,
-    OriginalUnixCasSentinel, OriginalUnixNamespace, OriginalUnixNamespaceCloseFailure, OriginalUnixNativeRoot,
-    SealedUnixNativeFile, UnixNativeFileSealFailure,
-    OriginalUnixWriterLock,
-};
 #[cfg(windows)]
 pub use windows::{
-    OriginalPublishedFileWriter, OriginalWriterPublicationFailure, OriginalHandleReader,
     regular_file_link_count, regular_file_matches_path, sqlite_main_file_identity,
     verify_regular_file, FreshExclusiveSqliteFile, GuardedReadFile, LockedDirectory,
     LockedDirectoryMutation, LockedFile, OriginalDirectoryCreation, OriginalFileCreation,
-    OriginalFileSealFailure, OwnedFileCreation, PublishedOriginalFile, ReacquiredNodeFile,
+    OriginalFileSealFailure, OriginalHandleReader, OriginalPublishedFileWriter,
+    OriginalWriterPublicationFailure, OwnedFileCreation, PublishedOriginalFile, ReacquiredNodeFile,
     ReacquiredNodeLock, ReleasedOriginalCoordinationFile, ReleasedOriginalFileIdentity,
     ReleasedOriginalReadFile, RetainedWriterDirectory, SealedOriginalFile,
 };
@@ -149,9 +160,9 @@ pub use writer_owner::{
 
 #[allow(unsafe_code)]
 mod managed_process;
-pub use managed_process::{read_available, ManagedChild};
 #[cfg(windows)]
 pub use managed_process::ManagedChildCloseFailure;
+pub use managed_process::{read_available, ManagedChild};
 
 #[allow(unsafe_code)]
 mod managed_rpc;
@@ -230,7 +241,7 @@ pub use windows::FreshNativeSqliteConnection;
 pub use windows::FreshNativeRetentionLease;
 #[cfg(windows)]
 pub use windows::{
-    FreshNativeWalIoCloseFailure, FreshNativeWalIo, FreshNativeWalIoOpenFailure,
+    FreshNativeWalIo, FreshNativeWalIoCloseFailure, FreshNativeWalIoOpenFailure,
     FRESH_NATIVE_WAL_SHM_CAPACITY,
 };
 
@@ -258,5 +269,5 @@ pub use windows::{execute_fresh_planned_history, execute_fresh_retention_metadat
 
 #[cfg(target_os = "linux")]
 pub use unix_noreplace::{
-    ClosedLinuxNamespaceResources, LinuxNamespaceAcquireFailure, LinuxNamespaceCloseFailure,
+    ClosedLinuxNamespaceResources, LinuxNamespaceCloseFailure,
 };

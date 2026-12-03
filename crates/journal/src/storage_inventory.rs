@@ -151,6 +151,7 @@ pub(crate) fn tables() -> Vec<TableSpec> {
         crate::conflict_resolution::schema::TABLES,
         crate::conflict_resolution::native_future_schema::TABLES,
         crate::backup_image::native_history_persistence::schema::TABLES,
+        crate::native_history_retirement::schema::TABLES,
     ]
     .concat()
 }

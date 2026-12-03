@@ -21,6 +21,8 @@ use sync_extend_core_model::{ContentId, DeviceId, EntryId, SpaceId};
 
 pub(crate) use super::native_history_source_audit::AuditedArchivedProjection;
 mod fresh_writer;
+mod storage_writer;
+pub use storage_writer::{StorageFreshWriterAdmissionRequest, StorageFreshWriter, StorageHistoryRestoreReceipt};
 pub(crate) mod schema;
 pub use fresh_writer::{
     NativeHistoryFreshWriter, NativeHistoryFreshWriterAdmissionRequest,
@@ -41,6 +43,10 @@ pub(crate) fn migrate_schema74(connection: &mut Connection) -> Result<()> {
 
 pub(crate) fn migrate_schema75(connection: &mut Connection) -> Result<()> {
     super::native_history_source_audit::migrate_schema75(connection)
+}
+
+pub(crate) fn migrate_schema77(connection:&mut Connection)->Result<()> {
+    super::native_history_source_audit::migrate_schema77(connection)
 }
 
 pub(crate) fn migrate_schema76(connection: &mut Connection) -> Result<()> {
@@ -122,6 +128,41 @@ pub struct PersistedNativeHistorySource {
 }
 
 impl PersistedNativeHistorySource {
+    // Only the private live-Transaction read phase may copy this already
+    // inspected inert value. No new sealed source proof can be made from it.
+    pub(super) fn clone_for_read_phase(&self) -> Self {
+        Self {
+            registry: self.registry,
+            source_digest: self.source_digest.clone(),
+            image: self.image.clone(),
+            image_digest: self.image_digest.clone(),
+            catalog_digest: self.catalog_digest.clone(),
+            rows_digest: self.rows_digest.clone(),
+            registry_digest: self.registry_digest.clone(),
+            space: self.space.clone(),
+            tables: self.tables.iter().map(|table| NativeHistorySourceTable {
+                table: table.table, rows: table.rows, logical_bytes: table.logical_bytes,
+                digest: table.digest.clone(),
+            }).collect(),
+            rows: self.rows.clone(),
+            owners: self.owners.iter().map(|owner| NativeHistoryHoldSpec {
+                family: owner.family, anchor: owner.anchor.clone(),
+                source_rows: owner.source_rows.clone(), objects: owner.objects.clone(),
+                digest: owner.digest.clone(),
+            }).collect(),
+            projection: NativeHistoryProjectionPlan {
+                portable_rows: self.projection.portable_rows.clone(),
+                root_columns: self.projection.root_columns.iter().map(|mapping| NativeHistoryRootColumnMapping {
+                    source: mapping.source.clone(), column: mapping.column,
+                    original: mapping.original.clone(), projected: mapping.projected.clone(),
+                }).collect(),
+                digest: self.projection.digest.clone(),
+            },
+            bounds: self.bounds,
+            logical_bytes: self.logical_bytes,
+        }
+    }
+
     pub fn source_schema(&self) -> u32 {
         self.registry.source_schema()
     }
@@ -885,7 +926,7 @@ pub(crate) fn validate_storage_role_owners(
                 "storage role native history source has no fresh writer",
             ));
         }
-        let source = inspect_source(connection, &digest)?;
+        let source = inspect_source_shared(connection, &digest)?;
         if source.space() != space {
             return Err(JournalError::Invariant(
                 "storage role foreign native history source space",
@@ -1006,6 +1047,46 @@ fn source_local_state<'a>(
 }
 
 pub(crate) fn inspect_source(
+    connection: &Connection,
+    expected: &ContentId,
+) -> Result<PersistedNativeHistorySource> {
+    inspect_source_shared(connection, expected).map(|source|
+        std::rc::Rc::try_unwrap(source).unwrap_or_else(|source| source.clone_for_read_phase()))
+}
+
+pub(super) fn inspect_source_shared(
+    connection: &Connection,
+    expected: &ContentId,
+) -> Result<std::rc::Rc<PersistedNativeHistorySource>> {
+    if let Some(source) = super::snapshot_phase::source(connection, expected)? {
+        // The held Transaction proves that every dependency row belongs to the
+        // original complete decode. Re-read the actual source cell as bytes as
+        // well: a digest/path/serialized record alone is never the binding.
+        let bound = connection.query_row(
+            "SELECT image,image_digest,space_id,row_count,logical_bytes
+             FROM main.native_history_sources WHERE source_digest=?1",
+            [expected.as_str()],
+            |row| {
+                Ok(matches!(row.get_ref(0)?, rusqlite::types::ValueRef::Blob(bytes)
+                        if bytes == source.source_image())
+                    && row.get::<_, String>(1)? == source.source_image_digest().as_str()
+                    && row.get::<_, String>(2)? == source.space().as_str()
+                    && crate::sql_u64(row, 3)? == source.rows().len() as u64
+                    && crate::sql_u64(row, 4)? == source.logical_bytes())
+            },
+        ).optional()?.unwrap_or(false);
+        if !bound {
+            return Err(JournalError::Invariant("source read phase actual source binding differs"));
+        }
+        super::inspection_deadline::check()?;
+        return Ok(source);
+    }
+    let source = std::rc::Rc::new(inspect_source_uncached(connection, expected)?);
+    super::snapshot_phase::remember(connection, expected, &source)?;
+    Ok(source)
+}
+
+fn inspect_source_uncached(
     connection: &Connection,
     expected: &ContentId,
 ) -> Result<PersistedNativeHistorySource> {
@@ -1636,10 +1717,6 @@ struct PersistedObject {
     source_column: String,
 }
 
-pub(crate) fn holds_content(connection: &Connection, content: &ContentId) -> Result<bool> {
-    Ok(connection.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.native_history_hold_objects WHERE content_id=?1)",
-        [content.as_str()],
-        |row| row.get(0),
-    )?)
+pub(crate) fn holds_content(connection:&Connection,content:&ContentId)->Result<bool>{
+    crate::native_history_retirement::holds_content(connection,content)
 }
