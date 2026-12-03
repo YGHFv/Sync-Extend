@@ -447,6 +447,46 @@ impl UnixProtectedArtifactSource {
         Ok(bytes)
     }
 
+    /// Read this same original FD with the caller's unchanged absolute end.
+    /// Native reads are cooperative; no deadline can bypass explicit close.
+    #[cfg(target_os = "linux")]
+    pub fn read_bounded_until(&self, deadline: std::time::Instant) -> io::Result<Vec<u8>> {
+        let check = || {
+            if std::time::Instant::now() >= deadline {
+                Err(refuse("original protected input absolute deadline"))
+            } else {
+                Ok(())
+            }
+        };
+        check()?;
+        self.verify_original()?;
+        check()?;
+        let length = usize::try_from(self.observed.bytes)
+            .map_err(|_| refuse("deployment source length conversion"))?;
+        let mut bytes = vec![0u8; length];
+        let mut offset = 0u64;
+        for part in bytes.chunks_mut(64 * 1024) {
+            check()?;
+            let read = crate::unix_descriptor_io::read_until_eof_until(
+                &self.file, part, offset, deadline,
+            )?;
+            if read != part.len() {
+                return Err(refuse("original protected input ended early"));
+            }
+            offset += read as u64;
+        }
+        check()?;
+        let mut extra = [0u8; 1];
+        if crate::unix_descriptor_io::read_until_eof_until(
+            &self.file, &mut extra, self.observed.bytes, deadline,
+        )? != 0 {
+            return Err(refuse("deployment source exceeded original length"));
+        }
+        self.verify_original()?;
+        check()?;
+        Ok(bytes)
+    }
+
     pub fn close(self) -> io::Result<()> {
         self.close_retaining().map(|_| ()).map_err(UnixOriginalResourceCloseFailure::retain_and_report)
     }

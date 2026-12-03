@@ -11,6 +11,7 @@ pub(super) struct FileClosure {
     hash_bytes: u64,
     max_visits: usize,
     max_hash_bytes: u64,
+    deadline: Option<std::time::Instant>,
 }
 
 impl FileClosure {
@@ -31,10 +32,20 @@ impl FileClosure {
             hash_bytes: 0,
             max_visits,
             max_hash_bytes,
+            deadline: None,
         })
     }
 
+    pub(super) fn with_deadline(mut self, deadline: Option<std::time::Instant>) -> Self {
+        self.deadline = deadline;
+        self
+    }
+    fn check(&self) -> Result<()> {
+        super::layout::check_deadline(self.deadline)
+            .map_err(|_| JournalError::Invariant("node content absolute deadline"))
+    }
     pub(super) fn add(&mut self, file: &FileManifest) -> Result<()> {
+        self.check()?;
         file.validate()?;
         self.visits = self
             .visits
@@ -44,6 +55,7 @@ impl FileClosure {
                 "node owner content chunk visit bound",
             ))?;
         for chunk in &file.chunks {
+            self.check()?;
             if self
                 .chunks
                 .insert(chunk.content_id.clone(), chunk.length)
@@ -70,12 +82,14 @@ impl FileClosure {
                 self.files.insert(file.content_id.clone(), file.clone());
             }
         }
+        self.check()?;
         Ok(())
     }
 
     /// A typed retained CAS chunk need not invent a whole-file manifest.
     /// Ordered file descriptions still undergo their original complete hash.
     pub(super) fn add_chunk(&mut self, id: ContentId, length: u32) -> Result<()> {
+        self.check()?;
         self.visits = self.visits.checked_add(1)
             .filter(|count| *count <= self.max_visits)
             .ok_or(JournalError::Invariant("node typed chunk reference visit bound"))?;
@@ -93,6 +107,7 @@ impl FileClosure {
             }
             Some(_) => {}
         }
+        self.check()?;
         Ok(())
     }
 
@@ -101,18 +116,28 @@ impl FileClosure {
         archive: &FramedNodeArchive,
         protected: &BTreeSet<ContentId>,
     ) -> Result<()> {
-        if self.chunks.keys().cloned().collect::<BTreeSet<_>>() != *protected {
+        self.check()?;
+        if self.chunks.len() != protected.len() {
             return Err(JournalError::Invariant(
                 "node supported full file owners differ from all pins",
             ));
         }
         for (id, length) in &self.chunks {
+            self.check()?;
+            if !protected.contains(id) {
+                return Err(JournalError::Invariant(
+                    "node supported full file owners differ from all pins",
+                ));
+            }
             let bytes = archive
                 .section(&ArchiveRole::CasObject {
                     content_id: id.clone(),
                 })
                 .ok_or(JournalError::Invariant("node owner content chunk missing"))?;
-            if bytes.len() as u64 != u64::from(*length) || ContentId::hash(bytes) != *id {
+            if bytes.len() as u64 != u64::from(*length)
+                || super::layout::hash_until(bytes, self.deadline)
+                    .map_err(|_| JournalError::Invariant("node content hash deadline"))? != *id
+            {
                 return Err(JournalError::Invariant(
                     "node owner original chunk length or digest differs",
                 ));
@@ -121,9 +146,11 @@ impl FileClosure {
         // Ordered repeated chunks are retained: a set of correct chunk hashes
         // does not establish the complete file digest or its concatenation order.
         for file in self.files.values() {
+            self.check()?;
             let mut hasher = blake3::Hasher::new();
             let mut length = 0u64;
             for chunk in &file.chunks {
+                self.check()?;
                 let bytes = archive
                     .section(&ArchiveRole::CasObject {
                         content_id: chunk.content_id.clone(),
@@ -136,7 +163,10 @@ impl FileClosure {
                     .ok_or(JournalError::Invariant(
                         "node full file byte count overflow",
                     ))?;
-                hasher.update(bytes);
+                for part in bytes.chunks(64 * 1024) {
+                    self.check()?;
+                    hasher.update(part);
+                }
             }
             if length != file.length
                 || hasher.finalize().to_hex().as_str() != file.content_id.as_str()
@@ -146,6 +176,7 @@ impl FileClosure {
                 ));
             }
         }
+        self.check()?;
         Ok(())
     }
 }

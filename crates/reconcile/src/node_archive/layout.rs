@@ -70,6 +70,7 @@ pub struct FramedNodeArchive {
     header: Header,
     section_offsets: BTreeMap<Vec<u8>, (usize, usize)>,
     digest: ContentId,
+    pub(super) execution_deadline: Option<std::time::Instant>,
 }
 
 /// The source capturer supplies exact bytes; this type has no path reader.
@@ -87,11 +88,16 @@ fn component(name: &str) -> bool {
             .all(|value| value.is_ascii_alphanumeric() || matches!(value, b'-' | b'_' | b'.'))
 }
 
-fn validate_roles(sections: &[Section], device: &DeviceId) -> Result<()> {
+fn validate_roles(
+    sections: &[Section],
+    device: &DeviceId,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
     let mut seen = BTreeSet::new();
     let mut journal = 0;
     let mut secret = 0;
     for section in sections {
+        check_deadline(deadline)?;
         let key = serde_json::to_vec(&section.role)?;
         if !seen.insert(key) {
             return Err(ReconcileError::Invariant("duplicate node archive role"));
@@ -166,7 +172,7 @@ impl FramedNodeArchive {
                 digest: ContentId::hash(&section.bytes),
             })
             .collect();
-        validate_roles(&sections, &device)?;
+        validate_roles(&sections, &device, None)?;
         let header = Header {
             format_version: 1,
             space,
@@ -217,11 +223,30 @@ impl FramedNodeArchive {
         expected: &ContentId,
         bounds: ArchiveBounds,
     ) -> Result<Self> {
+        Self::verify_framing_inner(bytes, expected, bounds, None)
+    }
+
+    /// Retain one caller deadline through framing and subsequent semantics.
+    pub fn verify_framing_until(
+        bytes: Vec<u8>,
+        expected: &ContentId,
+        bounds: ArchiveBounds,
+        deadline: std::time::Instant,
+    ) -> Result<Self> {
+        Self::verify_framing_inner(bytes, expected, bounds, Some(deadline))
+    }
+    fn verify_framing_inner(
+        bytes: Vec<u8>,
+        expected: &ContentId,
+        bounds: ArchiveBounds,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Self> {
+        check_deadline(deadline)?;
         bounds.validate()?;
         if bytes.len() < 20
             || bytes.len() as u64 > bounds.archive_bytes
             || bytes.get(..16) != Some(MAGIC.as_slice())
-            || ContentId::hash(&bytes) != *expected
+            || hash_until(&bytes, deadline)? != *expected
         {
             return Err(ReconcileError::Invariant("node archive framing digest"));
         }
@@ -248,11 +273,12 @@ impl FramedNodeArchive {
                 "node canonical versioned metadata",
             ));
         }
-        validate_roles(&header.sections, &header.device)?;
+        validate_roles(&header.sections, &header.device, deadline)?;
         let mut previous = None;
         let mut offset = payload_start;
         let mut section_offsets = BTreeMap::new();
         for section in &header.sections {
+            check_deadline(deadline)?;
             let key = serde_json::to_vec(&section.role)?;
             if previous.as_ref().is_some_and(|last| last >= &key) {
                 return Err(ReconcileError::Invariant("node archive role order"));
@@ -264,7 +290,7 @@ impl FramedNodeArchive {
                 .checked_add(length)
                 .filter(|end| *end <= bytes.len())
                 .ok_or(ReconcileError::Invariant("node section truncated"))?;
-            if ContentId::hash(&bytes[offset..end]) != section.digest {
+            if hash_until(&bytes[offset..end], deadline)? != section.digest {
                 return Err(ReconcileError::Invariant("node section digest"));
             }
             section_offsets.insert(key, (offset, end));
@@ -273,11 +299,13 @@ impl FramedNodeArchive {
         if offset != bytes.len() {
             return Err(ReconcileError::Invariant("node archive trailing payload"));
         }
+        check_deadline(deadline)?;
         Ok(Self {
             bytes,
             header,
             section_offsets,
             digest: expected.clone(),
+            execution_deadline: deadline,
         })
     }
 
@@ -312,4 +340,22 @@ impl FramedNodeArchive {
     pub(super) fn roles(&self) -> impl Iterator<Item = &ArchiveRole> {
         self.header.sections.iter().map(|section| &section.role)
     }
+}
+
+pub(super) fn check_deadline(deadline: Option<std::time::Instant>) -> Result<()> {
+    if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+        return Err(ReconcileError::ResourceLimit(
+            "node archive absolute deadline",
+        ));
+    }
+    Ok(())
+}
+pub(super) fn hash_until(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<ContentId> {
+    let mut hash = blake3::Hasher::new();
+    for part in bytes.chunks(64 * 1024) {
+        check_deadline(deadline)?;
+        hash.update(part);
+    }
+    check_deadline(deadline)?;
+    Ok(ContentId::from_hasher(&hash))
 }

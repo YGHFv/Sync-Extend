@@ -1,5 +1,6 @@
 //! Bounded Unix recovery actions dispatched before services or worker threads.
 mod capture;
+mod restore;
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -22,6 +23,11 @@ const MAX_HASH: u64 = 64 * 1024 * 1024;
 
 #[derive(Subcommand)]
 pub(super) enum Action {
+    /// Restore an ordinary archive into fresh empty roots, then close generation0.
+    RestoreStopped {
+        #[arg(long)]
+        request: PathBuf,
+    },
     /// Capture an ordinary, clean stopped node without modifying source state.
     CaptureStopped {
         #[arg(long)]
@@ -266,6 +272,7 @@ fn preview(request_path: &Path) -> Result<Preview> {
 
 pub(super) fn run(action: &Action) -> Result<()> {
     match action {
+        Action::RestoreStopped { request } => super::print(&restore::run(request)?),
         Action::CaptureStopped { request, output } => super::print(&capture::run(request, output)?),
         Action::MapConfigPreview { request } => super::print(&preview(request)?),
     }

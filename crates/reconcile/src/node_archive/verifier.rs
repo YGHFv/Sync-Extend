@@ -67,10 +67,17 @@ impl FramedNodeArchive {
         max_content_hash_bytes: u64,
         decode_identity: impl FnOnce(&[u8]) -> Result<DeviceId>,
     ) -> Result<VerifiedNodeStateArchive> {
+        super::layout::check_deadline(self.execution_deadline)?;
+        let deadline = self.execution_deadline;
+        let check = || -> sync_extend_journal::Result<()> {
+            super::layout::check_deadline(deadline).map_err(|_| {
+                sync_extend_journal::JournalError::Invariant("node semantic absolute deadline")
+            })
+        };
         let bytes = self
             .section(&ArchiveRole::Journal)
             .ok_or(ReconcileError::Invariant("node Journal image absent"))?;
-        let digest = ContentId::hash(bytes);
+        let digest = super::layout::hash_until(bytes, deadline)?;
         let journal_limit = usize::try_from(bounds.archive_bytes.min(256 * 1024 * 1024))
             .map_err(|_| ReconcileError::ResourceLimit("node Journal byte bound"))?;
         let secret = self
@@ -89,7 +96,8 @@ impl FramedNodeArchive {
         let mut files = FileClosure::new(
             inspection.capacity.inventory.max_rows,
             max_content_hash_bytes,
-        )?;
+        )?
+        .with_deadline(deadline);
         let (actual_schema, ()) = JournalBackupImage::inspect_current_node_image_with_audit_rows(
             bytes,
             digest.as_str(),
@@ -144,6 +152,7 @@ impl FramedNodeArchive {
                     ))
                 })?;
                 for row in rows {
+                    check()?;
                     let (id, space, origin, sequence, payload, state) = row?;
                     let operation: Operation = serde_json::from_str(&payload)?;
                     operation.validate()?;
@@ -176,6 +185,7 @@ impl FramedNodeArchive {
                     ))
                 })?;
                 for row in rows {
+                    check()?;
                     let (id, space, json) = row?;
                     let manifest: sync_extend_core_model::Manifest = serde_json::from_str(&json)?;
                     manifest.validate()?;
@@ -215,6 +225,7 @@ impl FramedNodeArchive {
                 let mut expected = std::collections::BTreeMap::new();
                 let mut visits = 0usize;
                 for (root, manifest) in &snapshots {
+                    check()?;
                     let mut pins = std::collections::BTreeSet::new();
                     for chunk in manifest
                         .entries
@@ -222,6 +233,7 @@ impl FramedNodeArchive {
                         .filter_map(|entry| entry.content.as_ref())
                         .flat_map(|file| &file.chunks)
                     {
+                        check()?;
                         visits = visits
                             .checked_add(1)
                             .filter(|count| *count <= inspection.capacity.inventory.max_rows)
@@ -238,6 +250,7 @@ impl FramedNodeArchive {
                             .values()
                             .filter_map(|entry| entry.content.as_ref())
                         {
+                            check()?;
                             files.add(file)?;
                         }
                     }
@@ -250,6 +263,7 @@ impl FramedNodeArchive {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?;
                 for row in rows {
+                    check()?;
                     let (root, id) = row?;
                     let expected_pins =
                         expected
@@ -274,6 +288,7 @@ impl FramedNodeArchive {
                     }
                 }
                 for (root, expected_pins) in &expected {
+                    check()?;
                     if actual.remove(root).unwrap_or_default() != *expected_pins {
                         return Err(sync_extend_journal::JournalError::Invariant(
                             "node complete snapshot pins differ",
@@ -292,6 +307,7 @@ impl FramedNodeArchive {
                     Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
                 })?;
                 for row in rows {
+                    check()?;
                     let (json, state) = row?;
                     if state == "active" {
                         let intent: sync_extend_journal::ReadLeaseIntent =
@@ -306,8 +322,10 @@ impl FramedNodeArchive {
                 // Reference state is derived by the original Journal from
                 // exact intent/hash/pins and audited terminal adapters.
                 for owner in references {
+                    check()?;
                     if owner.state == "reserved" {
                         for file in &owner.intent.scope.files {
+                            check()?;
                             files.add(file)?;
                         }
                     }
@@ -322,6 +340,7 @@ impl FramedNodeArchive {
                 UNION SELECT content_id FROM tree_restore_objects UNION SELECT content_id FROM tree_restore_original_objects")?;
                 let rows = query.query_map([], |row| row.get::<_, String>(0))?;
                 for row in rows {
+                    check()?;
                     let id: ContentId = row?.parse()?;
                     protected.insert(id);
                 }
@@ -332,6 +351,7 @@ impl FramedNodeArchive {
                 for (id, length) in JournalBackupImage::recovered_unix_source_chunk_lengths(
                     audited_rows, inspection.capacity.inventory.max_rows as usize,
                 )? {
+                    check()?;
                     files.add_chunk(id.clone(), length)?;
                     protected.insert(id);
                 }
@@ -344,6 +364,7 @@ impl FramedNodeArchive {
             return Err(ReconcileError::Invariant("node original schema differs"));
         }
         for id in protected {
+            check()?;
             let bytes = self
                 .section(&ArchiveRole::CasObject {
                     content_id: id.clone(),
@@ -351,13 +372,14 @@ impl FramedNodeArchive {
                 .ok_or(ReconcileError::Invariant(
                     "node protected CAS content absent",
                 ))?;
-            if ContentId::hash(bytes) != id {
+            if super::layout::hash_until(bytes, deadline)? != id {
                 return Err(ReconcileError::Invariant(
                     "node protected CAS content differs",
                 ));
             }
         }
         for role in self.roles() {
+            check()?;
             match role {
                 ArchiveRole::PeerApproval { device_id } => {
                     let peer: PeerIdentity = serde_json::from_slice(
@@ -421,6 +443,7 @@ impl FramedNodeArchive {
                 _ => {}
             }
         }
+        check()?;
         Ok(VerifiedNodeStateArchive {
             space: self.space_id().clone(),
             schema: self.source_schema(),
@@ -448,10 +471,17 @@ impl FramedNodeArchive {
         inspection: NodeInspectionBounds,
         max_content_hash_bytes: u64,
     ) -> Result<VerifiedNodeStateArchive> {
-        self.verify_node_state_inner(bounds, inspection, max_content_hash_bytes, |stored| {
-            let secret = crate::identity::decode_stored_backup(stored)?;
-            let key = ed25519_dalek::SigningKey::from_bytes(&secret);
-            Ok(DeviceId::from_public_key(key.verifying_key().as_bytes()))
-        })
+        let deadline = self.execution_deadline;
+        let verify = || {
+            self.verify_node_state_inner(bounds, inspection, max_content_hash_bytes, |stored| {
+                let secret = crate::identity::decode_stored_backup(stored)?;
+                let key = ed25519_dalek::SigningKey::from_bytes(&secret);
+                Ok(DeviceId::from_public_key(key.verifying_key().as_bytes()))
+            })
+        };
+        match deadline {
+            Some(end) => JournalBackupImage::with_original_inspection_deadline(end, verify),
+            None => verify(),
+        }
     }
 }
