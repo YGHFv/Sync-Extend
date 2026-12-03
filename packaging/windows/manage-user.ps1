@@ -315,7 +315,17 @@ function Start-Installed {
             }
             Start-Sleep -Milliseconds 150
         }
-        throw 'The deployment did not reach authenticated readiness.'
+        $startupFailure = [InvalidOperationException]::new('The deployment did not reach authenticated readiness.')
+        if ($child.HasExited -and $child.ExitCode -eq 1) {
+            $errPath = Resolve-SyncExtendPath (Join-Path $logRoot "$logName.err") -File
+            $reader = [IO.File]::OpenText($errPath)
+            try {
+                if ($reader.BaseStream.Length -le 256 -and
+                    $reader.ReadLine() -ceq 'syncd: journal error: journal invariant failed: unsupported schema version' -and
+                    $reader.EndOfStream) { $startupFailure.Data['UnsupportedJournalSchema'] = $true }
+            } finally { $reader.Dispose() }
+        }
+        throw $startupFailure
     } catch {
         try { if (!$child.HasExited) { $child.Kill() } }
         finally {
@@ -1074,11 +1084,33 @@ try {
             $selected = if ($Action -eq 'upgrade') { Install-Package $Package } else { $record.previous }
             if (!$selected -or $selected.version_id -ceq $record.selected.version_id) { throw 'Choose a different installed version.' }
             $null = Confirm-PackageImage (Get-PackageImage $selected -Installed) $selected
-            $null = Stop-Installed $record
-            try { Start-Installed $selected $record.deployment $record.selected }
+            $stopped = Stop-Installed $record
+            try {
+                try { Start-Installed $selected $record.deployment $record.selected }
+                catch {
+                    if ($Action -cne 'rollback' -or !$_.Exception.Data['UnsupportedJournalSchema']) { throw }
+                    $binding = Confirm-Configuration $stopped
+                    $profile = Read-SyncExtendJson $binding.deployment
+                    if ($profile.role.kind -cne 'local_polling') { throw }
+                    # Resume remains bound to the last healthy version across the atomic conversion.
+                    Save-State $stopped
+                    $helper = Install-Package (Join-Path $PSScriptRoot 'package.json')
+                    $image = Confirm-PackageImage (Get-PackageImage $helper -Installed) $helper
+                    $data = Resolve-SyncExtendPath $profile.role.data_dir
+                    try {
+                        $result = Invoke-SyncExtendJson $image @('windows-prepare-schema76', '--data-dir', $data) -TimeoutMs 90000
+                        if ($result.schema_version -ne 76) { throw 'Unexpected schema preparation receipt.' }
+                    } catch {
+                        throw 'Schema 76 preparation was refused. The journal must fit the audit limits and contain no schema 77-only history.'
+                    }
+                    $null = Confirm-Configuration $stopped
+                    Start-Installed $selected $stopped.deployment $record.selected
+                }
+            }
             catch {
+                $reason = $_.Exception.Message
                 $null = Start-Installed $record.selected $record.deployment $record.previous
-                throw 'The version switch failed. The last running version was restored.'
+                throw "The version switch failed. The last running version was restored. $reason"
             }
         }
         'uninstall' {

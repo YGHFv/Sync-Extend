@@ -2527,6 +2527,11 @@ pub(super) fn migrate_schema76(database: &mut Connection) -> Result<()> {
     migrate_registered_catalog(database, 75, 76, journal_sql!("migration-076.sql"), None)
 }
 
+#[cfg(windows)]
+pub(crate) fn prepare_windows_schema76(database: &mut Connection) -> Result<()> {
+    migrate_registered_catalog(database, 77, 76, journal_sql!("migration-076.sql"), None)
+}
+
 /// An independent memory-copy caller may reduce the migration budget only.
 /// The outer scope and original canonical source bounds remain unchanged.
 pub(super) fn migrate_schema75_before(
@@ -2648,6 +2653,18 @@ fn migrate_registered_catalog(
             tx.pragma_query_value(Some("temp"), "page_size", |r| crate::sql_u64(r, 0))?;
         let registry = NativeHistoryFamilyRegistry::for_database(&tx, from)?;
         catalog(&tx, registry)?;
+        if (from, to) == (77, 76) {
+            let incompatible: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM native_history_hold_retirements)
+                    OR EXISTS(SELECT 1 FROM unix_original_maintenance_steps)
+                    OR EXISTS(SELECT 1 FROM unix_original_cas_disposals)
+                    OR EXISTS(SELECT 1 FROM native_history_sources WHERE source_schema=77)",
+                [], |row| row.get(0),
+            )?;
+            if incompatible {
+                return Err(invalid("schema 76 cannot represent the retained schema 77 history"));
+            }
+        }
         reject_legacy_storage_generation(&tx, from)?;
         integrity(&tx)?;
         let before = read_complete_rows(&tx, registry, bounds)?;
@@ -2747,6 +2764,13 @@ fn migrate_registered_catalog(
                     return Err(invalid("retention migration original identity absent"));
                 }
             }
+        }
+        if (from, to) == (77, 76) {
+            // The same IMMEDIATE transaction proved these tables empty. Their immutable
+            // triggers disappear with the tables, before rebuilding the referenced holds.
+            tx.execute_batch("DROP TABLE native_history_hold_retirements;
+                DROP TABLE unix_original_maintenance_steps;
+                DROP TABLE unix_original_cas_disposals;")?;
         }
         tx.execute_batch(script)?;
         let after_registry = NativeHistoryFamilyRegistry::for_database(&tx, to)?;

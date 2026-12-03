@@ -927,6 +927,12 @@ enum Command {
         #[arg(long)]
         data_dir: PathBuf,
     },
+    /// Prepare a stopped local polling journal for a schema 76 Windows client.
+    #[cfg(windows)]
+    WindowsPrepareSchema76 {
+        #[arg(long)]
+        data_dir: PathBuf,
+    },
     /// Show truthful local capability and index state.
     Status {
         #[arg(long)]
@@ -3254,6 +3260,11 @@ async fn execute(
         }
         Command::Scan { data_dir } => {
             print(&open(&data_dir)?.scan()?)?;
+        }
+        #[cfg(windows)]
+        Command::WindowsPrepareSchema76 { data_dir } => {
+            LocalSpace::open_with_limits(&data_dir, limits.clone())?.prepare_windows_schema76()?;
+            print(&serde_json::json!({"schema_version": 76}))?;
         }
         Command::Status { data_dir } => {
             print(&open(&data_dir)?.status()?)?;

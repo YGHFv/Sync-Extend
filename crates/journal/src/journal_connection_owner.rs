@@ -46,6 +46,16 @@ impl JournalConnectionIdentity {
 }
 
 impl JournalConnectionOwner {
+    #[cfg(windows)]
+    pub(crate) fn prepare_windows_schema76(&mut self) -> crate::Result<()> {
+        match &mut self.original {
+            JournalConnectionKind::Ordinary(Some(connection)) => {
+                crate::backup_image::prepare_windows_schema76(connection)
+            }
+            _ => Err(JournalError::Invariant("schema rollback requires an ordinary journal writer")),
+        }
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn identity(&self) -> crate::Result<JournalConnectionIdentity> {
         if !self.is_present() { return Err(JournalError::Invariant("original connection identity absent")); }

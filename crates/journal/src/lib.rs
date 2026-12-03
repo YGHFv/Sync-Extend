@@ -452,6 +452,13 @@ pub struct ReadOnlyJournal {
     absent_sidecars: Vec<std::path::PathBuf>,
 }
 
+#[cfg(windows)]
+impl Journal {
+    pub fn prepare_windows_schema76(mut self) -> Result<()> {
+        self.connection.prepare_windows_schema76()
+    }
+}
+
 impl ReadOnlyJournal {
     pub fn open(path: &Path) -> Result<Self> {
         guard_journal_open_path(path)?;

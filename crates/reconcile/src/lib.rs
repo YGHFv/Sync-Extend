@@ -681,6 +681,13 @@ impl LocalSpace {
         Self::open_with_limits(data_dir, LocalLimits::default())
     }
 
+    #[cfg(windows)]
+    pub fn prepare_windows_schema76(self) -> Result<()> {
+        self.verify_root()?;
+        self.journal.prepare_windows_schema76()?;
+        Ok(())
+    }
+
     pub fn open_with_limits(data_dir: &Path, limits: LocalLimits) -> Result<Self> {
         Self::open_impl(
             data_dir,

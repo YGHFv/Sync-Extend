@@ -224,6 +224,8 @@ pub(crate) mod snapshot_phase;
 // is sealed by that audit and contains no recovered native issuer.
 mod native_history_family_registry;
 mod native_history_source_audit;
+#[cfg(windows)]
+pub(crate) use native_history_source_audit::prepare_windows_schema76;
 pub(crate) use native_history_source_audit::typed_local_state as audit_native_history_typed_local_state;
 mod native_history_source_proof;
 pub(crate) mod native_history_persistence;
