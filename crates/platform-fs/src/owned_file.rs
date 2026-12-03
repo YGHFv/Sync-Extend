@@ -819,6 +819,7 @@ impl ReacquiredNodeFile {
 
 // Each fresh FILE_OPEN has its own description; its lock shares that read description.
 pub struct ReacquiredNodeLock {
+    exclusive: bool,
     file: File,
     parent: File,
     key: FileKey,
@@ -838,6 +839,7 @@ impl ReacquiredNodeFile {
         }
         .map_err(|_| super::invalid("fresh coordination lock busy"))?;
         let result = ReacquiredNodeLock {
+            exclusive: !shared,
             file,
             parent: self.parent.try_clone()?,
             key: self.key,
@@ -848,6 +850,10 @@ impl ReacquiredNodeFile {
     }
 }
 impl ReacquiredNodeLock {
+    pub fn protects_exclusively(&self, expected: FileKey) -> io::Result<bool> {
+        self.verify()?;
+        Ok(self.exclusive && self.key == expected)
+    }
     /// Closing this same owning lock description releases its actual native
     /// byte lock; its retained original parent is ended independently.
     pub fn close_into_attempt(self, attempt: &mut crate::WindowsOriginalCloseAttempt) {

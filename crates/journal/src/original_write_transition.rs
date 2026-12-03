@@ -984,8 +984,9 @@ fn metadata_history_diff(
         "gc_clock",
         "gc_marks",
         "gc_authorizations",
+        "gc_executions",
     ] {
-        if table == "gc_authorizations" && !gc_authorization { continue; }
+        if matches!(table, "gc_authorizations" | "gc_executions") && !gc_authorization { continue; }
         for (key, row) in new.iter().filter(|(k, _)| k.0 == table) {
             if old.get(key).is_some_and(|old| *old == *row) {
                 continue;
@@ -1073,7 +1074,7 @@ fn metadata_history_diff(
         }
     }
     for (key, row) in &new {
-        if !allowed(&key.0) && !(gc_authorization && key.0 == "gc_authorizations") && old.get(key) != Some(row) {
+        if !allowed(&key.0) && !(gc_authorization && matches!(key.0.as_str(), "gc_authorizations" | "gc_executions")) && old.get(key) != Some(row) {
             return Err(JournalError::Invariant(
                 "original history changes another owner family",
             ));
@@ -1437,12 +1438,13 @@ fn recovered_gc_rows(
     space: &SpaceId,
     bounds: NodeInspectionBounds,
 ) -> Result<(OriginalSqliteRows, Vec<OriginalSqliteRows>)> {
-    const TABLES: [&str; 5] = [
+    const TABLES: [&str; 6] = [
         "gc_clock",
         "gc_marks",
         "gc_cancellations",
         "gc_invalidations",
         "gc_authorizations",
+        "gc_executions",
     ];
     image.with_audited_readonly(space, bounds, |connection| {
         let mut aggregate = ExpectedAggregate { rows: 0, bytes: 0 };
@@ -1450,7 +1452,7 @@ fn recovered_gc_rows(
             &mut connection.prepare(
                 "SELECT type,name,tbl_name,sql FROM main.sqlite_schema
                  WHERE type='table' AND name IN
-                 ('gc_clock','gc_marks','gc_cancellations','gc_invalidations','gc_authorizations')
+                 ('gc_clock','gc_marks','gc_cancellations','gc_invalidations','gc_authorizations','gc_executions')
                  ORDER BY type,name",
             )?,
             bounds,
@@ -1491,6 +1493,7 @@ pub enum RecoveredMetadataOutcome {
     Retention(crate::RecoveredRetentionAudit),
     GcMark(crate::GcMarkAudit),
     GcAuthorization(crate::GcAuthorization),
+    GcExecution(crate::GcExecutionIntent),
 }
 
 /// An actual held WAL owner is mandatory. An immutable image, row, digest or
@@ -1580,6 +1583,10 @@ impl JournalBackupImage {
             bounds.max_entries,
         )?;
         let planned = match outcome {
+            RecoveredMetadataOutcome::GcExecution(intent) => {
+                let executed = plan_execution_in_memory(&planner, &intent.authorization, intent.execution_id.clone(), intent.admitted_at_ms, bounds)?;
+                RecoveredMetadataOutcome::GcExecution(executed)
+            }
             RecoveredMetadataOutcome::Retention(audit) => {
                 let tx = planner.connection.unchecked_transaction()?;
                 if let Some(release) = &audit.release {
@@ -1663,7 +1670,7 @@ impl JournalBackupImage {
         let after_audit = audit(&planner)?;
         let mode = mode.into();
         let statements = metadata_history_diff(&before_audit.rows, &after_audit.rows, false,
-            mode == sync_extend_platform_fs::FreshMetadataMode::GcAuthorization)?;
+            matches!(mode, sync_extend_platform_fs::FreshMetadataMode::GcAuthorization | sync_extend_platform_fs::FreshMetadataMode::GcExecution))?;
         let mut aggregate = ExpectedAggregate { rows: 0, bytes: 0 };
         let after = queries
             .iter()
@@ -1756,6 +1763,12 @@ impl JournalBackupImage {
         })
     }
 
+    pub fn plan_recovered_gc_execution(&self, lease: sync_extend_platform_fs::FreshNativeRetentionLease, authorization: &crate::GcAuthorization, now: u64, bounds: NodeInspectionBounds) -> Result<RecoveredRetentionPlan> {
+        self.plan_recovered_metadata(&authorization.mark.space_id, bounds, lease, sync_extend_platform_fs::FreshMetadataMode::GcExecution, |planner| {
+            Ok(RecoveredMetadataOutcome::GcExecution(plan_execution_in_memory(planner, authorization, sync_extend_core_model::EntryId::random()?, now, bounds)?))
+        })
+    }
+
     pub fn plan_recovered_gc_authorization(
         &self, lease: sync_extend_platform_fs::FreshNativeRetentionLease, mark: &crate::GcMark,
         boundary: crate::GcBoundary, ttl_secs: u64, now: u64, bounds: NodeInspectionBounds,
@@ -1797,6 +1810,15 @@ impl JournalBackupImage {
             ))
         })
     }
+}
+
+fn plan_execution_in_memory(planner: &Journal, expected: &crate::GcAuthorization, execution_id: sync_extend_core_model::EntryId, now: u64, bounds: NodeInspectionBounds) -> Result<crate::GcExecutionIntent> {
+    let tx = planner.connection.unchecked_transaction()?;
+    let authorization = planner.require_gc_authorization(&expected.mark.space_id, &expected.authorization_id, now, bounds.max_entries)?;
+    if authorization != *expected { return Err(JournalError::Invariant("recovered execution authorization differs")); }
+    let audit = planner.insert_gc_execution(&tx, authorization, now, execution_id, bounds.max_entries)?;
+    tx.commit()?;
+    Ok(audit.intent)
 }
 
 impl JournalBackupImage {

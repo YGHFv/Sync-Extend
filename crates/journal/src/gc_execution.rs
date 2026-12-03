@@ -106,9 +106,15 @@ impl Journal {
             )
             .into());
         }
+        let audit = self.insert_gc_execution(&tx, authorization, time, EntryId::random().map_err(JournalError::from)?, max_entries)?;
+        tx.commit().map_err(JournalError::from)?;
+        Ok((Some((coordination, guards)), audit))
+    }
+
+    pub(crate) fn insert_gc_execution(&self, tx: &Transaction<'_>, authorization: GcAuthorization, time: u64, execution_id: EntryId, max_entries: usize) -> Result<GcExecutionAudit> {
         let intent = GcExecutionIntent {
             format_version: FORMAT_VERSION,
-            execution_id: EntryId::random().map_err(JournalError::from)?,
+            execution_id,
             authorization_hash: ContentId::hash(
                 serde_json::to_string(&authorization)
                     .map_err(JournalError::from)?
@@ -119,12 +125,12 @@ impl Journal {
         };
         let json = serde_json::to_string(&intent).map_err(JournalError::from)?;
         // Reserve the terminal abort row so cancellation does not grow admission usage.
-        check_storage_metadata_limit(&tx, max_entries, 2, json.len() as u64)?;
+        check_storage_metadata_limit(tx, max_entries, 2, json.len() as u64)?;
         tx.execute(
             "INSERT INTO gc_executions VALUES (?1,?2,?3,?4,?5,?6)",
             params![
                 intent.execution_id.as_str(),
-                authorization_id.as_str(),
+                intent.authorization.authorization_id.as_str(),
                 intent.authorization.mark.content_id.as_str(),
                 json,
                 ContentId::hash(json.as_bytes()).as_str(),
@@ -133,12 +139,11 @@ impl Journal {
         )
         .map_err(JournalError::from)?;
         let audit = self
-            .gc_executions(space, max_entries)?
+            .gc_executions(&intent.authorization.mark.space_id, max_entries)?
             .into_iter()
             .find(|e| e.intent.execution_id == intent.execution_id)
             .ok_or(JournalError::Invariant("GC execution disappeared"))?;
-        tx.commit().map_err(JournalError::from)?;
-        Ok((Some((coordination, guards)), audit))
+        Ok(audit)
     }
 
     /// Abort only a non-displacing execution or replay an already restored terminal.

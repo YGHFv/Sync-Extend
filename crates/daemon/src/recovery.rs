@@ -133,6 +133,13 @@ pub enum Action {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
         ttl_secs: u64,
     },
+    /// Consume one live authorization while holding exclusive original CAS access.
+    AdmitGcExecution {
+        #[arg(long)]
+        authorization: sync_extend_core_model::EntryId,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4194304))]
+        max_object_bytes: u32,
+    },
     /// Map an explicitly captured config to new absolute roots; no install.
     MapConfig {
         #[arg(long)]
@@ -1149,6 +1156,18 @@ fn run_on_archive(descriptor: Descriptor, framed: FramedNodeArchive, action: Act
                 "closed_history_chain": closed_history_chain, "next_descriptor": next,
                 "physical_disposal_executed": false,
             }))?;
+        }
+        Action::AdmitGcExecution { authorization, max_object_bytes } => {
+            let mut local = archive.open_recovered_history_operation(
+                &descriptor.worktree, &descriptor.data, &descriptor.original_frames,
+                &descriptor.restore_ledger, &descriptor.history_chain, descriptor.inspection(),
+                descriptor.ledger(), RecoveredHistoryOperation::AdmitGcExecution { authorization: &authorization, max_object_bytes },
+            )?;
+            let execution = local.admit_history_gc_execution(&authorization, max_object_bytes)?;
+            let closed_history_chain = local.close()?;
+            let next = descriptor.next(closed_history_chain.clone())?;
+            print(&serde_json::json!({"gc_execution": execution, "closed_history_chain": closed_history_chain,
+                "next_descriptor": next, "physical_disposal_executed": false}))?;
         }
         Action::ObservePins {
             desired_worktree,

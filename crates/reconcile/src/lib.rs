@@ -2236,6 +2236,11 @@ impl RecoveredLocalSpace {
         self.session.admit_recovered_gc_mark(content, grace_secs)
     }
 
+    pub fn admit_history_gc_execution(&mut self, authorization: &EntryId, max_bytes: u32) -> Result<sync_extend_journal::GcExecutionIntent> {
+        self.verify()?;
+        self.session.admit_gc_execution(authorization, max_bytes)
+    }
+
     pub fn authorize_history_gc(&mut self, mark: &EntryId, max_bytes: u32, ttl_secs: u64) -> Result<sync_extend_journal::GcAuthorization> {
         self.verify()?;
         self.session.authorize_gc_mark(mark, max_bytes, ttl_secs)

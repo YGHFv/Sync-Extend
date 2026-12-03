@@ -2228,7 +2228,7 @@ impl super::VerifiedNodeStateArchive {
         for (path, shared) in [
             (data.join("writer.lock"), false),
             (worktree.join(".sync-extend/writer.lock"), false),
-            (data.join("cas-access.lock"), true),
+            (data.join("cas-access.lock"), !fresh_evidence.and_then(|e| e.history_admission.as_ref()).is_some_and(|a| a.exclusive_cas)),
         ] {
             let file = read
                 .files
@@ -6268,6 +6268,7 @@ impl super::VerifiedNodeStateArchive {
 
 // This new admission is never deserialized from caller input or a classification.
 struct RecoveredHistoryAdmission {
+    exclusive_cas: bool,
     original_rows: ContentId,
     final_rows: ContentId,
     final_root: sync_extend_core_model::SnapshotId,
@@ -6966,6 +6967,7 @@ impl super::VerifiedNodeStateArchive {
             main: record.main.clone(),
             wal_shm: Some((record.native_keys[3].clone(), record.shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
+                exclusive_cas: false,
                 original_rows,
                 final_rows: record.rows.clone(),
                 final_root: record.root.clone(),
@@ -9496,6 +9498,7 @@ impl super::VerifiedNodeStateArchive {
             main: record.main.clone(),
             wal_shm: Some((record.native_keys[3].clone(), record.shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
+                exclusive_cas: matches!(operation_preflight, Some(RecoveredHistoryOperation::AdmitGcExecution { .. })),
                 original_rows,
                 final_rows: record.rows.clone(),
                 final_root: record.root.clone(),

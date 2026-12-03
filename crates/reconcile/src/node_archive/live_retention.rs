@@ -28,6 +28,7 @@ pub enum RecoveredHistoryOperation<'a> {
         max_object_bytes: u32,
     },
     AuthorizeGcMark { mark: &'a EntryId, max_object_bytes: u32, ttl_secs: u64 },
+    AdmitGcExecution { authorization: &'a EntryId, max_object_bytes: u32 },
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -37,6 +38,7 @@ enum MetadataOperation {
     Release,
     GcMark,
     GcAuthorization,
+    GcExecution,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -74,11 +76,13 @@ enum MetadataReceiptOutcome {
     Retention(RetentionReceiptAudit),
     GcMark(GcReceiptAudit),
     GcAuthorization(sync_extend_journal::GcAuthorization),
+    GcExecution(sync_extend_journal::GcExecutionIntent),
 }
 
 impl MetadataReceiptOutcome {
     fn production_outcome(&self) -> RecoveredMetadataOutcome {
         match self {
+            Self::GcExecution(intent) => RecoveredMetadataOutcome::GcExecution(intent.clone()),
             Self::GcAuthorization(intent) => RecoveredMetadataOutcome::GcAuthorization(intent.clone()),
             Self::Retention(audit) => {
                 RecoveredMetadataOutcome::Retention(sync_extend_journal::RecoveredRetentionAudit {
@@ -209,6 +213,7 @@ fn metadata_pair(bytes: &[u8]) -> Result<MetadataReceiptPair> {
                 MetadataReceiptOutcome::Retention(_)
             ) | (MetadataOperation::GcMark, MetadataReceiptOutcome::GcMark(_))
               | (MetadataOperation::GcAuthorization, MetadataReceiptOutcome::GcAuthorization(_))
+              | (MetadataOperation::GcExecution, MetadataReceiptOutcome::GcExecution(_))
         )
     {
         return Err(ReconcileError::Invariant(
@@ -318,6 +323,11 @@ fn verify_pair_scope(
         ));
     }
     match (operation, &pair.terminal.2) {
+        (MetadataOperation::GcExecution, MetadataReceiptOutcome::GcExecution(intent)) => {
+            if intent.authorization.authorization_id != *id || intent.authorization.mark.space_id != *scope.space {
+                return Err(ReconcileError::Invariant("metadata GC execution authorization scope"));
+            }
+        }
         (MetadataOperation::GcAuthorization, MetadataReceiptOutcome::GcAuthorization(intent)) => {
             if intent.mark.mark_id != *id || intent.mark.space_id != *scope.space || intent.mark_hash != ContentId::hash(&serde_json::to_vec(&intent.mark)?) {
                 return Err(ReconcileError::Invariant("metadata GC authorization original mark scope"));
@@ -472,6 +482,9 @@ fn verify_sql_transition(
     }
     let mut expected = retention_records(before, scope.space, bounds)?;
     match &pair.terminal.2 {
+        MetadataReceiptOutcome::GcExecution(intent) => {
+            before.recovered_gc_execution_authorization(scope.space, &intent.authorization.authorization_id, intent.admitted_at_ms, bounds)?;
+        }
         MetadataReceiptOutcome::GcAuthorization(intent) => {
             before.inspect_recovered_gc_mark(scope.space, &intent.mark.mark_id, intent.authorized_at_ms, bounds)?;
         }
@@ -885,6 +898,26 @@ fn authorization_boundary(read: &ReacquiredClosedNodeLockedReadScope, mark: &syn
     Ok(sync_extend_journal::GcBoundary { worktree: identity(&read.read.worktree)?, cas: identity(&cas)?, objects: identity(&objects)?, shard: identity(&shard)? })
 }
 
+fn require_exclusive_cas(read: &ReacquiredClosedNodeLockedReadScope) -> Result<()> {
+    let sentinel = read.read.files.iter().find(|file| file.path == read.read.data.join("cas-access.lock"))
+        .ok_or(ReconcileError::Invariant("recovered original CAS sentinel absent"))?;
+    let key = sentinel.file.key()?;
+    for lock in &read.locks {
+        if lock.protects_exclusively(key)? { return Ok(()); }
+    }
+    Err(ReconcileError::Invariant("recovered original CAS exclusive lock absent"))
+}
+
+fn execution_authority(image: &JournalBackupImage, space: &SpaceId, read: &ReacquiredClosedNodeLockedReadScope, authorization: &EntryId, max_bytes: u32, bounds: NodeInspectionBounds) -> Result<sync_extend_journal::GcAuthorization> {
+    require_exclusive_cas(read)?;
+    let intent = image.recovered_gc_execution_authorization(space, authorization, crate::now_ms()?, bounds)?;
+    let mark = inspect_gc_mark(image, space, read, &intent.mark.mark_id, max_bytes, bounds)?;
+    if mark != intent.mark || authorization_boundary(read, &mark)? != intent.boundary {
+        return Err(ReconcileError::Invariant("recovered GC execution original CAS boundary changed"));
+    }
+    Ok(intent)
+}
+
 pub(super) fn preflight_operation(
     archive: &VerifiedNodeStateArchive,
     read: &ReacquiredClosedNodeLockedReadScope,
@@ -896,6 +929,9 @@ pub(super) fn preflight_operation(
     bounds: NodeInspectionBounds,
 ) -> Result<()> {
     match operation {
+        RecoveredHistoryOperation::AdmitGcExecution { authorization, max_object_bytes } => {
+            execution_authority(image, archive.space(), read, authorization, max_object_bytes, bounds)?;
+        }
         RecoveredHistoryOperation::AuthorizeGcMark { mark, max_object_bytes, ttl_secs } => {
             sync_extend_journal::gc_authorization_expiry(crate::now_ms()?, ttl_secs)?;
             let selected = inspect_gc_mark(image, archive.space(), read, mark, max_object_bytes, bounds)?;
@@ -1088,6 +1124,13 @@ impl FreshRecoveredNodeWalV2Session {
         verify_pair_scope(&pair, &scope, &digest)?;
         verify_sql_transition(&baseline, &current, &pair, &scope, self.bounds)?;
         match &pair.terminal.2 {
+            MetadataReceiptOutcome::GcExecution(intent) => {
+                require_exclusive_cas(&self.read)?;
+                let mark = &intent.authorization.mark;
+                if gc_observation(&self.read, &mark.content_id, mark.observation.length)? != mark.observation || authorization_boundary(&self.read, mark)? != intent.authorization.boundary {
+                    return Err(ReconcileError::Invariant("recovered GC execution held original changed"));
+                }
+            }
             MetadataReceiptOutcome::GcAuthorization(intent) => {
                 if gc_observation(&self.read, &intent.mark.content_id, intent.mark.observation.length)? != intent.mark.observation
                     || authorization_boundary(&self.read, &intent.mark)? != intent.boundary {
@@ -1419,6 +1462,19 @@ impl FreshRecoveredNodeWalV2Session {
         match self.commit_metadata(plan, MetadataOperation::GcMark, &mark.mark_id, None)? {
             RecoveredMetadataOutcome::GcMark(audit) => Ok(audit),
             _ => Err(ReconcileError::Invariant("GC mark outcome family")),
+        }
+    }
+
+    pub fn admit_gc_execution(&mut self, authorization: &EntryId, max_bytes: u32) -> Result<sync_extend_journal::GcExecutionIntent> {
+        self.require_metadata_boundary()?;
+        let image = self.recovered_local_query_image()?;
+        let intent = execution_authority(&image, &self.space, &self.read, authorization, max_bytes, self.bounds)?;
+        let lease = self.native.issue_retention_lease(self.history_chain_depth)?;
+        let plan = image.plan_recovered_gc_execution(lease, &intent, crate::now_ms()?, self.bounds)?;
+        if crate::now_ms()? >= intent.expires_at_ms { return Err(ReconcileError::Invariant("recovered GC execution authorization expired")); }
+        match self.commit_metadata(plan, MetadataOperation::GcExecution, authorization, None)? {
+            RecoveredMetadataOutcome::GcExecution(execution) => Ok(execution),
+            _ => Err(ReconcileError::Invariant("recovered GC execution outcome family")),
         }
     }
 

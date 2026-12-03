@@ -434,6 +434,22 @@ impl JournalBackupImage {
         })
     }
 
+    pub fn recovered_gc_execution_authorization(&self, space: &SpaceId, id: &EntryId, now: u64, bounds: NodeInspectionBounds) -> Result<crate::GcAuthorization> {
+        self.with_audited_readonly(space, bounds, |connection| {
+            no_pending(connection, space, bounds)?;
+            let view = crate::JournalReadView { connection, dav_read_charge_cache: None };
+            let audits = view.gc_authorizations(space, &view.gc_marks(space)?)?;
+            let executions = view.gc_executions(&audits)?;
+            let quarantines = view.audit_gc_quarantines(&executions)?;
+            view.audit_gc_disposals(&quarantines, &executions)?;
+            let selected = audits.into_iter().find(|a| a.intent.authorization_id == *id).ok_or(JournalError::Invariant("unknown recovered GC authorization"))?;
+            if selected.state != crate::GcAuthorizationState::ActiveIntent || now >= selected.intent.expires_at_ms || now < selected.evaluated_at_watermark_ms {
+                return Err(JournalError::Invariant("recovered GC authorization expired or consumed"));
+            }
+            Ok(selected.intent)
+        })
+    }
+
     pub fn preflight_recovered_gc_authorization(&self, space: &SpaceId, mark: &EntryId, bounds: NodeInspectionBounds) -> Result<()> {
         self.with_audited_readonly(space, bounds, |connection| {
             let view = crate::JournalReadView { connection, dav_read_charge_cache: None };
