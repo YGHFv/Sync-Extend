@@ -471,3 +471,15 @@ impl Drop for ObservedUnixNativeFile<'_> {
         }
     }
 }
+
+impl<'n> ObservedUnixNativeFile<'n> {
+    pub(super) fn cas_disposal_parts(&self) -> io::Result<(
+        &NamespaceLoan<'n>, &Arc<AnchoredParent>, &CString, &File, FileObservation,
+    )> {
+        Ok((&self.namespace,
+            self.parent.as_ref().ok_or_else(|| refuse("original CAS observation parent closed"))?,
+            &self.component,
+            self.original.as_ref().ok_or_else(|| refuse("original CAS observation closed"))?,
+            self.captured))
+    }
+}

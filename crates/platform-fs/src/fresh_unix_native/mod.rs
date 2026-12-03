@@ -9,6 +9,8 @@ pub use reacquired::{ReacquiredUnixSqliteFile, ReacquiredUnixSqliteFileFailure, 
 mod sqlite_resources;
 mod sqlite_observation;
 mod observed;
+mod cas_disposal;
+pub use cas_disposal::OriginalUnixCasDisposalMember;
 mod file_relocation;
 mod directory_relocation;
 mod subtree_relocation;

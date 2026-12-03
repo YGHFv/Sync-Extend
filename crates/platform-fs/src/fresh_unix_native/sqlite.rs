@@ -816,3 +816,23 @@ impl Drop for FreshUnixSqliteOpenScope<'_, '_> {
         }
     }
 }
+
+impl OriginalUnixSqliteSessionLoan<'_, '_> {
+    pub(super) fn verify_cas_disposal_observed(
+        &self, member: &super::ObservedUnixNativeFile<'_>, relative: &str,
+    ) -> io::Result<()> {
+        self.verify()?;
+        let first = &self.original.registration.as_ref().expect("original CAS session").state.files[0];
+        member.retention_ancestry(first.namespace(), first.parent(), relative)?;
+        self.verify()
+    }
+
+    pub(super) fn verify_cas_disposal_creator(
+        &self, member: &super::SealedUnixNativeFile<'_>, relative: &str,
+    ) -> io::Result<()> {
+        self.verify()?;
+        let first = &self.original.registration.as_ref().expect("original CAS session").state.files[0];
+        member.retention_ancestry(first.namespace(), first.parent(), relative)?;
+        self.verify()
+    }
+}

@@ -15,6 +15,9 @@ getrandom.workspace = true
 blake3.workspace = true
 rusqlite = { workspace = true, features = ["hooks", "limits"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+blake3.workspace = true
+
 [lints.rust]
 unsafe_code = "deny"
 

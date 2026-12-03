@@ -336,3 +336,13 @@ impl SealedUnixNativeFile<'_> {
         close.finish()
     }
 }
+
+impl<'n> SealedUnixNativeFile<'n> {
+    pub(super) fn cas_disposal_parts(&self) -> io::Result<(
+        &super::namespace::NamespaceLoan<'n>, &std::sync::Arc<super::super::AnchoredParent>,
+        &std::ffi::CString, &std::fs::File, FileObservation,
+    )> {
+        Ok((&self.original.namespace, &self.original.original.parent,
+            &self.original.original.component, &self.original.original.file, self.captured))
+    }
+}
