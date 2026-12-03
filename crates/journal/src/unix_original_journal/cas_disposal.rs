@@ -172,8 +172,21 @@ impl<'n> CollectedOriginalUnixSnapshot<'n>{
                     let key=member.original_key()?;let parent=member.parent_key()?;
                     let intent=DisposalRecord{version:1,retirement:record.digest()?,content:content.clone(),bytes:u32::try_from(member.original_bytes()?).map_err(|_|invalid("original CAS length overflow"))?,
                         original:(key.device,key.inode,key.uid),parent:(parent.device,parent.inode,parent.uid),stage:"intent".into()};
-                    let mut effects=Rows::new();effects.insert(("unix_original_cas_disposals".into(),vec![intent.retirement.to_string(),content.to_string(),"intent".into()]),evidence::disposal_columns(&intent)?);
-                    original.append_original_maintenance(&record,"gc_intent",effects,None,budget)?;
+                    let key = vec![intent.retirement.to_string(), content.to_string(), "intent".into()];
+                    let columns = evidence::disposal_columns(&intent)?;
+                    if let Some(prior) = original.expected.iter().find(|row| {
+                        row.table() == "unix_original_cas_disposals" && row.primary_key() == key
+                    }) {
+                        // The live member must match every persisted field, including both inode keys.
+                        // The reopened Journal already audited the step and the exact retirement request.
+                        if prior.columns() != columns || original.recovery.is_none() {
+                            return Err(invalid("prior CAS intent differs from recovered original"));
+                        }
+                    } else {
+                        let mut effects = Rows::new();
+                        effects.insert(("unix_original_cas_disposals".into(), key), columns);
+                        original.append_original_maintenance(&record, "gc_intent", effects, None, budget)?;
+                    }
                     self.pending.insert(content.clone(),PendingDisposal{intent,completion:None,complete:false});
                 }
                 let pending=self.pending.get_mut(&content).expect("same pending original effect");
