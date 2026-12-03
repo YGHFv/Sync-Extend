@@ -23,6 +23,18 @@ impl LocalSpace {
     }
 
     pub fn execute_gc_disposal(&mut self, id: &EntryId) -> Result<GcDisposalAudit> {
+        self.execute_gc_disposal_bounded(id, 4 * 1024 * 1024)
+    }
+
+    /// Limit the bytes this invocation may dispose of under the single execution fence.
+    pub fn execute_gc_disposal_bounded(
+        &mut self,
+        id: &EntryId,
+        max_object_bytes: u32,
+    ) -> Result<GcDisposalAudit> {
+        if !(1..=4 * 1024 * 1024).contains(&max_object_bytes) {
+            return Err(crate::ReconcileError::ResourceLimit("GC disposal byte budget"));
+        }
         self.verify_root()?;
         if let Some(old) = self
             .gc_disposals()?
@@ -37,7 +49,7 @@ impl LocalSpace {
                 return Ok(old);
             }
         }
-        self.execute_gc_disposal_platform(id)
+        self.execute_gc_disposal_platform(id, max_object_bytes)
     }
 
     #[cfg(not(windows))]
@@ -47,7 +59,7 @@ impl LocalSpace {
         ))
     }
     #[cfg(not(windows))]
-    fn execute_gc_disposal_platform(&self, _id: &EntryId) -> Result<GcDisposalAudit> {
+    fn execute_gc_disposal_platform(&self, _id: &EntryId, _max_object_bytes: u32) -> Result<GcDisposalAudit> {
         Err(crate::ReconcileError::Invariant(
             "GC disposition requires Windows fixed local NTFS",
         ))

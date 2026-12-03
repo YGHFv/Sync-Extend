@@ -1087,6 +1087,9 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long)]
         execution: String,
+        /// Maximum payload bytes this invocation may remove from quarantine.
+        #[arg(long, default_value_t=4_194_304, value_parser=clap::value_parser!(u32).range(1..=4_194_304))]
+        max_object_bytes: u32,
     },
     /// Audit disposal preparation/restoration/deletion without executing physical recovery.
     GcDisposals {
@@ -3299,7 +3302,8 @@ async fn execute(
         Command::ExecuteGcDisposal {
             data_dir,
             execution,
-        } => print(&open(&data_dir)?.execute_gc_disposal(&execution.parse()?)?)?,
+            max_object_bytes,
+        } => print(&open(&data_dir)?.execute_gc_disposal_bounded(&execution.parse()?, max_object_bytes)?)?,
         Command::RestoreGcQuarantine {
             data_dir,
             execution,

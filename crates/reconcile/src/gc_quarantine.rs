@@ -325,6 +325,7 @@ mod windows {
         pub(crate) fn execute_gc_disposal_platform(
             &self,
             id: &EntryId,
+            max_object_bytes: u32,
         ) -> Result<sync_extend_journal::GcDisposalAudit> {
             use sync_extend_journal::{GcDisposalState, GcDisposalStep};
             let old = self
@@ -347,6 +348,9 @@ mod windows {
                 self.limits.max_storage_entries,
                 |e, d| {
                     checkpoint("after_gc_disposition_journal_lock");
+                    if e.intent.authorization.mark.observation.length > max_object_bytes {
+                        return Err(ReconcileError::ResourceLimit("GC disposal byte budget"));
+                    }
                     let guards = inspect(self, e, &d.intent.quarantine, true)?;
                     checkpoint("after_gc_disposition_file_lock");
                     Ok(guards)
