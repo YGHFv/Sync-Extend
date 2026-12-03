@@ -15,6 +15,8 @@ use std::{
 };
 
 mod directory_entries;
+#[cfg(target_os = "android")]
+pub mod android_inspection;
 mod mount_identity;
 mod resource_close;
 #[cfg(target_os = "linux")]

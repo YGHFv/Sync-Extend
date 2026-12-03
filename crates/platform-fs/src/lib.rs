@@ -87,6 +87,8 @@ pub use linux_write_lease::LinuxStorageCloseBudget;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
 mod protected_artifact_unix;
+#[cfg(target_os = "android")]
+pub use protected_artifact_unix::android_inspection::{inspect_android_private_input, AndroidPrivateInput};
 #[cfg(target_os = "linux")]
 mod unix_descriptor_io;
 #[cfg(windows)]

@@ -928,6 +928,14 @@ enum Command {
         #[arg(long)]
         data_dir: PathBuf,
     },
+    /// Check private-file and enforcing SELinux access from this Android process.
+    #[cfg(target_os = "android")]
+    AndroidCheckPrivateInput {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long, default_value_t = 1024 * 1024)]
+        max_bytes: usize,
+    },
     /// Capture a clean stopped Unix source or preview explicit config mapping.
     #[cfg(target_os = "linux")]
     RecoveredUnix {
@@ -1459,6 +1467,28 @@ fn main() -> ExitCode {
 #[inline(never)]
 fn run() -> ExitCode {
     let parsed = Cli::parse();
+    #[cfg(target_os = "android")]
+    if let Command::AndroidCheckPrivateInput { path, max_bytes } = &parsed.command {
+        if parsed.limits.is_some() || parsed.transport_attempt_policy.is_some()
+            || parsed.transport_attempt_budget_dir.is_some() || parsed.control_directory.is_some() {
+            eprintln!("syncd: android-check-private-input accepts only --path and --max-bytes");
+            return ExitCode::FAILURE;
+        }
+        let result = sync_extend_platform_fs::inspect_android_private_input(path, *max_bytes)
+            .map_err(Box::<dyn std::error::Error>::from)
+            .and_then(|checked| print(&serde_json::json!({
+                "format_version": 1,
+                "effective_uid": checked.effective_uid,
+                "domain": checked.domain,
+                "file_context": checked.file_context,
+                "bytes": checked.bytes,
+                "closed_descriptors": checked.closed_descriptors
+            })));
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => { eprintln!("syncd: Android private input refused: {error}"); ExitCode::FAILURE }
+        };
+    }
     #[cfg(target_os = "linux")]
     if let Command::RecoveredUnix { action } = &parsed.command {
         if parsed.limits.is_some()
@@ -3169,6 +3199,10 @@ async fn execute(
         }
         Command::Diagnostics { data_dir } => {
             print(&open(&data_dir)?.diagnostics()?)?;
+        }
+        #[cfg(target_os = "android")]
+        Command::AndroidCheckPrivateInput { .. } => {
+            return Err("Android private input check must run before owner preparation".into());
         }
         #[cfg(target_os = "linux")]
         Command::RecoveredUnix { .. } => {
