@@ -7,14 +7,17 @@ use rusqlite::{backup::{Backup, StepResult}, Connection};
 use sync_extend_core_model::{ContentId, Manifest, Operation, SnapshotId};
 
 const MAX_BACKUP_BYTES: u64 = 256 * 1024 * 1024;
-// This minimal producer admits only a current zero-retention policy. Its
-// unchanged ordinary call has exactly two internal complete capacity audits.
-const ORDINARY_AUDITS: u64 = 2;
+// The original ordinary path has two history audits. Nonzero retention adds
+// one final complete audit in the same transaction; default0 still writes no
+// clock or observation. Reserve the actual maximum, without changing any
+// individual audit's inventory bounds, VM meter or absolute deadline.
+const ORDINARY_AUDITS: u64 = 3;
 
 pub(super) struct PredictedLocalCommit {
     pub(super) rows: Vec<JournalStoredRow>,
     pub(super) digest: ContentId,
     pub(super) root: SnapshotId,
+    pub(super) retention: crate::deletion_retention::original_commit::OriginalCommitRetention,
 }
 
 pub(super) fn planning_budget(
@@ -62,15 +65,23 @@ impl PlannerCharge {
         self.bytes = self.bytes.checked_sub(bytes).ok_or(JournalError::Invariant("whole original Unix planning byte budget exhausted"))?;
         crate::backup_image::inspection_deadline::check()
     }
+    pub(super) fn backup_bytes(&mut self, bytes: u64) -> Result<()> {
+        if bytes > MAX_BACKUP_BYTES { return Err(JournalError::Invariant("original planning image byte bound")); }
+        self.charge(0, bytes)
+    }
     pub(super) fn input(&mut self, bytes: u64) -> Result<()> {
         if bytes > local_commit::MAX_INPUT_BYTES {
             return Err(JournalError::Invariant("original Unix planning clone input bound"));
         }
         self.charge(0, bytes)
     }
-    fn audited(&mut self, rows: &[JournalStoredRow]) -> Result<()> {
+    pub(super) fn audited(&mut self, rows: &[JournalStoredRow]) -> Result<()> {
         let bytes = rows.iter().try_fold(0, |sum, row| add(sum, row.logical_bytes()))?;
         self.charge(rows.len() as u64, bytes)
+    }
+    pub(super) fn reserve_archived(&mut self, bounds: NodeInspectionBounds, count: u64) -> Result<()> {
+        self.charge(multiply(bounds.capacity.inventory.max_rows as u64, count)?,
+            multiply(bounds.capacity.inventory.max_logical_bytes, count)?)
     }
     fn ordinary(&mut self) -> Result<()> {
         self.charge(
@@ -120,12 +131,18 @@ fn audit_memory(
         }
         let transaction = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
         let view = JournalReadView { connection, dav_read_charge_cache: None };
-        let audited = (|| -> Result<_> {
-            let rows = view.audit_original_provenance_capacity(space, bounds.max_entries, bounds.capacity)?.rows;
-            let root = view.current(space)?.map(|manifest| manifest.root()).transpose()?;
-            Ok((rows, root))
-        })();
-        finish_journal_result(audited, [transaction.rollback().map_err(JournalError::from)])
+        let (audited, unchanged) = match crate::backup_image::snapshot_phase::SnapshotReadPhase::begin(&transaction) {
+            Ok(source_phase) => {
+                let audited = (|| -> Result<_> {
+                    let rows = view.audit_original_provenance_capacity(space, bounds.max_entries, bounds.capacity)?.rows;
+                    let root = view.current(space)?.map(|manifest| manifest.root()).transpose()?;
+                    Ok((rows, root))
+                })();
+                (audited, source_phase.finish())
+            }
+            Err(error) => (Err(error), Ok(())),
+        };
+        finish_journal_result(audited, [unchanged, transaction.rollback().map_err(JournalError::from)])
     })();
     call.finish(result)
 }
@@ -148,9 +165,12 @@ impl OriginalUnixRestoredJournal<'_> {
         if before != self.expected {
             return Err(JournalError::Invariant("planning original complete typed baseline differs"));
         }
-        // Existing nonzero retention observes the real clock after commit.
-        // Refuse before Backup/ordinary writes rather than inventing clock cells.
-        require_deterministic_policy(&before, &self.space)?;
+        // Observe the actual system clock once while the complete original
+        // baseline is still unchanged. This private owned value survives
+        // memory planning and is consumed with the same prepared live input.
+        let retention = crate::deletion_retention::original_commit::OriginalCommitRetention::capture(
+            &before, &self.space,
+        )?;
         drop(before);
         let planned = (|| -> Result<_> {
             self.backup_planning_memory(memory, charge, budget)?;
@@ -176,7 +196,9 @@ impl OriginalUnixRestoredJournal<'_> {
             drop(copied);
             charge.ordinary()?;
             let call = local_commit::LocalCall::begin(journal, self.bounds)?;
-            let result = call.journal.commit_local(expected_root, manifest, operations, timestamp);
+            let result = call.journal.commit_local_admitted(
+                expected_root, manifest, operations, timestamp, None, Some(&retention),
+            );
             let root = call.finish(result)?;
             budget.check()?;
             let (rows, observed_root) = audit_memory(journal, &self.space, self.bounds)?;
@@ -191,7 +213,7 @@ impl OriginalUnixRestoredJournal<'_> {
             }
             let digest = local_commit::rows_digest_until(&rows)?;
             budget.check()?;
-            Ok(PredictedLocalCommit { rows, digest, root })
+            Ok(PredictedLocalCommit { rows, digest, root, retention })
         })();
         // Audit and mutation checks are attempted after every planning/setup
         // result. Any exhausted shared meter remains exhausted, and every later
@@ -275,5 +297,57 @@ impl OriginalUnixRestoredJournal<'_> {
             finish_journal_result(copied, [transaction.rollback().map_err(JournalError::from)])
         })();
         call.finish(copied)
+    }
+}
+
+impl OriginalUnixRestoredJournal<'_> {
+    /// Pure planning borrows this exact source; every real audit still executes.
+    pub(super) fn plan_original<T>(&mut self, maximum_storage_entries: usize,
+        plan: impl FnOnce(&mut Journal, &mut PlannerCharge) -> Result<T>) -> Result<T> {
+        if maximum_storage_entries == 0 || maximum_storage_entries > sync_extend_core_model::limits::MAX_ENTRIES {
+            return Err(JournalError::Invariant("bounded original forwarded planner entries"));
+        }
+        let maximum_storage_entries = maximum_storage_entries.min(self.bounds.max_entries);
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
+        self.forwarded_plan = None;
+        self.verify()?;
+        let budget = planning_budget(Instant::now(), self.bounds)?;
+        let mut charge = PlannerCharge::new(self.bounds)?;
+        let mut memory = PlannerMemory::open()?;
+        let planned = budget.with_scope(|| -> Result<T> {
+            let changes = self.journal.as_ref().expect("same original planner source").connection.total_changes();
+            let before = self.audit_rows()?;
+            charge.audited(&before)?;
+            if before != self.expected { return Err(JournalError::Invariant("forwarded planner complete typed baseline differs")); }
+            let work = (|| -> Result<T> {
+                self.backup_planning_memory(&mut memory, &mut charge, &budget)?;
+                let raw = memory.raw()?;
+                self.bounds.configure_planning_connection(raw)?;
+                raw.pragma_update(None, "query_only", false)?;
+                let mode: String = raw.query_row("PRAGMA journal_mode=MEMORY", [], |row| row.get(0))?;
+                if mode != "memory" { return Err(JournalError::Invariant("forwarded planning requires actual memory mode")); }
+                memory.prepare(maximum_storage_entries)?;
+                let journal = memory.journal()?;
+                journal.connection.authorizer(Some(restricted))?;
+                let (copied, _) = audit_memory(journal, &self.space, self.bounds)?;
+                charge.audited(&copied)?;
+                if copied != before { return Err(JournalError::Invariant("forwarded Backup typed rows differ")); }
+                let value = plan(journal, &mut charge)?;
+                let (after, _) = audit_memory(journal, &self.space, self.bounds)?;
+                charge.audited(&after)?;
+                budget.check()?;
+                Ok(value)
+            })();
+            let unchanged = self.audit_rows().and_then(|actual| {
+                charge.audited(&actual)?;
+                if actual == before { Ok(()) } else { Err(JournalError::Invariant("forwarded planner changed original typed rows")) }
+            });
+            let generation = if self.journal.as_ref().expect("same original planner source").connection.total_changes() == changes {
+                Ok(())
+            } else { Err(JournalError::Invariant("forwarded planner changed original SQL generation")) };
+            finish_journal_result(work, [unchanged, generation, budget.check()])
+        });
+        memory.finish(planned)
     }
 }

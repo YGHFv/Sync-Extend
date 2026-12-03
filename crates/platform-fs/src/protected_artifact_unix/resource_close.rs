@@ -123,6 +123,13 @@ impl std::fmt::Debug for UnixOriginalResourceCloseFailure {
 }
 
 impl UnixOriginalResourceCloseFailure {
+    /// A consumed but uncertain descriptor cannot authorize parent closure.
+    pub fn has_retained_originals(&self) -> bool {
+        self.uncertain_close_attempts != 0 || !self.original_parents.is_empty()
+            || std::iter::once(&self.error).chain(self.later_errors.iter()).any(|error|
+                UnixOriginalCloseAttempt::error_retains_originals(error))
+    }
+
     pub fn retained_parent_scopes(&self) -> usize {
         self.original_parents.len()
     }
@@ -214,6 +221,19 @@ impl Default for UnixOriginalCloseAttempt {
 }
 
 impl UnixOriginalCloseAttempt {
+    fn error_retains_originals(error: &io::Error) -> bool {
+        Self::error_chain(error).is_some_and(|chain|
+            chain.uncertain_close_attempts != 0 || chain.retained_parent_scopes != 0
+                || Self::error_retains_originals(&chain.first)
+                || chain.later.iter().any(Self::error_retains_originals))
+    }
+
+    pub fn has_retained_originals(&self) -> bool {
+        self.uncertain_close_attempts != 0 || !self.original_parents.is_empty()
+            || self.first_error.iter().chain(self.later_errors.iter()).any(|error|
+                Self::error_retains_originals(error))
+    }
+
     pub fn new() -> Self {
         Self { first_error: None, later_errors: Vec::new(), actual_closed_descriptors: 0,
             uncertain_close_attempts: 0, original_parents: Vec::new() }

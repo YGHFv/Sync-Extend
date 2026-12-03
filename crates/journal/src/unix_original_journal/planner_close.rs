@@ -85,6 +85,13 @@ pub(super) struct PlannerMemory {
     finished: bool,
 }
 impl PlannerMemory {
+    pub(super) fn from_owner(original: JournalConnectionOwner) -> Self {
+        Self { original: Some(PlannerConnection::Unprepared(original)), finished: false }
+    }
+    pub(super) fn from_journal(original: Journal) -> Self {
+        Self { original: Some(PlannerConnection::Prepared(Box::new(original))), finished: false }
+    }
+
     pub(super) fn open() -> Result<Self> {
         Ok(Self {
             original: Some(PlannerConnection::Raw(Connection::open_in_memory()?)),

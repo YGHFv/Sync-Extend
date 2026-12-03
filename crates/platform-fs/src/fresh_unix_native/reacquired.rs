@@ -5,7 +5,7 @@ use super::super::{
     AnchoredParent, ClosedUnixOriginalResources, UnixOriginalCloseAttempt,
     UnixOriginalResourceCloseFailure, UnixProtectedArtifactKey,
 };
-use super::{namespace::NamespaceLoan, AcquiredUnixChildDirectory, OriginalUnixNativeRoot};
+use super::{namespace::{NamespaceLoan, NamespaceObservation}, AcquiredUnixChildDirectory, OriginalUnixNativeRoot};
 use std::{
     ffi::{CString, OsStr},
     fs::File,
@@ -153,13 +153,49 @@ impl<'namespace> AcquiredUnixChildDirectory<'namespace> {
     }
 }
 impl ReacquiredUnixSqliteFile<'_> {
+    pub fn bytes_before_sqlite_open(&self)->io::Result<u64> {
+        self.verify()?;
+        Ok(observe_fd(self.file.as_ref().expect("verified original SQLite file").as_raw_fd())?.bytes)
+    }
+
+    /// Read this retained original before any SQLite connection or SHM mapping.
+    pub fn read_before_sqlite_open(&self) -> io::Result<Vec<u8>> {
+        self.verify()?;
+        let file=self.file.as_ref().expect("verified original SQLite file");
+        let before=observe_fd(file.as_raw_fd())?;
+        if before.bytes>self.maximum {return Err(refuse("original SQLite input exceeds admitted bytes"));}
+        let length=usize::try_from(before.bytes).map_err(|_|refuse("original SQLite input length"))?;
+        let mut bytes=Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_|refuse("original SQLite input allocation refused"))?;
+        bytes.resize(length,0);
+        if crate::unix_descriptor_io::read_until_eof(file,&mut bytes,0)?!=length
+            || observe_fd(file.as_raw_fd())?!=before {
+            return Err(refuse("original closed SQLite bytes changed"));
+        }
+        self.verify()?;
+        Ok(bytes)
+    }
+
     pub fn verify(&self) -> io::Result<()> {
         self.namespace.verify_current()?;
+        self.verify_resource()
+    }
+    pub(super) fn verify_in_observation(&self, phase: &NamespaceObservation<'_>,
+        parents: &super::sqlite_observation::SqliteParentObservation<'_>) -> io::Result<()> {
+        phase.require_same(&self.namespace)?;
+        let parent = self.parent.as_ref().ok_or_else(|| refuse("reacquired Unix parent closed"))?;
+        parents.require_same(parent)?;
+        self.verify_resource_slot(parent)
+    }
+    fn verify_resource(&self) -> io::Result<()> {
         let parent = self
             .parent
             .as_ref()
             .ok_or_else(|| refuse("reacquired Unix parent closed"))?;
         parent.verify()?;
+        self.verify_resource_slot(parent)
+    }
+    fn verify_resource_slot(&self, parent: &AnchoredParent) -> io::Result<()> {
         let file = self
             .file
             .as_ref()
@@ -248,6 +284,15 @@ impl<'namespace> ReacquiredUnixSqliteFile<'namespace> {
 impl ReacquiredUnixSqliteLock<'_> {
     pub fn verify(&self) -> io::Result<()> {
         self.original.verify()?;
+        self.verify_exclusive_lock()
+    }
+    pub(super) fn verify_in_observation(&self, phase: &NamespaceObservation<'_>,
+        parents: &super::sqlite_observation::SqliteParentObservation<'_>) -> io::Result<()> {
+        phase.require_same(&self.original.namespace)?;
+        self.original.verify_in_observation(phase, parents)?;
+        self.verify_exclusive_lock()
+    }
+    fn verify_exclusive_lock(&self) -> io::Result<()> {
         // SAFETY: reasserts exclusive flock on the same owned open description.
         if unsafe {
             libc::flock(

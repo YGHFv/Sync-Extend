@@ -11,16 +11,16 @@ use std::{
     ffi::{CString, OsStr},
     fs::File,
     io,
-    os::{fd::AsRawFd, unix::fs::FileExt},
+    os::{fd::AsRawFd, unix::fs::{FileExt, MetadataExt}},
     sync::Arc,
 };
 
 pub struct ObservedUnixNativeFile<'namespace> {
-    namespace: NamespaceLoan<'namespace>,
-    parent: Option<Arc<AnchoredParent>>,
-    component: CString,
-    original: Option<File>,
-    captured: FileObservation,
+    pub(super) namespace: NamespaceLoan<'namespace>,
+    pub(super) parent: Option<Arc<AnchoredParent>>,
+    pub(super) component: CString,
+    pub(super) original: Option<File>,
+    pub(super) captured: FileObservation,
     metadata: PortableMetadataCapture,
     maximum: usize,
     private: bool,
@@ -33,10 +33,21 @@ fn acquire<'n>(
     maximum: usize,
     private: bool,
 ) -> io::Result<ObservedUnixNativeFile<'n>> {
+    acquire_with_flags(namespace, parent, name, maximum, private, 0)
+}
+
+fn acquire_with_flags<'n>(
+    namespace: &NamespaceLoan<'n>,
+    parent: &Arc<AnchoredParent>,
+    name: &str,
+    maximum: usize,
+    private: bool,
+    flags: i32,
+) -> io::Result<ObservedUnixNativeFile<'n>> {
     namespace.verify_current()?;
     parent.verify()?;
     let name = component(OsStr::new(name))?;
-    let original = open_child(parent.fd()?, &name, libc::O_RDONLY | libc::O_NONBLOCK)?;
+    let original = open_child(parent.fd()?, &name, libc::O_RDONLY | libc::O_NONBLOCK | flags)?;
     let checked = (|| {
         let captured = observe_fd(original.as_raw_fd())?;
         verify_file(captured, private, maximum)?;
@@ -64,11 +75,8 @@ fn acquire<'n>(
             let mut close = UnixOriginalCloseAttempt::new();
             close.note_error(error);
             close.close_file(original);
-            return Err(close
-                .finish()
-                .err()
-                .expect("original observation first error")
-                .retain_and_report());
+            let failure = close.finish().err().expect("original observation first error");
+            return Err(failure.retain_and_report());
         }
     };
     Ok(ObservedUnixNativeFile {
@@ -81,6 +89,91 @@ fn acquire<'n>(
         maximum,
         private,
     })
+}
+
+/// Read-only, no-atime original for a closed generation capture. The wrapper
+/// exposes neither relocation nor exchange nor a writable SQLite constructor.
+pub struct ReadOnlyUnixNativeFile<'namespace> {
+    original: ObservedUnixNativeFile<'namespace>,
+    accessed: (i64, i64),
+    exclusive: bool,
+}
+
+fn acquire_readonly<'n>(namespace: &NamespaceLoan<'n>, parent: &Arc<AnchoredParent>,
+    name: &str, maximum: usize, private: bool) -> io::Result<ReadOnlyUnixNativeFile<'n>> {
+    let original = acquire_with_flags(namespace, parent, name, maximum, private, libc::O_NOATIME)?;
+    let metadata = match original.original.as_ref().expect("acquired original").metadata() {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            let mut close = UnixOriginalCloseAttempt::new();
+            close.note_error(error);
+            close.append_result(original.close_retaining());
+            return Err(close.finish().err().expect("read-only capture first error").retain_and_report());
+        }
+    };
+    Ok(ReadOnlyUnixNativeFile { original, accessed: (metadata.atime(), metadata.atime_nsec()), exclusive: false })
+}
+
+impl<'n> OriginalUnixNativeRoot<'n> {
+    pub fn read_only_file(&self, name: &str, maximum: usize, private: bool) -> io::Result<ReadOnlyUnixNativeFile<'n>> {
+        self.verify()?;
+        acquire_readonly(&self.namespace, &self.original.original, name, maximum, private)
+    }
+}
+impl<'n> AcquiredUnixChildDirectory<'n> {
+    pub fn read_only_file(&self, name: &str, maximum: usize, private: bool) -> io::Result<ReadOnlyUnixNativeFile<'n>> {
+        self.verify()?;
+        acquire_readonly(&self.namespace, &self.original.original, name, maximum, private)
+    }
+}
+impl ReadOnlyUnixNativeFile<'_> {
+    pub fn into_end_only(mut self) -> super::EndOnlyUnixOriginal {
+        super::EndOnlyUnixOriginal::from_parts(self.original.namespace.take_end_only(),
+            self.original.original.take(), self.original.parent.take())
+    }
+    pub fn verify(&self) -> io::Result<()> {
+        self.original.verify()?;
+        let file = self.original.original.as_ref().expect("verified original");
+        let metadata = file.metadata()?;
+        if (metadata.atime(), metadata.atime_nsec()) != self.accessed {
+            return Err(refuse("read-only original access timestamp changed"));
+        }
+        if self.exclusive {
+            // SAFETY: reassert the lock on this exact retained read-only FD.
+            if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                return Err(io::Error::last_os_error());
+            }
+        }
+        Ok(())
+    }
+    pub fn lock_exclusive(&mut self) -> io::Result<()> {
+        self.verify()?;
+        if !matches!(self.original.component.to_bytes(), b"cas.lock" | b"cas-access.lock" | b"writer.lock")
+            || self.original.bytes()? != 0 {
+            return Err(refuse("read-only empty original coordination file required"));
+        }
+        // SAFETY: a live read-only original FD; flock changes no file bytes.
+        if unsafe { libc::flock(self.original.original.as_ref().expect("verified original").as_raw_fd(),
+            libc::LOCK_EX | libc::LOCK_NB) } != 0 { return Err(io::Error::last_os_error()); }
+        self.exclusive = true;
+        self.verify()
+    }
+    pub fn read_bounded(&self) -> io::Result<Vec<u8>> {
+        self.verify()?;
+        let bytes = self.original.read_bounded()?;
+        self.verify()?;
+        Ok(bytes)
+    }
+    pub fn key(&self) -> io::Result<super::super::UnixProtectedArtifactKey> { self.verify()?; self.original.key() }
+    pub fn parent_key(&self) -> io::Result<super::super::UnixProtectedArtifactKey> { self.verify()?; self.original.parent_key() }
+    pub fn bytes(&self) -> io::Result<u64> { self.verify()?; self.original.bytes() }
+    pub fn metadata(&self) -> io::Result<PortableMetadataCapture> { self.verify()?; self.original.metadata() }
+    pub fn close_retaining(self) -> Result<ClosedUnixOriginalResources, UnixOriginalResourceCloseFailure> {
+        let mut close = UnixOriginalCloseAttempt::new();
+        if let Err(error) = self.verify() { close.note_error(error); }
+        close.append_result(self.original.close_retaining());
+        close.finish()
+    }
 }
 
 impl<'n> OriginalUnixNativeRoot<'n> {
@@ -132,6 +225,55 @@ impl ObservedUnixNativeFile<'_> {
             self.parent.as_ref().ok_or_else(|| refuse("retention member parent closed"))?,
             &self.component, root, relative,
         )
+    }
+    pub fn held_ancestor_descriptors(&self) -> io::Result<usize> {
+        self.verify()?;
+        Ok(self.parent.as_ref().ok_or_else(||refuse("original file parent absent"))?.directories.len())
+    }
+    /// Reports both the callback and actual original verification. Callers
+    /// which own a terminal protocol must preserve both failures.
+    pub fn with_scoped_reader_terminal<T, E>(&self, start: u64, length: u64,
+        read: impl FnOnce(&mut dyn std::io::Read) -> Result<T, E>) -> io::Result<(Result<T, E>, io::Result<()>)> {
+        self.verify()?;
+        let mut reader = super::streaming::ScopedOriginalReader::new(
+            self.original.as_ref().expect("verified original reader"), start, length)?;
+        let result = read(&mut reader);
+        Ok((result, self.verify()))
+    }
+    pub fn with_scoped_reader<T, E: From<io::Error>>(&self, start: u64, length: u64,
+        read: impl FnOnce(&mut dyn std::io::Read) -> Result<T, E>) -> Result<T, E> {
+        self.verify()?;
+        let mut reader = super::streaming::ScopedOriginalReader::new(
+            self.original.as_ref().expect("verified original reader"), start, length)?;
+        let result = read(&mut reader);
+        let verified = self.verify();
+        match result { Err(error) => Err(error), Ok(value) => { verified?; Ok(value) } }
+    }
+    pub fn exchange_with(&mut self, other: &mut super::SealedUnixNativeFile<'_>) -> io::Result<()> {
+        self.verify()?; other.verify()?;
+        let (first, second) = super::file_relocation::exchange(&self.namespace,
+            self.original.as_ref().ok_or_else(|| refuse("original exchange file absent"))?,
+            self.parent.as_mut().ok_or_else(|| refuse("original exchange parent absent"))?, &mut self.component, self.captured,
+            &other.original.namespace, &other.original.original.file, &mut other.original.original.parent,
+            &mut other.original.original.component, other.captured)?;
+        self.captured = first; other.captured = second;
+        self.verify()?; other.verify()
+    }
+    pub fn relocate_to_root(&mut self, target: &OriginalUnixNativeRoot<'_>, name: &str) -> io::Result<()> {
+        let (namespace, parent) = target.relocation_parent()?;
+        self.relocate(namespace, parent, name)
+    }
+    pub fn relocate_to_directory(&mut self, target: &AcquiredUnixChildDirectory<'_>, name: &str) -> io::Result<()> {
+        let (namespace, parent) = target.relocation_parent()?;
+        self.relocate(namespace, parent, name)
+    }
+    fn relocate(&mut self, namespace: &NamespaceLoan<'_>, target: &Arc<AnchoredParent>, name: &str) -> io::Result<()> {
+        self.verify()?;
+        self.captured = super::file_relocation::relocate(&self.namespace,
+            self.original.as_ref().ok_or_else(|| refuse("original relocation file absent"))?,
+            self.parent.as_mut().ok_or_else(|| refuse("original relocation parent absent"))?,
+            &mut self.component, self.captured, namespace, target, name)?;
+        self.verify()
     }
     /// End an old polling observation after external edits. This proves only
     /// descriptor closure, never that its former path/content is unchanged.

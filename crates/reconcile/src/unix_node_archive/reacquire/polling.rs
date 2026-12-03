@@ -140,6 +140,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 "bounded Unix request scope excludes recursive polling",
             ));
         }
+        self.require_uncontrolled_local_turn()?;
         if self.poisoned {
             return Err(ReconcileError::Invariant(
                 "original polling session poisoned",
@@ -158,6 +159,29 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         // Old user-file captures are expected to change. Their actual close is
         // separate from unchanged membership proof; protected data stays held.
         self.poisoned = true;
+        for (slot, directory) in &self.directories {
+            if slot.data || internal(slot) {
+                directory.verify()?;
+            }
+        }
+        for (slot, file) in &self.observed {
+            if slot.data || internal(slot) {
+                file.verify()?;
+            }
+        }
+        for (slot, file) in &self.created {
+            if slot.data || internal(slot) {
+                file.verify()?;
+            }
+        }
+        let record_file = self.record_file.as_ref().ok_or(ReconcileError::Invariant(
+            "original generation record absent",
+        ))?;
+        if ContentId::hash(&record_file.read_bounded()?) != self.record_digest {
+            return Err(ReconcileError::Invariant(
+                "original generation record changed",
+            ));
+        }
         let mut close = UnixOriginalCloseAttempt::new();
         let slots: Vec<_> = self
             .observed
@@ -398,6 +422,13 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 projected_metadata: None,
             });
         }
+        if !operations.is_empty() {
+            let key = budget::Key::observed(self.root(true).key()?);
+            extra.push(budget::Object { role: "ordered_receipt".into(),
+                path: format!("unix-ordered-{}-{}.receipt", record.generation, record.turns),
+                original: key.clone(), parent: key, bytes: 64 * 1024,
+                digest: Some(ContentId::hash(&[])), projected_metadata: None });
+        }
         self.require_next_close_budget(&record, &extra, u32::from(!operations.is_empty()))?;
         if record.objects.len() + extra.len() + 10 > self.bounds.maximum_creations {
             return Err(ReconcileError::ResourceLimit(
@@ -405,6 +436,16 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             ));
         }
         self.verify_listings(&listings)?;
+        // Entry verify proved the record's actual complete Journal rows. Only
+        // a zero-writer scan with that same root may retain its observed digest;
+        // missing CAS chunks/prefixes still take the normal observation path.
+        let no_journal_change = operations.is_empty()
+            && extra.is_empty()
+            && prefixes.is_empty()
+            && self.pending.is_empty()
+            && self.creations.is_empty()
+            && manifest.root()? == self.record.root
+            && self.manifest.root()? == self.record.root;
         // The full observed metadata and immutable inputs already exist here.
         // Prepare and admit physical Journal capacity before the first CAS
         // directory/file creator. Commit still performs its fresh held recheck.
@@ -469,14 +510,20 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             self.record
                 .objects
                 .push(self.describe_created(&slot, "local_intent", &intent)?);
+            self.record_committed_transition(&intent_name)?;
             self.record.turns += 1;
         }
         self.manifest = manifest;
-        let actual = self.journal.as_mut().unwrap().observe_original_session()?;
-        self.record.root = actual.root;
-        self.record.rows = actual.rows;
+        if !no_journal_change {
+            let actual = self.journal.as_mut().unwrap().observe_original_session()?;
+            self.record.root = actual.root;
+            self.record.rows = actual.rows;
+        }
         self.poisoned = false;
         let result = (|| -> Result<_> {
+            if no_journal_change {
+                self.verify_listings(&listings)?;
+            }
             self.verify_manifest_membership()?;
             self.verify()?;
             Ok(crate::ScanResult {

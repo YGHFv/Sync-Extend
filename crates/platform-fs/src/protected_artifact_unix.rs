@@ -746,6 +746,10 @@ impl UnixProtectedArtifactCreator {
 
     pub fn verify_original(&self) -> io::Result<()> {
         self.parent.verify()?;
+        self.verify_original_slot()
+    }
+
+    fn verify_original_slot(&self) -> io::Result<()> {
         let observed = observe_fd(self.file.as_raw_fd())?;
         verify_file(observed, true, MAX_ARTIFACT_BYTES)?;
         if observed.key != self.key || observe_slot(self.parent.fd()?, &self.component)? != observed

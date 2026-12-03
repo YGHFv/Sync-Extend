@@ -16,6 +16,7 @@ pub struct PreparedOriginalUnixLocalCommit {
     timestamp: u64,
     intent: Vec<u8>,
     prediction: planner::PredictedLocalCommit,
+    transition: ordered::OriginalUnixTransitionRecord,
 }
 impl PreparedOriginalUnixLocalCommit {
     pub fn durable_intent_bytes(&self) -> &[u8] {
@@ -149,6 +150,18 @@ pub(super) struct LocalCall<'a> {
     finished: bool,
 }
 impl<'a> LocalCall<'a> {
+    pub(super) fn begin_with(journal: &'a mut Journal, bounds: NodeInspectionBounds,
+        authorizer: for<'context> fn(AuthContext<'context>) -> Authorization) -> Result<Self> {
+        let call = Self::begin(journal, bounds)?;
+        if let Err(error) = call.journal.connection.authorizer(Some(authorizer)) {
+            return match call.finish::<()>(Err(error.into())) {
+                Err(error) => Err(error),
+                Ok(()) => unreachable!("failed original authorizer cannot succeed"),
+            };
+        }
+        Ok(call)
+    }
+
     pub(super) fn begin(journal: &'a mut Journal, bounds: NodeInspectionBounds) -> Result<Self> {
         let budget = crate::original_observation_budget::OriginalObservationBudget::new(bounds);
         let scope = budget.begin()?;
@@ -226,6 +239,11 @@ impl OriginalUnixRestoredJournal<'_> {
         let _execution_scope = self.execution_scope();
         self.check_execution()?;
         let started = Instant::now();
+        if self.retention_control_started {
+            return Err(JournalError::Invariant(
+                "close and reacquire the control generation before original local preparation",
+            ));
+        }
         if self.poisoned {
             return Err(JournalError::Invariant("original Unix Journal failed mutation retained",
             ));
@@ -279,7 +297,7 @@ impl OriginalUnixRestoredJournal<'_> {
         // Fixed-size identities/digests only; complete potentially large inputs
         // were streamed through the bounded hash before any clone or effect.
         let intent = serde_json::to_vec(&(
-            "sync-extend.original-unix-local-intent.v1",
+            "sync-extend.original-unix-local-intent.v2",
             &self.space,
             keys,
             self.next_local_turn,
@@ -287,12 +305,18 @@ impl OriginalUnixRestoredJournal<'_> {
             input,
             bytes,
             timestamp,
+            prediction.retention.intent_digest()?,
         ))?;
         if intent.len() > 4096 {
             return Err(JournalError::Invariant(
                 "bounded original Unix local intent",
             ));
         }
+        let transition = self.reserve_transition(ordered::OriginalUnixTransitionInput::Local {
+            expected: expected_root.cloned(), root: prediction.root.clone(),
+            operations: ordered::operation_ranges(operations)?, timestamp,
+            retention: Some(prediction.retention.intent_digest()?),
+        }, &intent)?;
         let prepared = PreparedOriginalUnixLocalCommit {
             binding: loan.binding()?,
             before,
@@ -303,6 +327,7 @@ impl OriginalUnixRestoredJournal<'_> {
             timestamp,
             intent,
             prediction,
+            transition,
         };
         budget.check()?;
         Ok(prepared)
@@ -325,6 +350,11 @@ impl OriginalUnixRestoredJournal<'_> {
         let committed = (|| -> Result<_> {
         let budget = planner::planning_budget(started, self.bounds)?;
         budget.with_scope(|| -> Result<_> {
+        if self.retention_control_started {
+            return Err(JournalError::Invariant(
+                "original local commit cannot follow retention controls in the same generation",
+            ));
+        }
         self.verify()?;
         // Every binding/setup/mutation/audit/cleanup failure keeps this gate.
         // Only the full successful terminal below clears it.
@@ -350,11 +380,13 @@ impl OriginalUnixRestoredJournal<'_> {
                 .ok_or(JournalError::Invariant("actual Unix Journal absent"))?,
             self.bounds,
         )?;
-        let committed = call.journal.commit_local(
+        let committed = call.journal.commit_local_admitted(
             prepared.expected_root.as_ref(),
             &prepared.manifest,
             &prepared.operations,
             prepared.timestamp,
+            None,
+            Some(&prepared.prediction.retention),
         );
         let root = call.finish(committed)?;
         let actual = self.audit_rows()?;
@@ -396,6 +428,7 @@ impl OriginalUnixRestoredJournal<'_> {
             .session_loan()?
             .verify_durable_intent(intent, &prepared.intent)?;
         budget.check()?;
+        self.complete_transition(prepared.transition, &actual)?;
         Ok((root, actual))
         })
         })();
@@ -409,5 +442,36 @@ impl OriginalUnixRestoredJournal<'_> {
             }
             Err(error) => { self.poisoned = true; Err(error) }
         }
+    }
+}
+
+/// Private fields retain the original mutable borrow through the real durable
+/// receipt handoff. Descriptive roots and digests alone cannot construct it.
+pub struct OriginalUnixCommittedLocal<'owner, 'namespace> {
+    pub(super) owner: &'owner mut OriginalUnixRestoredJournal<'namespace>,
+    pub(super) root: SnapshotId,
+    pub(super) rows: ContentId,
+    pub(super) turn: u32,
+    pub(super) finished: bool,
+}
+impl OriginalUnixCommittedLocal<'_, '_> {
+    pub fn receipt_bytes(&self) -> Result<&[u8]> {
+        self.owner.io.as_ref().ok_or(JournalError::Invariant("committed original IO absent"))?.session_loan()?.verify()?;
+        self.owner.completed_transition.as_deref().ok_or(JournalError::Invariant("committed original receipt absent"))
+    }
+    pub fn finish(mut self, receipt: &SealedUnixNativeFile<'_>) -> Result<super::OriginalUnixJournalObservation> {
+        let loan = self.owner.io.as_ref().ok_or(JournalError::Invariant("committed original IO absent"))?.session_loan()?;
+        loan.verify_durable_intent(receipt, self.owner.completed_transition.as_deref()
+            .ok_or(JournalError::Invariant("committed original receipt absent"))?)?;
+        let keys = loan.observed_keys()?;
+        if self.owner.poisoned || self.owner.next_local_turn != self.turn { return Err(JournalError::Invariant("committed original terminal failed")); }
+        self.owner.completed_transition = None;
+        self.finished = true;
+        Ok(super::OriginalUnixJournalObservation { keys, root: self.root.clone(), rows: self.rows.clone(), local_turns: self.turn })
+    }
+}
+impl Drop for OriginalUnixCommittedLocal<'_, '_> {
+    fn drop(&mut self) {
+        if !self.finished { self.owner.poisoned = true; }
     }
 }

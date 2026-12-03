@@ -1848,6 +1848,7 @@ pub use unix_node_archive::{
     OriginalUnixRestoredNode, PreparedUnixNodeRestore, ReacquiredOriginalUnixNode,
     UnixGenerationReacquireFailure, UnixNodeRestoreBounds, VerifiedUnixInstalledConfig,
     OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest,
+    ClosedPendingUnixPage, OriginalUnixForwardedOutcome, OriginalUnixForwardedRequest,
 };
 
 #[cfg(any(windows, target_os = "linux"))]

@@ -515,7 +515,10 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
         })();
         let actual = match &written { Ok(rows) => Some(rows.clone()), Err(_) => None };
         let result = call.finish(written);
-        if *committed { self.expected = actual.expect("committed exact rows retained"); }
+        if *committed {
+            self.expected = actual.expect("committed exact rows retained");
+            self.retention_control_started = true;
+        }
         if result.is_ok() { self.poisoned = false; }
         result.map(|_| ())
     }

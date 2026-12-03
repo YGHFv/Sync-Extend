@@ -96,7 +96,7 @@ impl Gate {
     }
 }
 
-fn columns(proof: &RemotePublicationProof) -> Result<Vec<Value>> {
+pub(crate) fn columns(proof: &RemotePublicationProof) -> Result<Vec<Value>> {
     proof.verify()?;
     let bytes = serde_json::to_string(proof)?;
     if bytes.len() > crate::MAX_OPERATION_BYTES {

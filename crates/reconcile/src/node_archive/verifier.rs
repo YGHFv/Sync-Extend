@@ -18,6 +18,8 @@ pub struct VerifiedNodeStateArchive {
     pub(crate) inspected_bounds: NodeInspectionBounds,
     pub(crate) journal_digest: ContentId,
     pub(crate) audited_rows: Vec<sync_extend_journal::JournalStoredRow>,
+    // Constructed only by the complete byte-owning archive verification below.
+    pub(super) current_manifest: Option<sync_extend_core_model::Manifest>,
 }
 
 impl VerifiedNodeStateArchive {
@@ -102,6 +104,7 @@ impl FramedNodeArchive {
         let mut original_worktree = None;
         let mut original_config_data: Option<std::path::PathBuf> = None;
         let mut audited_image_rows = None;
+        let mut current_manifest = None;
         let mut protected = std::collections::BTreeSet::new();
         let mut files = FileClosure::new(
             inspection.capacity.inventory.max_rows,
@@ -232,6 +235,20 @@ impl FramedNodeArchive {
                     .prepare("SELECT snapshot_id FROM main.snapshot_prunings")?
                     .query_map([], |row| row.get::<_, String>(0))?
                     .collect::<rusqlite::Result<std::collections::BTreeSet<_>>>()?;
+                if let Some(root) = self.snapshot_id() {
+                    let materialized: bool = database.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM main.snapshots WHERE snapshot_id=?1
+                         AND space_id=?2 AND state='materialized')",
+                        rusqlite::params![root.as_str(), self.space_id().as_str()],
+                        |row| row.get(0),
+                    )?;
+                    if !materialized || pruned.contains(root.as_str()) {
+                        return Err(sync_extend_journal::JournalError::Invariant(
+                            "original current node snapshot absent or pruned",
+                        ));
+                    }
+                    current_manifest = snapshots.get(root.as_str()).cloned();
+                }
                 let mut expected = std::collections::BTreeMap::new();
                 let mut visits = 0usize;
                 for (root, manifest) in &snapshots {
@@ -468,6 +485,7 @@ impl FramedNodeArchive {
             audited_rows: audited_image_rows.ok_or(ReconcileError::Invariant(
                 "node recovered archive summary absent",
             ))?,
+            current_manifest,
             archive: self,
         })
     }

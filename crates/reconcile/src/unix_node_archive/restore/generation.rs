@@ -131,6 +131,7 @@ impl OriginalUnixRestoredNode<'_, '_> {
             database: std::array::from_fn(|index| budget::Key::observed(observed.keys[index + 2])),
             objects,
             runtime_closed_descriptors: None,
+            pending_forwarded: None,
             retention_revision: 0,
             retention_head: None,
             retention_basis: None,

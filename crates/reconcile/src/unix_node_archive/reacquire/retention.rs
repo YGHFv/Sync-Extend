@@ -4,6 +4,12 @@ use super::*;
 use sync_extend_journal::{OriginalUnixRetainedMember, OriginalUnixRetentionBoundary};
 
 impl ReacquiredOriginalUnixNode<'_, '_> {
+    pub(super) fn require_uncontrolled_local_turn(&self) -> Result<()> {
+        if self.pending_forwarded.is_some() || self.history.is_some() || !self.history_pending.is_empty() {
+            return Err(ReconcileError::Invariant("complete the current forwarded page or close the retention owner before another turn"));
+        }
+        Ok(())
+    }
     pub(super) fn verify_history_members(&self) -> Result<()> {
         for member in self.history_pending.values() { member.verify()?; }
         if let Some(history) = &self.history { history.verify_members()?; }
@@ -25,9 +31,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             .original_retention_control_budget()?;
         let result = budget.with_scope(|| -> Result<_> {
             self.verify()?;
-            if self.history.is_some() || !self.history_pending.is_empty() {
-                return Err(ReconcileError::Invariant("one original generation retention owner"));
-            }
+            self.require_uncontrolled_local_turn()?;
             // Check the expanded terminal spelling before SQL or custody moves.
             let mut future = self.record.clone();
             let widest = ContentId::hash(&[]);

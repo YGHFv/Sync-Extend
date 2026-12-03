@@ -39,7 +39,7 @@ fn invalid() -> JournalError {
     JournalError::Invariant("forwarded inbox independent identity/signature/provenance")
 }
 
-fn values(envelope: &ForwardedPageEnvelope) -> Result<Vec<Value>> {
+pub(crate) fn values(envelope: &ForwardedPageEnvelope) -> Result<Vec<Value>> {
     let signed = &envelope.signed_page;
     let page = &signed.page;
     signed

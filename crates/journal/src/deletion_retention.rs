@@ -18,6 +18,7 @@ use sync_extend_core_model::{
 };
 
 pub(crate) mod archive;
+pub(crate) mod original_commit;
 mod capacity;
 pub(crate) mod physical;
 pub(crate) mod schema;
@@ -965,7 +966,7 @@ impl Journal {
         Ok(result)
     }
 
-    fn admit_effective_observations(
+    pub(crate) fn admit_effective_observations(
         &self,
         space: &SpaceId,
         expected_root: &SnapshotId,

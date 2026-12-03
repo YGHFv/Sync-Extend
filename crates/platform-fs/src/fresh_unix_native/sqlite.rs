@@ -21,6 +21,9 @@ use std::{
 
 #[path = "sqlite_callbacks.rs"]
 mod callbacks;
+#[path = "sqlite_read_stability.rs"]
+mod read_stability;
+pub use read_stability::OriginalUnixSqliteReadStability;
 /// Permanent dispatch payloads are capped at 1024 * 512 bytes, excluding the
 /// allocator's bookkeeping. Names never repeat; consumed slots are not reused.
 pub const FRESH_UNIX_SQLITE_MAX_REGISTRATIONS: u64 =
@@ -60,11 +63,9 @@ impl State<'_> {
         if self.poisoned.get() {
             return Err(refuse("original Unix SQLite owner is poisoned"));
         }
-        self.coordination.verify()?;
-        for file in &self.files {
-            file.verify()?;
-        }
-        Ok(())
+        self.files[0].namespace().with_observation(|phase| {
+            super::sqlite_observation::verify_resources(phase, &self.files, &self.coordination)
+        })
     }
 
     fn unmap(&self) -> io::Result<()> {

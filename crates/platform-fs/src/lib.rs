@@ -111,6 +111,10 @@ mod windows;
 mod original_sqlite_dispatch;
 #[cfg(target_os = "linux")]
 pub use protected_artifact_unix::fresh_native::{
+    AdmittedOriginalUnixSubtree, EndOnlyUnixOriginal,
+    OriginalUnixSqliteReadStability, OriginalUnixSubtree, OriginalUnixSubtreeAncestorBinding,
+    OriginalUnixSubtreeBinding, OriginalUnixSubtreeDirectoryBinding, OriginalUnixSubtreeFailure,
+    OriginalUnixSubtreeFileBinding, ReadOnlyUnixNativeFile, StreamedUnixNativeContent,
     AcquiredUnixChildDirectory, AcquiredUnixChildDirectoryFailure, FailedUnixNativeFileCreation,
     FreshUnixNativeFile, FreshUnixNativeFileFailure, FreshUnixNativeSqliteIo,
     FreshUnixNativeSqliteIoFailure, FreshUnixSqliteOpenScope, ObservedUnixNativeFile,

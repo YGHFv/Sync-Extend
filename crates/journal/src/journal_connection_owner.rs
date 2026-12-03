@@ -9,6 +9,8 @@ use sync_extend_platform_fs::{OriginalReadonlySqliteConnection, WindowsOriginalC
 /// failure keeps an empty slot; no substitute memory DB or native open exists.
 pub(crate) struct JournalConnectionOwner {
     original: JournalConnectionKind,
+    #[cfg(target_os = "linux")]
+    identity: std::sync::Arc<()>,
     inspection_budget: Option<crate::original_observation_budget::OriginalObservationBudget>,
     #[cfg(windows)]
     observation_terminal: crate::original_observation_terminal::OriginalObservationTerminal,
@@ -24,6 +26,8 @@ impl From<Connection> for JournalConnectionOwner {
     fn from(original: Connection) -> Self {
         Self {
             original: JournalConnectionKind::Ordinary(Some(original)),
+            #[cfg(target_os = "linux")]
+            identity: std::sync::Arc::new(()),
             inspection_budget: None,
             #[cfg(windows)]
             observation_terminal: Default::default(),
@@ -31,7 +35,23 @@ impl From<Connection> for JournalConnectionOwner {
     }
 }
 
+#[cfg(target_os = "linux")]
+pub(crate) struct JournalConnectionIdentity(std::sync::Weak<()>);
+#[cfg(target_os = "linux")]
+impl JournalConnectionIdentity {
+    pub(crate) fn address(&self) -> usize { self.0.as_ptr() as usize }
+    pub(crate) fn matches(&self, owner: &JournalConnectionOwner) -> bool {
+        owner.is_present() && std::ptr::eq(self.0.as_ptr(), std::sync::Arc::as_ptr(&owner.identity))
+    }
+}
+
 impl JournalConnectionOwner {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn identity(&self) -> crate::Result<JournalConnectionIdentity> {
+        if !self.is_present() { return Err(JournalError::Invariant("original connection identity absent")); }
+        Ok(JournalConnectionIdentity(std::sync::Arc::downgrade(&self.identity)))
+    }
+
     pub(crate) fn is_present(&self) -> bool {
         self.original_ref().is_some()
     }
@@ -48,6 +68,8 @@ impl JournalConnectionOwner {
     pub(crate) fn from_original_readonly(original: OriginalReadonlySqliteConnection) -> Self {
         Self {
             original: JournalConnectionKind::Readonly(original),
+            #[cfg(target_os = "linux")]
+            identity: std::sync::Arc::new(()),
             inspection_budget: None,
             #[cfg(windows)]
             observation_terminal: Default::default(),
@@ -204,7 +226,12 @@ impl JournalConnectionOwner {
 
     pub(crate) fn take_original(&mut self) -> Option<Connection> {
         match &mut self.original {
-            JournalConnectionKind::Ordinary(original) => original.take(),
+            JournalConnectionKind::Ordinary(original) => {
+                let connection = original.take();
+                #[cfg(target_os = "linux")]
+                if connection.is_some() { self.identity = std::sync::Arc::new(()); }
+                connection
+            },
             #[cfg(windows)]
             JournalConnectionKind::Readonly(_) => None,
         }

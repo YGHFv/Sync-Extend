@@ -78,6 +78,8 @@ pub(super) struct Record {
     #[serde(deserialize_with = "objects")]
     pub(super) objects: Vec<Object>,
     pub(super) runtime_closed_descriptors: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) pending_forwarded: Option<super::reacquire::PendingForwardedPage>,
     #[serde(default, skip_serializing_if = "retention_zero")]
     pub(super) retention_revision: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,6 +142,7 @@ fn objects<'de, D: serde::Deserializer<'de>>(
 }
 
 pub(super) fn encode(record: &Record) -> Result<Vec<u8>> {
+    if let Some(pending) = &record.pending_forwarded { pending.validate(record)?; }
     if record.version != 1
         || record.generation >= MAX_GENERATIONS
         || (record.generation == 0) != record.predecessor.is_none()

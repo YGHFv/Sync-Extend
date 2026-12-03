@@ -2,6 +2,7 @@ use crate::{JournalError, MAX_OPERATION_BYTES, Result, SCHEMA_VERSION};
 use rusqlite::{Connection, types::ValueRef};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Write;
 use sync_extend_core_model::ContentId;
 
 use super::{
@@ -290,6 +291,116 @@ fn validate_text(raw: &[u8], kind: ColumnKind) -> Result<&str> {
     Ok(text)
 }
 
+// These helpers change encoding work, never the v1 fingerprint bytes. All
+// columns below still come from the actual complete typed row read. There is
+// no row, source, snapshot, connection or cross-transaction cache.
+const ROW_FINGERPRINT_DOMAIN: &str = "sync-extend.actual-journal-row-values.v1";
+
+const fn fingerprint_decimal_bytes() -> [([u8; 4], usize); 256] {
+    let mut values = [([0; 4], 0); 256];
+    let mut value = 0;
+    while value < 256 {
+        let mut text = [b',', 0, 0, 0];
+        let length;
+        if value >= 100 {
+            text[1] = b'0' + (value / 100) as u8;
+            text[2] = b'0' + ((value / 10) % 10) as u8;
+            text[3] = b'0' + (value % 10) as u8;
+            length = 4;
+        } else if value >= 10 {
+            text[1] = b'0' + (value / 10) as u8;
+            text[2] = b'0' + (value % 10) as u8;
+            length = 3;
+        } else {
+            text[1] = b'0' + value as u8;
+            length = 2;
+        }
+        values[value] = (text, length);
+        value += 1;
+    }
+    values
+}
+
+const FINGERPRINT_DECIMAL_BYTES: [([u8; 4], usize); 256] = fingerprint_decimal_bytes();
+
+struct RowFingerprintOutput<'a>(&'a mut blake3::Hasher);
+impl Write for RowFingerprintOutput<'_> {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.update(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        // This sink has no buffered bytes or fallible underlying IO. Dropping
+        // it cannot hide a pending BufWriter flush or a native resource close.
+        Ok(())
+    }
+}
+
+fn write_fingerprint_bytes(output: &mut impl Write, bytes: &[u8]) -> Result<()> {
+    output.write_all(b"[")?;
+    let mut first = true;
+    // Each byte occupies at most a comma and three decimal digits. The fixed
+    // buffer never grows with the original BLOB or its expanded JSON spelling.
+    let mut encoded = [0; 16_384];
+    for chunk in bytes.chunks(4096) {
+        crate::OriginalStorageControlBudget::check_enclosing()?;
+        let mut used = 0;
+        for byte in chunk {
+            let (digits, length) = &FINGERPRINT_DECIMAL_BYTES[usize::from(*byte)];
+            let digits = &digits[usize::from(first)..*length];
+            encoded[used..used + digits.len()].copy_from_slice(digits);
+            used += digits.len();
+            first = false;
+        }
+        output.write_all(&encoded[..used])?;
+    }
+    output.write_all(b"]")?;
+    Ok(())
+}
+
+fn row_values_fingerprint(
+    table: &str,
+    primary_key: &[String],
+    columns: &[JournalStorageColumn],
+) -> Result<ContentId> {
+    if !columns.iter().any(|column| matches!(&column.value, JournalStorageColumnValue::Bytes(_))) {
+        return hash(&(ROW_FINGERPRINT_DOMAIN, table, primary_key, columns));
+    }
+    crate::OriginalStorageControlBudget::check_enclosing()?;
+    let mut hash = blake3::Hasher::new();
+    {
+        let mut output = RowFingerprintOutput(&mut hash);
+        output.write_all(b"[")?;
+        serde_json::to_writer(&mut output, ROW_FINGERPRINT_DOMAIN)?;
+        output.write_all(b",")?;
+        serde_json::to_writer(&mut output, table)?;
+        output.write_all(b",")?;
+        serde_json::to_writer(&mut output, primary_key)?;
+        output.write_all(b",[")?;
+        for (index, column) in columns.iter().enumerate() {
+            if index != 0 {
+                output.write_all(b",")?;
+            }
+            if let JournalStorageColumnValue::Bytes(bytes) = &column.value {
+                // Match JournalStorageColumn's declared field order and the
+                // adjacently tagged snake_case Bytes variant exactly. Every
+                // string and every non-BLOB value keeps the derived serializer.
+                output.write_all(b"{\"name\":")?;
+                serde_json::to_writer(&mut output, &column.name)?;
+                output.write_all(b",\"value\":{\"type\":\"bytes\",\"value\":")?;
+                write_fingerprint_bytes(&mut output, bytes)?;
+                output.write_all(b"}}")?;
+            } else {
+                serde_json::to_writer(&mut output, column)?;
+            }
+        }
+        output.write_all(b"]]")?;
+        output.flush()?;
+    }
+    crate::OriginalStorageControlBudget::check_enclosing()?;
+    Ok(ContentId::from_hasher(&hash))
+}
+
 fn read_row(table: &TableSpec, row: &rusqlite::Row<'_>) -> Result<JournalStoredRow> {
     let mut columns = Vec::new();
     let mut key = BTreeMap::new();
@@ -336,12 +447,7 @@ fn read_row(table: &TableSpec, row: &rusqlite::Row<'_>) -> Result<JournalStoredR
     if primary_key.is_empty() {
         return Err(invalid("storage inventory primary key missing"));
     }
-    let fingerprint = hash(&(
-        "sync-extend.actual-journal-row-values.v1",
-        table.name,
-        &primary_key,
-        &columns,
-    ))?;
+    let fingerprint = row_values_fingerprint(table.name, &primary_key, &columns)?;
     Ok(JournalStoredRow {
         table: table.name,
         primary_key,

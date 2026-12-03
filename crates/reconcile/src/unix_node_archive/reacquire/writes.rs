@@ -5,6 +5,11 @@ use sync_extend_core_model::{
 
 impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
     pub(super) fn create(&mut self, slot: &Slot, bytes: &[u8]) -> Result<()> {
+        self.create_with_metadata(slot, bytes, None)
+    }
+    pub(super) fn create_with_metadata(&mut self, slot: &Slot, bytes: &[u8], metadata: Option<&sync_extend_core_model::PortableEntryMetadata>) -> Result<()> {
+        let projected = metadata.map(crate::filesystem::projected_metadata).transpose()?;
+        let requested = projected.as_ref().map(crate::filesystem::platform_metadata_for_apply).transpose()?;
         self.check_execution()?;
         let parent = slot.parent();
         let result = if parent.parts.is_empty() {
@@ -33,8 +38,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         self.check_execution()?;
         let created = self.creations.pop().unwrap();
         let sealed = match self.execution_deadline {
-            Some(end) => created.seal_projected_metadata_until(&[bytes], None, end),
-            None => created.seal_projected_metadata(&[bytes], None),
+            Some(end) => created.seal_projected_metadata_until(&[bytes], requested.as_ref(), end),
+            None => created.seal_projected_metadata(&[bytes], requested.as_ref()),
         }.map_err(|mut f| {
                 let error = share_native_io(&mut f.error);
                 if let Some(file) = f.original.take() {
@@ -43,6 +48,10 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 error
             })?;
         self.created.insert(slot.clone(), sealed);
+        if let Some(expected) = projected {
+            let observed = crate::filesystem::portable_metadata_from_capture(self.created[slot].metadata()?)?;
+            if !expected.matches_observed(&observed) { return Err(ReconcileError::Unstable); }
+        }
         self.check_execution()?;
         Ok(())
     }
@@ -75,6 +84,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         name: &str,
         bytes: &[u8],
     ) -> Result<sync_extend_core_model::SnapshotId> {
+        self.require_uncontrolled_local_turn()?;
         self.verify()?;
         let path = PortablePath::new(name)?;
         if path.as_str().contains('/')
@@ -232,6 +242,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         self.record
             .objects
             .push(self.describe_created(&intent_slot, "local_intent", &intent)?);
+        self.record_committed_transition(&intent_name)?;
         self.record.turns += 1;
         self.manifest = manifest;
         let observed = self.journal.as_mut().unwrap().observe_original_session()?;
@@ -246,5 +257,63 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             self.poisoned = true;
         }
         result
+    }
+}
+
+impl ReacquiredOriginalUnixNode<'_, '_> {
+    pub(super) fn admit_new_file_native_limits(&self, path: &PortablePath, length: u64,
+        limits: &sync_extend_core_model::limits::LocalLimits) -> Result<()> {
+        limits.validate()?;
+        if self.poisoned { return Err(ReconcileError::Invariant("Unix generation session poisoned")); }
+        self.verify_native_resources()?;
+        if length > self.bounds.maximum_file_bytes.min(limits.max_file_bytes).min(limits.max_staging_bytes).min(32 * 1024 * 1024)
+            || self.manifest.entries.values().any(|entry| entry.path.collision_key() == path.collision_key()) {
+            return Err(ReconcileError::ResourceLimit("Unix original upload file admission"));
+        }
+        let chunks = usize::try_from(length.div_ceil(sync_extend_cas::MIN_CHUNK as u64))
+            .map_err(|_| ReconcileError::ResourceLimit("Unix upload chunk count"))?;
+        let old_chunks = self.manifest.entries.values().filter_map(|entry| entry.content.as_ref())
+            .try_fold(0usize, |n, content| n.checked_add(content.chunks.len()))
+            .ok_or(ReconcileError::ResourceLimit("Unix current chunk count"))?;
+        if self.manifest.entries.len() >= limits.max_scan_entries
+            || old_chunks.checked_add(chunks).is_none_or(|count| count > limits.max_scan_chunks)
+            || self.record.objects.len().checked_add(3 + chunks.saturating_mul(2))
+                .is_none_or(|count| count > limits.max_storage_entries) {
+            return Err(ReconcileError::ResourceLimit("configured complete Unix upload membership"));
+        }
+        let parts: Vec<_> = path.as_str().split('/').collect();
+        if [".sync-extend", ".git", ".sync-tmp"].iter().any(|n| parts[0].eq_ignore_ascii_case(n)) {
+            return Err(ReconcileError::Invariant("Unix upload reserved path"));
+        }
+        let slot = Slot::new(false, &parts);
+        if parts.len() > 1 && !self.directories.contains_key(&slot.parent()) {
+            return Err(ReconcileError::Invariant("Unix upload original parent absent"));
+        }
+        let logical = self.manifest.entries.values().filter_map(|entry| entry.content.as_ref()).try_fold(length, |n, content| n.checked_add(content.length))
+            .filter(|n| *n <= self.bounds.maximum_total_bytes && *n <= limits.max_scan_bytes).ok_or(ReconcileError::ResourceLimit("Unix complete upload byte admission"))?;
+        let _ = logical;
+        self.require_next_close_budget(&self.record, &[], 1)
+    }
+    pub(super) fn admit_replacement_native_limits(&self, path: &PortablePath, length: u64,
+        limits: &sync_extend_core_model::limits::LocalLimits) -> Result<()> {
+        limits.validate()?;
+        if self.poisoned { return Err(ReconcileError::Invariant("Unix generation session poisoned")); }
+        self.verify_native_resources()?;
+        let old = self.manifest.entries.values().find(|entry| entry.path == *path)
+            .filter(|entry| entry.kind == EntryKind::File).ok_or(ReconcileError::Invariant("original replacement file absent"))?;
+        let old_length = old.content.as_ref().ok_or(ReconcileError::Invariant("original replacement content absent"))?.length;
+        let total = self.manifest.entries.values().filter_map(|entry| entry.content.as_ref()).try_fold(0u64, |n, c| n.checked_add(c.length))
+            .and_then(|n| n.checked_sub(old_length)).and_then(|n| n.checked_add(length))
+            .filter(|n| *n <= limits.max_scan_bytes).ok_or(ReconcileError::ResourceLimit("Unix replacement total bytes"))?;
+        let _ = total;
+        let chunks = usize::try_from(length.div_ceil(sync_extend_cas::MIN_CHUNK as u64)).map_err(|_| ReconcileError::ResourceLimit("replacement chunk count"))?;
+        let old_chunks = self.manifest.entries.values().filter(|entry| entry.path != *path).filter_map(|entry| entry.content.as_ref())
+            .try_fold(0usize, |n, c| n.checked_add(c.chunks.len())).ok_or(ReconcileError::ResourceLimit("replacement total chunks"))?;
+        if length > self.bounds.maximum_file_bytes.min(limits.max_file_bytes).min(limits.max_staging_bytes).min(32 * 1024 * 1024)
+            || old_chunks.checked_add(chunks).is_none_or(|n| n > limits.max_scan_chunks)
+            || self.record.objects.len().checked_add(3 + chunks.saturating_mul(2)).is_none_or(|n| n > limits.max_storage_entries) {
+            return Err(ReconcileError::ResourceLimit("complete Unix replacement admission"));
+        }
+        self.require_next_close_budget(&self.record, &[], 1)
     }
 }

@@ -3,7 +3,8 @@ use super::super::{
     AnchoredParent, ClosedUnixOriginalResources, UnixOriginalResourceCloseFailure,
     UnixProtectedArtifactKey,
 };
-use super::namespace::NamespaceLoan;
+use super::namespace::{NamespaceLoan, NamespaceObservation};
+use super::sqlite_observation::SqliteParentObservation;
 use super::{
     FreshUnixNativeFile, OriginalUnixCasSentinel, ReacquiredUnixSqliteFile,
     ReacquiredUnixSqliteLock,
@@ -15,6 +16,14 @@ pub(super) enum SqliteOriginalFile<'namespace> {
     Acquired(ReacquiredUnixSqliteFile<'namespace>),
 }
 impl<'namespace> SqliteOriginalFile<'namespace> {
+    pub(super) fn verify_in_observation(&self, phase: &NamespaceObservation<'_>,
+        parents: &SqliteParentObservation<'_>) -> io::Result<()> {
+        phase.require_same(self.namespace())?;
+        match self {
+            Self::Created(v) => v.verify_in_observation(phase, parents),
+            Self::Acquired(v) => v.verify_in_observation(phase, parents),
+        }
+    }
     pub(super) fn verify(&self) -> io::Result<()> {
         match self {
             Self::Created(v) => v.verify(),
@@ -72,6 +81,14 @@ pub(super) enum SqliteCoordination<'namespace> {
     Acquired(ReacquiredUnixSqliteLock<'namespace>),
 }
 impl<'namespace> SqliteCoordination<'namespace> {
+    pub(super) fn verify_in_observation(&self, phase: &NamespaceObservation<'_>,
+        parents: &SqliteParentObservation<'_>) -> io::Result<()> {
+        phase.require_same(self.namespace())?;
+        match self {
+            Self::Created(v) => v.verify_in_observation(phase, parents),
+            Self::Acquired(v) => v.verify_in_observation(phase, parents),
+        }
+    }
     pub(super) fn verify(&self) -> io::Result<()> {
         match self {
             Self::Created(v) => v.verify(),

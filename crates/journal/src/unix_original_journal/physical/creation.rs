@@ -88,7 +88,12 @@ impl OriginalUnixRestoredJournal<'_> {
             if current.is_none() {
                 return Err(JournalError::Invariant("original Unix creation description baseline differs"));
             }
-            planner::require_deterministic_policy(&self.expected, &self.space)?;
+            // A read-only real-clock precheck refuses an already backwards or
+            // unknown clock before any native creator. The later complete
+            // planning call owns its one observation through live commit.
+            let retention = crate::deletion_retention::original_commit::OriginalCommitRetention::capture(
+                &self.expected, &self.space,
+            )?;
             let sequence = baseline.version_vector.get(device).checked_add(1)
                 .ok_or(JournalError::Invariant("original Unix creation sequence overflow"))?;
             crate::sql_integer(sequence)?;
@@ -135,6 +140,15 @@ impl OriginalUnixRestoredJournal<'_> {
             changes[4].events = 1;
             changes[4].record = changes[4].record.max(record(3, 104)?);
             changes[5].events = mul(pins, count(self.expected.iter().filter(|row| row.table() == "gc_marks").count())?)?;
+            if retention.enabled() {
+                // Before actual metadata exists, reserve each schema-enforced
+                // complete record maximum. Existing observations remain
+                // immutable; reserving every current tombstone also covers an
+                // older current whose deletion age is still unknown.
+                changes[7].record = changes[7].record.max(record(5, 4096 + 32 + 8 + 8 + 64)?);
+                changes[8].events = count(baseline.tombstones.len())?;
+                changes[8].record = changes[8].record.max(record(8, 4096 + 32 + 64 + 32 + 64 + 8 + 8 + 64)?);
+            }
             self.require_physical_mutations(changes)?;
             budget.check()
         });

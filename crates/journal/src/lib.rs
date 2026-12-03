@@ -97,6 +97,8 @@ pub use fresh_native_wal::{
 mod unix_original_journal;
 #[cfg(target_os = "linux")]
 pub use unix_original_journal::{
+    OriginalUnixCommittedReceive, OriginalUnixForwardedSubtreePlan, OriginalUnixTransitionInput,
+    OriginalUnixTransitionRecord, PreparedOriginalUnixForwardedOperation, PreparedOriginalUnixMetadataReceive,
     OriginalUnixHistoryRetention, OriginalUnixJournalObservation, OriginalUnixPlannerCloseFailure,
     OriginalUnixRestoredJournal, OriginalUnixRetainedMember, OriginalUnixRetentionBoundary,
     OriginalUnixRestoredJournalFailure, PreparedOriginalUnixLocalCommit,
@@ -2540,16 +2542,31 @@ impl Journal {
 
     // Trusted local transport only. Authentication must precede this API in M2.
     pub fn receive(&mut self, op: &Operation) -> Result<ReceiveOutcome> {
-        self.receive_inner(op, false)
+        self.receive_inner(op, false, None)
     }
 
     /// Worktree-free storage still uses exact full inventory and receive projections.
     /// Current origin authentication and durable envelope retention precede this API.
     pub fn receive_storage(&mut self, op: &Operation) -> Result<ReceiveOutcome> {
-        self.receive_inner(op, true)
+        self.receive_inner(op, true, None)
     }
 
-    fn receive_inner(&mut self, op: &Operation, storage: bool) -> Result<ReceiveOutcome> {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn receive_archived_metadata(&mut self, op: &Operation, bounds: NodeInspectionBounds) -> Result<ReceiveOutcome> {
+        if self.connection.path().is_some_and(|path| !path.is_empty()) {
+            return Err(JournalError::Invariant("archived receive requires planning memory"));
+        }
+        bounds.validate()?;
+        self.receive_inner(op, false, Some((bounds, true)))
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn receive_original_metadata(&mut self, op: &Operation, bounds: NodeInspectionBounds) -> Result<ReceiveOutcome> {
+        bounds.validate()?;
+        self.receive_inner(op, false, Some((bounds, false)))
+    }
+
+    fn receive_inner(&mut self, op: &Operation, storage: bool, archived_planning: Option<(NodeInspectionBounds, bool)>) -> Result<ReceiveOutcome> {
         op.validate()?;
         let json = serde_json::to_string(op)?;
         if json.len() > MAX_OPERATION_BYTES || op.payload.origin_seq > i64::MAX as u64 {
@@ -2559,7 +2576,11 @@ impl Journal {
         let tx =
             Transaction::new_unchecked(&self.connection, rusqlite::TransactionBehavior::Immediate)?;
         let view = self.read_view();
-        let before = if storage {
+        let before = if let Some((bounds, planning)) = archived_planning {
+            if planning { backup_image::audit_archived_capacity(&tx, &op.payload.space_id, bounds)? }
+            else { JournalReadView { connection: &tx, dav_read_charge_cache: None }
+                .audit_original_provenance_capacity(&op.payload.space_id, bounds.max_entries, bounds.capacity)? }
+        } else if storage {
             view.audit_storage_receive_capacity(&op.payload.space_id, bounds)?
         } else {
             view.audit_receive_capacity(&op.payload.space_id, bounds)?
@@ -2605,7 +2626,11 @@ impl Journal {
             [op.op_id.as_str()],
             |r| r.get(0),
         )?;
-        let after = if storage {
+        let after = if let Some((bounds, planning)) = archived_planning {
+            if planning { backup_image::audit_archived_capacity(&tx, &op.payload.space_id, bounds)? }
+            else { JournalReadView { connection: &tx, dav_read_charge_cache: None }
+                .audit_original_provenance_capacity(&op.payload.space_id, bounds.max_entries, bounds.capacity)? }
+        } else if storage {
             view.audit_storage_receive_capacity(&op.payload.space_id, bounds)?
         } else {
             view.audit_receive_capacity(&op.payload.space_id, bounds)?
@@ -2622,7 +2647,7 @@ impl Journal {
         operations: &[Operation],
         timestamp: u64,
     ) -> Result<SnapshotId> {
-        self.commit_local_admitted(expected_root, manifest, operations, timestamp, None)
+        self.commit_local_admitted(expected_root, manifest, operations, timestamp, None, None)
     }
 
     /// Commit optional local observations atomically with the exact visible tree.
@@ -2642,6 +2667,7 @@ impl Journal {
             operations,
             timestamp,
             Some((observations, max_entries)),
+            None,
         )
     }
 
@@ -2834,6 +2860,7 @@ impl Journal {
         operations: &[Operation],
         timestamp: u64,
         observations: Option<(&persisted_rename::RenameObservationMap, usize)>,
+        original_retention: Option<&deletion_retention::original_commit::OriginalCommitRetention>,
     ) -> Result<SnapshotId> {
         sql_integer(timestamp)?;
         manifest.validate()?;
@@ -2897,6 +2924,9 @@ impl Journal {
             Transaction::new_unchecked(&self.connection, rusqlite::TransactionBehavior::Immediate)?;
         let view = self.read_view();
         let before = view.audit_local_commit_capacity(&manifest.space_id, bounds)?;
+        if let Some(retention) = original_retention {
+            retention.verify_before(&manifest.space_id, &before.rows)?;
+        }
         if observations.is_some() && view.state("worktree")?.is_none() {
             return Err(JournalError::Invariant(
                 "observed commit requires initialized worktree",
@@ -2938,8 +2968,13 @@ impl Journal {
         }
         let after = view.audit_local_commit_capacity(&manifest.space_id, bounds)?;
         projection.receipt(&after)?;
+        if let Some(retention) = original_retention {
+            retention.apply_in_transaction(self, &tx, manifest, &after)?;
+        }
         tx.commit()?;
-        self.observe_after_current(&manifest.space_id, &root)?;
+        if original_retention.is_none() {
+            self.observe_after_current(&manifest.space_id, &root)?;
+        }
         Ok(root)
     }
 

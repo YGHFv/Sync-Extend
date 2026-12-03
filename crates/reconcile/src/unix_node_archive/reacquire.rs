@@ -19,7 +19,16 @@ mod writes;
 mod create_request;
 mod create_admission;
 pub use create_request::{OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest};
-pub use close::ClosedReacquiredUnixGeneration;
+mod metadata;
+mod file_mutation;
+mod collections;
+mod forwarded_chunks;
+mod forwarded;
+mod forwarded_subtree;
+mod forwarded_request;
+pub use forwarded_request::{OriginalUnixForwardedOutcome, OriginalUnixForwardedRequest};
+pub(in crate::unix_node_archive) use forwarded::PendingForwardedPage;
+pub use close::{ClosedReacquiredUnixGeneration, ClosedPendingUnixPage};
 
 pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     archive: &'archive VerifiedNodeStateArchive,
@@ -27,7 +36,6 @@ pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     record_digest: ContentId,
     manifest: Manifest,
     bounds: UnixNodeRestoreBounds,
-    inspection: NodeInspectionBounds,
     data: Option<OriginalUnixNativeRoot<'namespace>>,
     worktree: Option<OriginalUnixNativeRoot<'namespace>>,
     directories: BTreeMap<Slot, AcquiredUnixChildDirectory<'namespace>>,
@@ -50,6 +58,7 @@ pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     history: Option<sync_extend_journal::OriginalUnixHistoryRetention<'namespace>>,
     history_pending: BTreeMap<ContentId, sync_extend_journal::OriginalUnixRetainedMember<'namespace>>,
     execution_deadline: Option<std::time::Instant>,
+    pending_forwarded: Option<PendingForwardedPage>,
 }
 pub struct UnixGenerationReacquireFailure<'archive, 'namespace> {
     pub error: ReconcileError,
@@ -118,10 +127,12 @@ impl Drop for UnixGenerationReacquireFailure<'_, '_> {
         }
     }
 }
+fn io(error: std::io::Error) -> ReconcileError { ReconcileError::Io(error) }
 fn slot(object: &budget::Object) -> Result<Slot> {
     let data = match object.role.as_str() {
         "data_directory" | "data_file" | "data_lock" | "restore_intent" | "local_intent"
-        | "generation_record" => true,
+        | "generation_record" | "forwarded_intent" | "metadata_intent" | "ordered_receipt"
+        | "forwarded_subtree_plan" | "forwarded_subtree_native" => true,
         "work_directory" | "work_file" | "work_lock" => false,
         _ => {
             return Err(ReconcileError::Invariant(
@@ -174,7 +185,7 @@ impl VerifiedNodeStateArchive {
         UnixGenerationReacquireFailure<'archive, 'namespace>,
     > {
         self.reacquire_unix_generation_for_create(
-            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None,
+            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, None,
         )
     }
 
@@ -195,7 +206,7 @@ impl VerifiedNodeStateArchive {
         UnixGenerationReacquireFailure<'archive, 'namespace>,
     > {
         self.reacquire_unix_generation_for_create(
-            namespace, data, worktree, generation, expected_record, inspection, bounds, None, Some(deadline),
+            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, Some(deadline),
         )
     }
 
@@ -208,6 +219,7 @@ impl VerifiedNodeStateArchive {
         expected_record: &ContentId,
         inspection: NodeInspectionBounds,
         bounds: UnixNodeRestoreBounds,
+        forwarded_request: Option<&OriginalUnixForwardedRequest<'_>>,
         request: Option<&OriginalUnixRootFileRequest<'_>>,
         execution_deadline: Option<std::time::Instant>,
     ) -> std::result::Result<
@@ -268,17 +280,23 @@ impl VerifiedNodeStateArchive {
                     );
                     request.verify_closed_record(self, &record, expected_record, prior)?;
                 }
+                if let Some(forwarded) = forwarded_request {
+                    forwarded.verify_closed_record(self, &record, expected_record, &bounds)?;
+                } else if record.pending_forwarded.is_some() {
+                    return Err(ReconcileError::Invariant("Unix closed pending page requires prepared exact request before writer"));
+                }
                 let manifest = current_manifest(self, inspection, execution_deadline)?;
-                if record.generation == 0 && record.root != manifest.root()? {
+                let archive_root = manifest.root()?;
+                if record.generation == 0 && record.root != archive_root {
                     return Err(ReconcileError::Invariant(
                         "initial Unix generation manifest differs",
                     ));
                 }
                 super::plan::check_execution(execution_deadline)?;
-                Ok((record, manifest))
+                Ok((record, manifest, archive_root))
             })()
         })();
-        let (record, manifest) = match prepare {
+        let (record, manifest, archive_root) = match prepare {
             Ok(value) => value,
             Err(error) => {
                 let mut close = UnixOriginalCloseAttempt::new();
@@ -298,13 +316,13 @@ impl VerifiedNodeStateArchive {
         };
         let data = early_data.take().expect("actual early root");
         let record_file = early_record.take().expect("actual early record");
+        let pending_forwarded = record.pending_forwarded.clone();
         let mut node = ReacquiredOriginalUnixNode {
             archive: self,
             record,
             record_digest: expected_record.clone(),
             manifest,
             bounds,
-            inspection,
             data: Some(data),
             worktree: None,
             directories: BTreeMap::new(),
@@ -326,6 +344,7 @@ impl VerifiedNodeStateArchive {
             history: None,
             history_pending: BTreeMap::new(),
             execution_deadline,
+            pending_forwarded,
         };
         let checked = (|| -> Result<()> {
             node.check_execution()?;
@@ -460,7 +479,7 @@ impl VerifiedNodeStateArchive {
                     ));
                 }
             }
-            node.verify_predecessors()?;
+            node.verify_predecessors(&archive_root)?;
             let cas = node.acquire_writable(
                 &Slot::new(true, &["cas.lock"]),
                 node.record.database[4].described(),
@@ -546,6 +565,7 @@ impl VerifiedNodeStateArchive {
                 .current_original_manifest()?;
             node.verify_manifest_membership()?;
             node.verify_retention_generations()?;
+            node.verify_metadata_lineage()?;
             node.verify()?;
             node.check_execution()
         })();
@@ -564,6 +584,31 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         super::plan::check_execution(self.execution_deadline)
     }
 
+    fn verify_native_resources(&self) -> Result<()> {
+        self.root(true).verify()?;
+        self.root(false).verify()?;
+        for d in self.directories.values() {
+            d.verify()?;
+        }
+        for f in self.observed.values() {
+            f.verify()?;
+        }
+        for f in self.created.values() {
+            f.verify()?;
+        }
+        for l in &self.locks {
+            l.verify()?;
+        }
+        let record = self.record_file.as_ref().ok_or(ReconcileError::Invariant(
+            "original generation record absent",
+        ))?;
+        if ContentId::hash(&record.read_bounded()?) != self.record_digest {
+            return Err(ReconcileError::Invariant(
+                "original generation record changed",
+            ));
+        }
+        Ok(())
+    }
     fn verify_manifest_membership(&self) -> Result<()> {
         self.check_execution()?;
         for entry in self.manifest.entries.values() {
@@ -649,6 +694,14 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 "Unix generation session poisoned",
             ));
         }
+        self.verify_original_graph()?;
+        self.journal.as_mut().ok_or(ReconcileError::Invariant("original reacquired Journal absent"))?.verify()?;
+        self.check_execution()?;
+        Ok(())
+    }
+    // Whole native graph audit for the one consuming pending-transfer owner.
+    // It supplies no Journal mutation authority and never changes poison.
+    fn verify_original_graph(&self) -> Result<()> {
         self.root(true).verify()?;
         self.root(false).verify()?;
         for d in self.directories.values() {
@@ -676,12 +729,6 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 "original generation record changed",
             ));
         }
-        self.journal
-            .as_mut()
-            .ok_or(ReconcileError::Invariant(
-                "original reacquired Journal absent",
-            ))?
-            .verify()?;
         self.check_execution()?;
         Ok(())
     }

@@ -26,6 +26,36 @@ impl VerifiedNodeStateArchive {
         deadline: Option<std::time::Instant>,
     ) -> Result<Manifest> {
         super::layout::check_deadline(deadline)?;
+        bounds.validate()?;
+        let proven = self.inspected_bounds;
+        // Only this actual byte-owning VerifiedArchive can supply the cached
+        // projection. Every smaller policy keeps the original complete audit;
+        // no digest/path/serialized row can construct this owner or this field.
+        if bounds.max_entries >= proven.max_entries
+            && bounds.capacity.inventory.max_rows >= proven.capacity.inventory.max_rows
+            && bounds.capacity.inventory.max_logical_bytes >= proven.capacity.inventory.max_logical_bytes
+            && bounds.capacity.max_rows >= proven.capacity.max_rows
+            && bounds.capacity.max_logical_bytes >= proven.capacity.max_logical_bytes
+            && bounds.max_vm_instructions >= proven.max_vm_instructions
+            && bounds.max_query_time >= proven.max_query_time
+        {
+            let deadline = std::time::Instant::now().checked_add(bounds.max_query_time)
+                .ok_or(ReconcileError::Invariant("immutable current projection deadline overflow"))?;
+            return JournalBackupImage::with_original_inspection_deadline(deadline, || {
+                sync_extend_journal::OriginalStorageControlBudget::check_enclosing()?;
+                let manifest = self.current_manifest.as_ref().ok_or(ReconcileError::Invariant(
+                    "exact original current node pointer required",
+                ))?;
+                if manifest.space_id != *self.space()
+                    || self.archive.snapshot_id() != Some(&manifest.root()?)
+                {
+                    return Err(ReconcileError::Invariant("immutable current node projection differs"));
+                }
+                let current = manifest.clone();
+                sync_extend_journal::OriginalStorageControlBudget::check_enclosing()?;
+                Ok(current)
+            });
+        }
         let bytes =
             self.archive
                 .section(&ArchiveRole::Journal)

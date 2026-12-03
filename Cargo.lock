@@ -1102,6 +1102,7 @@ dependencies = [
 name = "sync-extend-platform-fs"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "getrandom 0.4.3",
  "libc",
  "rusqlite",

@@ -6,6 +6,13 @@ pub struct ClosedReacquiredUnixGeneration {
     digest: ContentId,
     generation: u32,
 }
+/// An actual closed incomplete original page; it carries no Applied receipt.
+pub struct ClosedPendingUnixPage { closed: ClosedReacquiredUnixGeneration }
+impl ClosedPendingUnixPage {
+    pub fn generation(&self) -> u32 { self.closed.generation() }
+    pub fn digest(&self) -> &ContentId { self.closed.digest() }
+    pub fn actual_closed_descriptors(&self) -> usize { self.closed.actual_closed_descriptors() }
+}
 impl ClosedReacquiredUnixGeneration {
     pub fn actual_closed_descriptors(&self) -> usize {
         self.resources.actual_closed_descriptors()
@@ -54,10 +61,55 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         ))
     }
     pub fn close_next_generation(
-        mut self,
+        self,
+    ) -> std::result::Result<ClosedReacquiredUnixGeneration, UnixGenerationReacquireFailure<'a, 'n>>
+    {
+        self.close_generation(false)
+    }
+    /// Close a fully verified original prefix without completing the signed page.
+    pub fn close_pending_forwarded_page(mut self,
+        envelope: &sync_extend_transport::ForwardedPageEnvelope)
+        -> std::result::Result<ClosedPendingUnixPage, UnixGenerationReacquireFailure<'a, 'n>> {
+        if let Err(error) = self.verify_forwarded_completed_prefix(envelope) {
+            return Err(UnixGenerationReacquireFailure { error, original: Some(self), original_close: None });
+        }
+        if self.pending_forwarded.as_ref().is_none_or(|pending| pending.completed == 0) {
+            return Err(UnixGenerationReacquireFailure {
+                error: ReconcileError::Invariant("nonempty completed original prefix required"),
+                original: Some(self), original_close: None });
+        }
+        self.record.pending_forwarded = self.pending_forwarded.clone();
+        self.poisoned = false;
+        self.close_generation(true).map(|closed| ClosedPendingUnixPage { closed })
+            .map_err(|mut failure| {
+                if let Some(original) = failure.original.as_mut() { original.poisoned = true; }
+                failure
+            })
+    }
+    fn close_generation(self, pending: bool)
+        -> std::result::Result<ClosedReacquiredUnixGeneration, UnixGenerationReacquireFailure<'a, 'n>> {
+        if self.history.is_none() { return self.close_next_generation_inner(pending); }
+        let budget = match self.journal.as_ref().ok_or(ReconcileError::Invariant("retention close Journal absent"))
+            .and_then(|journal| journal.original_retention_control_budget().map_err(ReconcileError::from)) {
+            Ok(budget) => budget,
+            Err(error) => return Err(UnixGenerationReacquireFailure { error, original: Some(self), original_close: None }),
+        };
+        let mut original = Some(self);
+        let result: Result<_> = budget.with_scope(|| Ok(original.take().expect("same retained node").close_next_generation_inner(pending)));
+        match result {
+            Ok(result) => result,
+            Err(error) => Err(UnixGenerationReacquireFailure { error, original, original_close: None }),
+        }
+    }
+
+    fn close_next_generation_inner(
+        mut self, pending: bool,
     ) -> std::result::Result<ClosedReacquiredUnixGeneration, UnixGenerationReacquireFailure<'a, 'n>>
     {
         let prepared = (|| -> Result<_> {
+            if self.pending_forwarded.is_some() != pending || self.record.pending_forwarded.is_some() != pending {
+                return Err(ReconcileError::Invariant("explicit original page checkpoint close required"));
+            }
             self.verify()?;
             self.require_next_close_budget(&self.record, &[], 0)?;
             let generation = self

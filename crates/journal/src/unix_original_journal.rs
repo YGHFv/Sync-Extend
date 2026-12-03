@@ -15,6 +15,13 @@ use sync_extend_platform_fs::{
     ClosedUnixOriginalResources, FreshUnixNativeSqliteIo, FreshUnixNativeSqliteIoFailure,
 };
 mod local_commit;
+mod metadata;
+mod forwarded;
+mod forwarded_plan;
+mod ordered;
+pub use metadata::{PreparedOriginalUnixMetadataReceive, OriginalUnixCommittedReceive};
+pub use forwarded::{PreparedOriginalUnixForwardedOperation, OriginalUnixForwardedSubtreePlan};
+pub use ordered::{OriginalUnixTransitionRecord, OriginalUnixTransitionInput};
 mod physical;
 mod planner;
 mod planner_close;
@@ -138,6 +145,9 @@ pub struct OriginalUnixRestoredJournal<'namespace> {
     poisoned: bool,
     next_local_turn: u32,
     execution_deadline: Option<Instant>,
+    retention_control_started: bool,
+    completed_transition: Option<Vec<u8>>,
+    forwarded_plan: Option<forwarded_plan::ForwardedPlan>,
 }
 
 /// An audited observation of the current original session. Numeric keys and
@@ -147,6 +157,38 @@ pub struct OriginalUnixJournalObservation {
     pub root: sync_extend_core_model::SnapshotId,
     pub rows: sync_extend_core_model::ContentId,
     pub local_turns: u32,
+}
+
+// Fixed private projections share one actual readonly catalog/row snapshot.
+// No caller-supplied SQL or connection loan can enter this operation.
+enum OriginalAuditRead<'a> {
+    Rows,
+    Current,
+    ArchiveSource {
+        source: &'a sync_extend_core_model::ContentId,
+        image: &'a sync_extend_core_model::ContentId,
+    },
+}
+
+struct OriginalAuditedState {
+    rows: Vec<JournalStoredRow>,
+    current: Option<sync_extend_core_model::Manifest>,
+}
+
+fn require_original_rows(actual: &[JournalStoredRow], expected: &[JournalStoredRow]) -> Result<()> {
+    if actual.len() != expected.len()
+    {
+        return Err(JournalError::Invariant(
+            "actual original Unix Journal mapped rows differ",
+        ));
+    }
+    for (a, b) in actual.iter().zip(expected) {
+        crate::backup_image::inspection_deadline::check()?;
+        if a.fingerprint() != b.fingerprint() {
+            return Err(JournalError::Invariant("actual original Unix Journal mapped rows differ"));
+        }
+    }
+    Ok(())
 }
 
 pub struct OriginalUnixRestoredJournalFailure<'namespace> {
@@ -290,6 +332,7 @@ fn restricted(context: AuthContext<'_>) -> Authorization {
                 | "journal_mode"
                 | "data_version"
                 | "schema_version"
+                | "database_list"
         ) =>
         {
             Authorization::Allow
@@ -402,6 +445,9 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             poisoned: false,
             next_local_turn: 0,
             execution_deadline,
+            retention_control_started: false,
+            completed_transition: None,
+            forwarded_plan: None,
         };
         let checked = (|| -> Result<()> {
             let _execution_scope = original.execution_scope();
@@ -510,18 +556,21 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             finish_journal_result(prepared, [bounded, cleared.map_err(JournalError::from)])?;
             connection.authorizer(Some(restricted))?;
             if let Some((expected_rows, expected_root)) = closed {
-                let actual = original.audit_rows()?;
+                let actual = original.audit_state(OriginalAuditRead::Current, false)?;
                 let digest = match execution_deadline {
-                    Some(_) => local_commit::rows_digest_until(&actual)?,
-                    None => local_commit::rows_digest(&actual),
+                    Some(_) => local_commit::rows_digest_until(&actual.rows)?,
+                    None => local_commit::rows_digest(&actual.rows),
                 };
                 if digest != *expected_rows {
                     return Err(JournalError::Invariant(
                         "reacquired Unix complete rows differ from closed generation",
                     ));
                 }
-                original.expected = actual;
-                if original.observe_original_session()?.root != *expected_root {
+                original.expected = actual.rows;
+                let current = actual.current.ok_or(JournalError::Invariant(
+                    "original Unix generation requires a current manifest",
+                ))?;
+                if current.root()? != *expected_root {
                     return Err(JournalError::Invariant(
                         "reacquired Unix manifest frontier differs",
                     ));
@@ -569,22 +618,9 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 return Err(error);
             }
         };
-        let mut differs = actual.len() != self.expected.len();
-        for (a, b) in actual
-                .iter()
-                .zip(&self.expected) {
-            self.check_execution()?;
-            if a.fingerprint() != b.fingerprint() {
-                differs = true;
-                break;
-            }
-        }
-        self.check_execution()?;
-        if differs {
+        if let Err(error) = require_original_rows(&actual, &self.expected) {
             self.poisoned = true;
-            return Err(JournalError::Invariant(
-                "actual original Unix Journal mapped rows differ",
-            ));
+            return Err(error);
         }
         Ok(())
     }
@@ -592,34 +628,19 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
     pub fn observe_original_session(&mut self) -> Result<OriginalUnixJournalObservation> {
         let _execution_scope = self.execution_scope();
         self.check_execution()?;
-        self.verify()?;
+        if self.poisoned {
+            return Err(JournalError::Invariant(
+                "original Unix Journal failed mutation retained",
+            ));
+        }
         self.poisoned = true;
         let result = (|| -> Result<OriginalUnixJournalObservation> {
-        let connection = &mut self
-            .journal
-            .as_mut()
-            .expect("verified original Journal")
-            .connection;
-        let call = OriginalInspectionCall::begin(connection, self.bounds)?;
-        let current = JournalReadView {
-            connection: &call.connection,
-            dav_read_charge_cache: None,
-        }
-        .current(&self.space);
-        let current = match call.finish(current) {
-            Ok(Some(current)) => current,
-            Ok(None) => {
-                self.poisoned = true;
-                return Err(JournalError::Invariant(
-                    "original Unix generation requires a current manifest",
-                ));
-            }
-            Err(error) => {
-                self.poisoned = true;
-                return Err(error);
-            }
-        };
-        self.verify_rows()?;
+        // Catalog, every typed stored row, expected-row comparison and current
+        // projection share one held read snapshot. No write occurs between them.
+        let current = self.audit_state(OriginalAuditRead::Current, true)?.current
+            .ok_or(JournalError::Invariant(
+                "original Unix generation requires a current manifest",
+            ))?;
         let keys = match self
             .io
             .as_ref()
@@ -656,37 +677,16 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
     pub fn current_original_manifest(&mut self) -> Result<sync_extend_core_model::Manifest> {
         let _execution_scope = self.execution_scope();
         self.check_execution()?;
-        self.verify()?;
+        if self.poisoned {
+            return Err(JournalError::Invariant(
+                "original Unix Journal failed mutation retained",
+            ));
+        }
         self.poisoned = true;
         let result = (|| -> Result<sync_extend_core_model::Manifest> {
-        let call = OriginalInspectionCall::begin(
-            &mut self
-                .journal
-                .as_mut()
-                .expect("verified original Journal")
-                .connection,
-            self.bounds,
-        )?;
-        let current = JournalReadView {
-            connection: &call.connection,
-            dav_read_charge_cache: None,
-        }
-        .current(&self.space);
-        let manifest = match call.finish(current) {
-            Ok(Some(manifest)) => manifest,
-            Ok(None) => {
-                self.poisoned = true;
-                return Err(JournalError::Invariant(
-                    "actual Unix current manifest absent",
-                ));
-            }
-            Err(error) => {
-                self.poisoned = true;
-                return Err(error);
-            }
-        };
-        self.verify_rows()?;
-        Ok(manifest)
+            self.audit_state(OriginalAuditRead::Current, true)?
+                .current
+                .ok_or(JournalError::Invariant("actual Unix current manifest absent"))
         })();
         if result.is_ok() { self.poisoned = false; }
         result
@@ -699,43 +699,34 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
     ) -> Result<()> {
         let _execution_scope = self.execution_scope();
         self.check_execution()?;
-        self.verify()?;
+        if self.poisoned {
+            return Err(JournalError::Invariant(
+                "original Unix Journal failed mutation retained",
+            ));
+        }
         self.poisoned = true;
         let result = (|| -> Result<()> {
-        let call = OriginalInspectionCall::begin(
-            &mut self
-                .journal
-                .as_mut()
-                .expect("verified original Journal")
-                .connection,
-            self.bounds,
-        )?;
-        let inspected = crate::backup_image::native_history_persistence::inspect_source(
-            &call.connection,
-            source,
-        )
-        .and_then(|observed| {
-            if observed.source_image_digest() != image || observed.space() != &self.space {
-                return Err(JournalError::Invariant(
-                    "reacquired Unix inert original archive source differs",
-                ));
-            }
+            self.audit_state(OriginalAuditRead::ArchiveSource { source, image }, true)?;
+            // The complete exit audit is performed inside that same held
+            // transaction after typed source inspection; no writer intervenes.
             Ok(())
-        });
-        if let Err(error) = call.finish(inspected) {
-            self.poisoned = true;
-            return Err(error);
-        }
-        self.verify_rows()
         })();
         if result.is_ok() { self.poisoned = false; }
         result
     }
 
     fn audit_rows(&mut self) -> Result<Vec<JournalStoredRow>> {
+        self.audit_state(OriginalAuditRead::Rows, false).map(|actual| actual.rows)
+    }
+
+    fn audit_state(
+        &mut self,
+        read: OriginalAuditRead<'_>,
+        verify_expected: bool,
+    ) -> Result<OriginalAuditedState> {
         let _execution_scope = self.execution_scope();
         self.check_execution()?;
-        let result = (|| -> Result<Vec<JournalStoredRow>> {
+        let result = (|| -> Result<OriginalAuditedState> {
             self.bounds.validate()?;
             let io = self
                 .io
@@ -755,27 +746,71 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 ));
             }
             let call = OriginalInspectionCall::begin(connection, self.bounds)?;
-            let checked = (|| -> Result<Vec<JournalStoredRow>> {
+            let checked = (|| -> Result<OriginalAuditedState> {
                 let connection = &*call.connection;
-                if crate::backup_image::validate(connection)? != crate::SCHEMA_VERSION {
-                    return Err(JournalError::Invariant(
-                        "original Unix Journal actual catalog version differs",
-                    ));
-                }
                 let transaction =
                     Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
-                let view = JournalReadView {
-                    connection,
-                    dav_read_charge_cache: None,
+                let (actual, unchanged) = match crate::backup_image::snapshot_phase::SnapshotReadPhase::begin(&transaction) {
+                    Ok(source_phase) => {
+                    let actual = (|| -> Result<OriginalAuditedState> {
+                    // Validation is readonly, so catalog, all stored rows and
+                    // the fixed projection belong to this one actual snapshot.
+                    if crate::backup_image::validate(connection)? != crate::SCHEMA_VERSION {
+                        return Err(JournalError::Invariant(
+                            "original Unix Journal actual catalog version differs",
+                        ));
+                    }
+                    let view = JournalReadView {
+                        connection,
+                        dav_read_charge_cache: None,
+                    };
+                    let rows = view.audit_original_provenance_capacity(
+                        &self.space,
+                        self.bounds.max_entries,
+                        self.bounds.capacity,
+                    )?.rows;
+                    if verify_expected {
+                        require_original_rows(&rows, &self.expected)?;
+                    }
+                    let current = match read {
+                        OriginalAuditRead::Rows => None,
+                        OriginalAuditRead::Current => view.current(&self.space)?,
+                        OriginalAuditRead::ArchiveSource { source, image } => {
+                            let observed = crate::backup_image::native_history_persistence::inspect_source(
+                                connection, source,
+                            )?;
+                            if observed.source_image_digest() != image || observed.space() != &self.space {
+                                return Err(JournalError::Invariant(
+                                    "reacquired Unix inert original archive source differs",
+                                ));
+                            }
+                            // Repeat the original complete exit read, including
+                            // physical IO gates and every typed row/capacity/
+                            // expected-value comparison. Only source decoding
+                            // shares this same actual held read transaction.
+                            io.verify()?;
+                            io.verify_connection_opened()?;
+                            if crate::backup_image::validate(connection)? != crate::SCHEMA_VERSION {
+                                return Err(JournalError::Invariant(
+                                    "original Unix Journal actual catalog version differs",
+                                ));
+                            }
+                            let exit_rows = view.audit_original_provenance_capacity(
+                                &self.space, self.bounds.max_entries, self.bounds.capacity,
+                            )?.rows;
+                            require_original_rows(&exit_rows, &self.expected)?;
+                            None
+                        }
+                    };
+                    Ok(OriginalAuditedState { rows, current })
+                    })();
+                    (actual, source_phase.finish())
+                    }
+                    Err(error) => (Err(error), Ok(())),
                 };
-                let actual = view.audit_original_provenance_capacity(
-                    &self.space,
-                    self.bounds.max_entries,
-                    self.bounds.capacity,
-                ).map(|actual| actual.rows);
                 // Rollback is independent cleanup even when the audit failed.
                 let rollback = transaction.rollback().map_err(JournalError::from);
-                finish_journal_result(actual, [rollback])
+                finish_journal_result(actual, [unchanged, rollback])
             })();
             // Physical verification and progress/deadline cleanup also run on
             // catalog/query/rollback failure, retaining their typed order.

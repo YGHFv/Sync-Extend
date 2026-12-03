@@ -29,6 +29,8 @@ mod transport_budget;
 mod tree_restore_selection_cli;
 #[cfg(target_os = "linux")]
 mod unix_recovery;
+#[cfg(target_os = "linux")]
+mod unix_descriptor;
 mod webdav;
 mod webdav_conditions;
 mod webdav_credentials;
@@ -972,6 +974,22 @@ enum Command {
         #[command(subcommand)]
         action: recovery::Action,
     },
+    /// Generate an original-archive and current-namespace bound Unix recovery descriptor.
+    #[cfg(target_os = "linux")]
+    PrepareUnixRecovery {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Inspect, restore or resume an exact Unix LocalWorktree generation.
+    #[cfg(target_os = "linux")]
+    UnixRecoveryDescriptor {
+        #[arg(long)]
+        descriptor: PathBuf,
+        #[command(subcommand)]
+        action: unix_descriptor::Action,
+    },
     /// Capture, inspect, map or install one explicit protected deployment.
     #[cfg(windows)]
     ProtectedDeployment {
@@ -1530,6 +1548,24 @@ fn run() -> ExitCode {
                 eprintln!("syncd: Unix recovery refused: {error}");
                 ExitCode::FAILURE
             }
+        };
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(&parsed.command, Command::PrepareUnixRecovery { .. } | Command::UnixRecoveryDescriptor { .. }) {
+        if parsed.linux_namespace_config.is_some() || parsed.control_directory.is_some()
+            || parsed.transport_attempt_policy.is_some() || parsed.transport_attempt_budget_dir.is_some() {
+            eprintln!("syncd: Unix descriptor recovery owns its original namespace");
+            return ExitCode::FAILURE;
+        }
+        let result = match &parsed.command {
+            Command::PrepareUnixRecovery { request, output } => unix_descriptor::prepare_descriptor(request, output),
+            Command::UnixRecoveryDescriptor { descriptor, action } => read_local_limits(parsed.limits.as_deref())
+                .and_then(|limits| unix_descriptor::run(descriptor, action.clone(), limits)),
+            _ => unreachable!(),
+        };
+        return match result {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => { eprintln!("syncd: Unix recovery refused: {error}"); ExitCode::FAILURE }
         };
     }
     if let Err(error) = tree_restore_selection_cli::precheck(&parsed) {
@@ -3253,6 +3289,10 @@ async fn execute(
         #[cfg(windows)]
         Command::RecoveredLocal { descriptor, action } => {
             recovery::run(&descriptor, action)?;
+        }
+        #[cfg(target_os = "linux")]
+        Command::PrepareUnixRecovery { .. } | Command::UnixRecoveryDescriptor { .. } => {
+            return Err("Unix recovery must run before owner preparation".into());
         }
         #[cfg(windows)]
         Command::ProtectedDeployment { descriptor, action } => {

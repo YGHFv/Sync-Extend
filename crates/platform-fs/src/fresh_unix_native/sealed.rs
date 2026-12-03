@@ -16,8 +16,8 @@ pub(super) fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
 
 pub struct SealedUnixNativeFile<'namespace> {
     pub(super) original: FreshUnixNativeFile<'namespace>,
-    captured: FileObservation,
-    metadata: PortableMetadataCapture,
+    pub(super) captured: FileObservation,
+    pub(super) metadata: PortableMetadataCapture,
 }
 
 pub struct UnixNativeFileSealFailure<'namespace> {
@@ -228,6 +228,42 @@ impl<'namespace> FreshUnixNativeFile<'namespace> {
 }
 
 impl SealedUnixNativeFile<'_> {
+    pub fn exchange_with(&mut self, other: &mut SealedUnixNativeFile<'_>) -> io::Result<()> {
+        self.verify()?; other.verify()?;
+        let (first, second) = super::file_relocation::exchange(
+            &self.original.namespace, &self.original.original.file, &mut self.original.original.parent,
+            &mut self.original.original.component, self.captured,
+            &other.original.namespace, &other.original.original.file, &mut other.original.original.parent,
+            &mut other.original.original.component, other.captured)?;
+        self.captured = first; other.captured = second;
+        self.verify()?; other.verify()
+    }
+    pub fn relocate_to_root(&mut self, target: &super::OriginalUnixNativeRoot<'_>, name: &str) -> io::Result<()> {
+        let (namespace, parent) = target.relocation_parent()?;
+        self.relocate(namespace, parent, name)
+    }
+    pub fn relocate_to_directory(&mut self, target: &super::AcquiredUnixChildDirectory<'_>, name: &str) -> io::Result<()> {
+        let (namespace, parent) = target.relocation_parent()?;
+        self.relocate(namespace, parent, name)
+    }
+    fn relocate(&mut self, namespace: &super::namespace::NamespaceLoan<'_>, target: &std::sync::Arc<super::super::AnchoredParent>, name: &str) -> io::Result<()> {
+        self.verify()?;
+        self.captured = super::file_relocation::relocate(&self.original.namespace,
+            &self.original.original.file, &mut self.original.original.parent,
+            &mut self.original.original.component, self.captured, namespace, target, name)?;
+        self.verify()
+    }
+    pub fn read_bounded(&self) -> io::Result<Vec<u8>> {
+        self.verify()?;
+        let length = usize::try_from(self.captured.bytes).map_err(|_| refuse("sealed native read length"))?;
+        if length > 32 * 1024 * 1024 { return Err(refuse("sealed native read capacity")); }
+        let mut bytes = vec![0; length];
+        if crate::unix_descriptor_io::read_until_eof(&self.original.original.file, &mut bytes, 0)? != length {
+            return Err(refuse("sealed native original read truncated"));
+        }
+        self.verify()?;
+        Ok(bytes)
+    }
     /// Explicitly end a superseded worktree observation for polling. This is
     /// only an actual descriptor terminal, not proof that content is unchanged.
     pub fn end_observation(
@@ -267,6 +303,11 @@ impl SealedUnixNativeFile<'_> {
         self.original.verify_ordered_bytes_until(chunks, deadline)?;
         self.verify()?;
         check_deadline(Some(deadline))
+    }
+
+    pub fn held_ancestor_descriptors(&self) -> io::Result<usize> {
+        self.verify()?;
+        Ok(self.original.original.parent.directories.len())
     }
     pub fn key(&self) -> io::Result<UnixProtectedArtifactKey> {
         self.verify()?;

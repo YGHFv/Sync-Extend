@@ -5,7 +5,7 @@ use super::super::{
     UnixOriginalResourceCloseFailure, UnixProtectedArtifactCreator, UnixProtectedArtifactKey,
     UnixProtectedArtifactParent,
 };
-use super::{namespace::NamespaceLoan, OriginalUnixNamespace};
+use super::{namespace::{NamespaceLoan, NamespaceObservation}, OriginalUnixNamespace};
 use std::{ffi::OsStr, io, os::fd::AsRawFd, path::Path, sync::Arc};
 
 pub struct OriginalUnixNativeRoot<'namespace> {
@@ -329,6 +329,12 @@ impl<'namespace> OriginalUnixNativeRoot<'namespace> {
         self.verify()?;
         Ok(names)
     }
+    pub fn read_only_child_names(&self, maximum: usize) -> io::Result<Vec<String>> {
+        self.verify()?;
+        let names = super::super::directory_entries::names_noatime(self.original.original.fd()?, maximum)?;
+        self.verify()?;
+        Ok(names)
+    }
     pub fn acquire_private(
         namespace: &'namespace OriginalUnixNamespace,
         path: &Path,
@@ -361,6 +367,12 @@ impl<'namespace> OriginalUnixNativeRoot<'namespace> {
     }
     pub fn path(&self) -> &Path {
         self.original.path()
+    }
+    /// Count actual retained ancestor descriptors for bounded child creation.
+    /// This is descriptive only and grants no FD or pathname acquisition.
+    pub fn held_ancestor_descriptors(&self) -> io::Result<usize> {
+        self.verify()?;
+        Ok(self.original.original.directories.len())
     }
     pub fn key(&self) -> io::Result<UnixProtectedArtifactKey> {
         self.verify()?;
@@ -407,6 +419,10 @@ impl<'namespace> OriginalUnixNativeRoot<'namespace> {
 }
 
 impl<'namespace> AcquiredUnixChildDirectory<'namespace> {
+    pub fn held_ancestor_descriptors(&self) -> io::Result<usize> {
+        self.verify()?;
+        Ok(self.original.original.directories.len())
+    }
     /// End a superseded polling observation; pathname continuity is not asserted.
     pub fn end_observation(
         self,
@@ -443,6 +459,12 @@ impl<'namespace> AcquiredUnixChildDirectory<'namespace> {
     pub fn observed_child_names(&self, maximum: usize) -> io::Result<Vec<String>> {
         self.verify()?;
         let names = super::super::directory_entries::names(self.original.original.fd()?, maximum)?;
+        self.verify()?;
+        Ok(names)
+    }
+    pub fn read_only_child_names(&self, maximum: usize) -> io::Result<Vec<String>> {
+        self.verify()?;
+        let names = super::super::directory_entries::names_noatime(self.original.original.fd()?, maximum)?;
         self.verify()?;
         Ok(names)
     }
@@ -494,7 +516,20 @@ impl<'namespace> AcquiredUnixChildDirectory<'namespace> {
 impl FreshUnixNativeFile<'_> {
     pub fn verify(&self) -> io::Result<()> {
         self.namespace.verify_current()?;
-        self.original.verify_original()?;
+        self.verify_resource()
+    }
+    pub(super) fn verify_in_observation(&self, phase: &NamespaceObservation<'_>,
+        parents: &super::sqlite_observation::SqliteParentObservation<'_>) -> io::Result<()> {
+        phase.require_same(&self.namespace)?;
+        parents.require_same(&self.original.parent)?;
+        self.verify_resource_slot()
+    }
+    fn verify_resource(&self) -> io::Result<()> {
+        self.original.parent.verify()?;
+        self.verify_resource_slot()
+    }
+    fn verify_resource_slot(&self) -> io::Result<()> {
+        self.original.verify_original_slot()?;
         if self.original.file.metadata()?.len() > self.maximum {
             return Err(refuse("actual original file exceeds its capacity"));
         }
@@ -546,6 +581,15 @@ impl<'namespace> OriginalUnixCasSentinel<'namespace> {
     }
     pub fn verify(&self) -> io::Result<()> {
         self.original.verify()?;
+        self.verify_exclusive_lock()
+    }
+    pub(super) fn verify_in_observation(&self, phase: &NamespaceObservation<'_>,
+        parents: &super::sqlite_observation::SqliteParentObservation<'_>) -> io::Result<()> {
+        phase.require_same(&self.original.namespace)?;
+        self.original.verify_in_observation(phase, parents)?;
+        self.verify_exclusive_lock()
+    }
+    fn verify_exclusive_lock(&self) -> io::Result<()> {
         // SAFETY: reasserting LOCK_EX on the same open file description preserves
         // its existing lock; no pathname or new file description is used.
         if unsafe {

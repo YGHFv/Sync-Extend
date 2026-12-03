@@ -1,4 +1,4 @@
-//! Finite extents for the fixed zero-retention ordinary local SQL body.
+//! Finite extents for the fixed ordinary local and retention SQL body.
 //! Fresh held-file checks are admission only, never a reservation or receipt.
 use super::*;
 use crate::JournalStorageColumnValue;
@@ -40,6 +40,7 @@ fn record_bytes(row: &JournalStoredRow) -> Result<u64> {
     add(bytes, 17)
 }
 
+#[derive(Clone)]
 enum MutationKind { Insert, Upsert, Delete, ReadOnly }
 impl MutationKind {
     fn passes(&self) -> u64 {
@@ -51,6 +52,7 @@ impl MutationKind {
         }
     }
 }
+#[derive(Clone)]
 struct Mutation {
     table: &'static str,
     events: u64,
@@ -86,6 +88,16 @@ fn mutations(before: &[JournalStoredRow], after: &[JournalStoredRow], manifest: 
     }
     let marks = count(before.iter().filter(|row| row.table() == "gc_marks").count())?;
     let renames = count(before.iter().filter(|row| row.table() == "rename_observations").count())?;
+    let retention = crate::deletion_retention::original_commit::audited_policy_days(
+        before, &manifest.space_id,
+    )? != 0;
+    let old_observations: std::collections::BTreeSet<_> = before.iter()
+        .filter(|row| row.table() == "deletion_retention_observations")
+        .map(JournalStoredRow::primary_key).collect();
+    let observations = if retention {
+        count(after.iter().filter(|row| row.table() == "deletion_retention_observations"
+            && !old_observations.contains(row.primary_key())).count())?
+    } else { 0 };
     let mut changes = [
         Mutation::new("operations", operations, MutationKind::Insert),
         Mutation::new("snapshots", 1, MutationKind::Insert),
@@ -94,9 +106,11 @@ fn mutations(before: &[JournalStoredRow], after: &[JournalStoredRow], manifest: 
         Mutation::new("receive_cursors", operations, MutationKind::Upsert),
         Mutation::new("gc_invalidations", mul(pins, marks)?, MutationKind::Insert),
         Mutation::new("rename_observations", mul(2, renames)?, MutationKind::Delete),
-        // The ordinary caller admits only a current zero-retention policy.
-        Mutation::new("deletion_retention_clock", 0, MutationKind::ReadOnly),
-        Mutation::new("deletion_retention_observations", 0, MutationKind::ReadOnly),
+        // One attempted UPDATE (and possible INSERT) for the shared actual
+        // clock; pending observations only INSERT previously absent keys.
+        Mutation::new("deletion_retention_clock", u64::from(retention),
+            if retention { MutationKind::Upsert } else { MutationKind::ReadOnly }),
+        Mutation::new("deletion_retention_observations", observations, MutationKind::Insert),
     ];
     for row in before.iter().chain(after) {
         if let Some(change) = changes.iter_mut().find(|change| change.table == row.table()) {
@@ -157,7 +171,7 @@ fn effective_reserved_bytes(connection: &Connection) -> Result<u8> {
     u8::try_from(reserved).map_err(|_| JournalError::Invariant("original Unix physical effective reserved byte count overflow"))
 }
 
-fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mutation]) -> Result<[u64; 4]> {
+fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mutation], transactions: u64) -> Result<[u64; 4]> {
     if crate::SCHEMA_VERSION != CATALOG_VERSION || crate::backup_image::validate(connection)? != CATALOG_VERSION {
         return Err(JournalError::Invariant("original Unix physical catalog version differs"));
     }
@@ -183,7 +197,7 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
          FROM main.sqlite_schema s LEFT JOIN dbstat('main') d ON d.name=s.name
          WHERE s.type IN ('table','index') AND s.rootpage>0 AND s.tbl_name IN
          ('operations','snapshots','snapshot_objects','current_manifests','receive_cursors','gc_invalidations',
-          'rename_observations','deletion_retention_clock','deletion_retention_observations','local_state')
+          'original_operation_provenance','forwarded_page_inbox','rename_observations','deletion_retention_clock','deletion_retention_observations','local_state')
          GROUP BY s.tbl_name,s.name ORDER BY s.tbl_name,s.name"
     )?;
     let mut rows = query.query([])?;
@@ -225,7 +239,7 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
     // Exact schema76: rowid table plus two indexes for these two tables;
     // every other listed table has its one actual PK autoindex.
     if add(seen_pages, free)? > pages || changes.iter().any(|change| change.trees != match change.table {
-        "operations" | "snapshot_objects" => 3,
+        "operations" | "snapshot_objects" | "original_operation_provenance" => 3,
         _ => 2,
     }) {
         return Err(JournalError::Invariant("actual physical mutable table or index inventory differs"));
@@ -234,7 +248,7 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
     // LocalCall verifies cache_spill=OFF before the actual ordinary writer.
     // One transaction emits <=one frame/dirty page, plus one FULL-sync sector
     // padding frame: this actual VFS's 4096-byte sector is smaller than 4120.
-    let frames = add(dirty, 1)?;
+    let frames = mul(add(dirty, 1)?, transactions)?;
     let wal = add(extents[1].0.max(32), mul(frames, FRAME)?)?;
     let total_frames = wal.checked_sub(32).ok_or(JournalError::Invariant("physical WAL header bound"))?.div_ceil(FRAME);
     // Actual SQLite first wal-index region holds 4062 frames; every later one
@@ -264,7 +278,12 @@ impl OriginalUnixRestoredJournal<'_> {
         self.require_physical_mutations([metadata, invalidations])
     }
 
-    fn require_physical_mutations<const N: usize>(&mut self, mut changes: [Mutation; N]) -> Result<()> {
+    fn require_physical_mutations<const N: usize>(&mut self, changes: [Mutation; N]) -> Result<()> {
+        self.require_physical_transactions(changes.to_vec(), 1, None)
+    }
+
+    fn require_physical_transactions(&mut self, mut changes: Vec<Mutation>, transactions: u64,
+        capacity: Option<crate::JournalCapacityLimits>) -> Result<()> {
         check()?;
         let loan = self.io.as_ref().ok_or(JournalError::Invariant("actual physical IO absent"))?.session_loan()?;
         let extents = loan.file_extents()?;
@@ -279,7 +298,26 @@ impl OriginalUnixRestoredJournal<'_> {
                 return Err(JournalError::Invariant("original Unix physical caller transaction present"));
             }
             let transaction = Transaction::new_unchecked(&call.connection, TransactionBehavior::Deferred)?;
-            let checked = required(&call.connection, extents, &mut changes);
+            let checked = (|| -> Result<_> {
+                if let Some(capacity) = capacity {
+                    let source_phase = crate::backup_image::snapshot_phase::SnapshotReadPhase::begin(&transaction)?;
+                    let future = (|| -> Result<()> {
+                        let actual = JournalReadView { connection: &call.connection, dav_read_charge_cache: None }
+                            .audit_original_provenance_capacity(&self.space, self.bounds.max_entries, capacity)?;
+                        let mut future = actual.report.accounted_total();
+                        for change in &changes {
+                            future.rows = add(future.rows, change.events)?;
+                            future.logical_bytes = add(future.logical_bytes, mul(change.events, change.record)?)?;
+                        }
+                        if future.rows > capacity.max_rows || future.logical_bytes > capacity.max_logical_bytes {
+                            return Err(JournalError::Invariant("forwarded complete future Journal capacity exceeded"));
+                        }
+                        Ok(())
+                    })();
+                    finish_journal_result(future, [source_phase.finish()])?;
+                }
+                required(&call.connection, extents, &mut changes, transactions)
+            })();
             finish_journal_result(checked, [transaction.rollback().map_err(JournalError::from)])
         })();
         let restored = call.connection.authorizer(Some(restricted)).map_err(JournalError::from);
@@ -288,5 +326,54 @@ impl OriginalUnixRestoredJournal<'_> {
         // Consume freshly re-read actual lengths/maxima after all SQL queries.
         loan.require_file_extents(needed)?;
         check()
+    }
+}
+
+impl OriginalUnixRestoredJournal<'_> {
+    pub(super) fn admit_local_storage_changes(&mut self, changes: std::collections::BTreeMap<&str, (u64,u64)>,
+        retention: bool, maximum_storage_entries: usize) -> Result<()> {
+        self.admit_local_storage_transactions(changes, if retention { 2 } else { 1 }, maximum_storage_entries)
+    }
+    pub(super) fn admit_local_storage_transactions(&mut self, mut changes: std::collections::BTreeMap<&str, (u64,u64)>,
+        transactions: u64, maximum_storage_entries: usize) -> Result<()> {
+        if self.retention_control_started || self.completed_transition.is_some()
+            || transactions == 0 || transactions > 256 || maximum_storage_entries == 0 {
+            return Err(JournalError::Invariant("bounded uncontrolled original forwarded storage required"));
+        }
+        self.forwarded_plan = None;
+        self.verify()?;
+        let pins = changes.get("snapshot_objects").map_or(0, |change| change.0);
+        let marks = count(self.expected.iter().filter(|row| row.table() == "gc_marks").count())?;
+        let invalidations = mul(pins, marks)?;
+        let prior = changes.get("gc_invalidations").map_or(0, |change| change.0);
+        changes.insert("gc_invalidations", (prior.max(invalidations), 128));
+        let renames = mul(mul(2, transactions)?, count(self.expected.iter().filter(|row| row.table() == "rename_observations").count())?)?;
+        changes.insert("rename_observations", (renames, 1024));
+        let mut mutations = Vec::with_capacity(changes.len());
+        for (name, (events, bytes)) in changes {
+            let table = match name {
+                "operations" => "operations", "receive_cursors" => "receive_cursors",
+                "original_operation_provenance" => "original_operation_provenance",
+                "forwarded_page_inbox" => "forwarded_page_inbox", "snapshots" => "snapshots",
+                "snapshot_objects" => "snapshot_objects", "current_manifests" => "current_manifests",
+                "rename_observations" => "rename_observations", "gc_invalidations" => "gc_invalidations",
+                "deletion_retention_clock" => "deletion_retention_clock",
+                "deletion_retention_observations" => "deletion_retention_observations",
+                _ => return Err(JournalError::Invariant("unexpected original forwarded mutable family")),
+            };
+            let mut change = Mutation::new(table, events, if table == "rename_observations" { MutationKind::Delete } else { MutationKind::Upsert });
+            change.record = bytes;
+            for row in self.expected.iter().filter(|row| row.table() == table) { change.record = change.record.max(record_bytes(row)?); }
+            if events != 0 && change.record == 0 { return Err(JournalError::Invariant("unbounded forwarded physical record")); }
+            mutations.push(change);
+        }
+        let mut capacity = self.journal.as_ref().expect("same original capacity Journal").writer_capacity_limits(maximum_storage_entries)?;
+        // The writer policy allows scanning the global inventory. This native
+        // invocation is authorized to inspect only its smaller declared limits.
+        capacity.inventory.max_rows = capacity.inventory.max_rows.min(self.bounds.capacity.inventory.max_rows);
+        capacity.inventory.max_logical_bytes = capacity.inventory.max_logical_bytes.min(self.bounds.capacity.inventory.max_logical_bytes);
+        capacity.max_rows = capacity.max_rows.min(self.bounds.capacity.max_rows);
+        capacity.max_logical_bytes = capacity.max_logical_bytes.min(self.bounds.capacity.max_logical_bytes);
+        self.require_physical_transactions(mutations, transactions, Some(capacity))
     }
 }

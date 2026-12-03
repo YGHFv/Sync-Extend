@@ -1,10 +1,16 @@
 use super::*;
 impl ReacquiredOriginalUnixNode<'_, '_> {
-    pub(super) fn verify_predecessors(&self) -> Result<()> {
+    pub(super) fn verify_predecessors(
+        &self,
+        archive_root: &sync_extend_core_model::SnapshotId,
+    ) -> Result<()> {
         self.check_execution()?;
+        let read = |slot: &Slot, maximum: usize| self.held_metadata_bytes(slot, maximum);
+        super::forwarded_subtree::verify_lineage(&self.record, &read)?;
         let mut current = self.record.clone();
         while current.generation > 0 {
             self.check_execution()?;
+            if let Some(pending) = &current.pending_forwarded { pending.verify_record(&current, &read)?; }
             let index = current.generation - 1;
             let name = format!("unix-generation-{index:04}.frames");
             let slot = Slot::new(true, &[&name]);
@@ -45,14 +51,14 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             // captures may change only through later fixed local commits.
             for old in &previous.objects {
                 self.check_execution()?;
-                if old.role.starts_with("work_") {
+                let protected_work = matches!(old.role.as_str(), "work_file" | "work_directory")
+                    && old.path.starts_with(".sync-extend/unix-retained-");
+                if old.role.starts_with("work_") && !protected_work {
                     continue;
                 }
-                let next = find_object(&current.objects, self.execution_deadline,
-                    |o| o.path == old.path && !o.role.starts_with("work_"))?
-                    .ok_or(ReconcileError::Invariant(
-                        "Unix generation lost protected predecessor member",
-                    ))?;
+                let next = find_object(&current.objects, self.execution_deadline, |object| {
+                    object.path == old.path && object.role == old.role
+                })?.ok_or(ReconcileError::Invariant("Unix generation lost protected predecessor member"))?;
                 if serde_json::to_vec(old)? != serde_json::to_vec(next)? {
                     return Err(ReconcileError::Invariant(
                         "Unix protected predecessor member changed",
@@ -70,13 +76,14 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                     "Unix generation changed without committed local turn",
                 ));
             }
+            if let Some(pending) = &previous.pending_forwarded { pending.verify_successor(&previous, &current, &read)?; }
             current = previous;
         }
         if current.predecessor.is_some()
             || current.turns != 0
-            || current.root
-                != current_manifest(self.archive, self.inspection, self.execution_deadline)?
-                    .root()?
+            // This root was freshly audited from the same immutable byte-owned
+            // archive by the enclosing reacquire call, before this node existed.
+            || &current.root != archive_root
         {
             return Err(ReconcileError::Invariant(
                 "original Unix generation zero lineage differs",

@@ -16,11 +16,19 @@ pub(super) fn require_empty(original: libc::c_int) -> io::Result<()> {
 }
 
 pub(super) fn names(original: libc::c_int, maximum: usize) -> io::Result<Vec<String>> {
+    names_with_flags(original, maximum, 0)
+}
+
+pub(super) fn names_noatime(original: libc::c_int, maximum: usize) -> io::Result<Vec<String>> {
+    names_with_flags(original, maximum, libc::O_NOATIME)
+}
+
+fn names_with_flags(original: libc::c_int, maximum: usize, flags: i32) -> io::Result<Vec<String>> {
     if maximum == 0 || maximum > 100_000 {
         return Err(refuse("bounded Unix directory entry count"));
     }
     let mut names = Vec::new();
-    visit(original, |name| {
+    visit_with_flags(original, flags, |name| {
         if names.len() == maximum || name.len() > 255 {
             return Err(refuse("bounded Unix directory entry bytes/count"));
         }
@@ -37,11 +45,15 @@ pub(super) fn names(original: libc::c_int, maximum: usize) -> io::Result<Vec<Str
     Ok(names)
 }
 
-fn visit(original: libc::c_int, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+fn visit(original: libc::c_int, visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
+    visit_with_flags(original, 0, visit)
+}
+
+fn visit_with_flags(original: libc::c_int, flags: i32, mut visit: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<()> {
     let before = observe_fd(original)?;
     let original_mount = mount_id(original)?;
     let dot = CString::new(".").expect("fixed directory cursor component");
-    let cursor = open_child(original, &dot, libc::O_RDONLY | libc::O_DIRECTORY)?;
+    let cursor = open_child(original, &dot, libc::O_RDONLY | libc::O_DIRECTORY | flags)?;
     let checked = (|| {
         if !observe_fd(cursor.as_raw_fd())?.same_object(before)
             || mount_id(cursor.as_raw_fd())? != original_mount
