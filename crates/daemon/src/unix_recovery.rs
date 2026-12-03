@@ -1,5 +1,6 @@
 //! Bounded Unix recovery actions dispatched before services or worker threads.
 mod capture;
+mod forwarded;
 mod install;
 mod restore;
 use clap::Subcommand;
@@ -24,6 +25,8 @@ const MAX_HASH: u64 = 64 * 1024 * 1024;
 
 #[derive(Subcommand)]
 pub(super) enum Action {
+    /// Check a signed forwarded page and the requested prefix before opening a writer.
+    PrepareForwardedPage(forwarded::PreparePage),
     /// Inspect Storage archive framing, content digests, and section sizes offline.
     InspectStorageFrame {
         #[arg(long)]
@@ -338,6 +341,7 @@ fn prepare_mapping(request_path: &Path, output: Option<&Path>) -> Result<Prepare
 
 pub(super) fn run(action: &Action) -> Result<()> {
     match action {
+        Action::PrepareForwardedPage(request) => super::print(&request.inspect()?),
         Action::InspectStorageFrame {
             archive,
             digest,
