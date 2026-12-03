@@ -16,14 +16,21 @@ fail() {
 
 usage() {
     cat <<'EOF'
-Usage: sync-extend-client {install|enable|disable|start|status|stop|run|check|uninstall|help}
+Usage: sync-extend-client {verify-package|install|enable|disable|start|status|stop|run|check|uninstall|help}
 
 Prerequisites: Linux with an available systemd --user manager, this package's
 compatible executable Linux syncd, and a private, already provisioned deployment.
 Uses the existing ~/.config/sync-extend/deployment.json and ~/.local/bin/syncd.
 The config must describe a previously provisioned role. `check` runs only
 deployment-check; `start` validates the config and starts the user service.
-`install` installs the client files and unit but does not enable or start it.
+`verify-package` verifies the adjacent complete offline package without creating
+directories, invoking systemd, or running syncd. Both verification and `install`
+require MANIFEST.sha256 with exactly SOURCE.json, sync-extend-client,
+sync-extend.service, and syncd. Hashes check integrity, not signatures or binary
+build provenance; SOURCE.json is verified as data, not trusted build evidence.
+Verification requires stat, dd, awk, and GNU-compatible sha256sum.
+`install` verifies that package before creating any target directories, then
+installs the client files and unit but does not enable or start it.
 `enable` enables future user-session starts; it does not enable systemd linger.
 `stop` requests SIGTERM through systemd and waits up to 60 seconds before its
 normal SIGKILL fallback. `uninstall` removes only this user unit registration;
@@ -149,7 +156,50 @@ copy_if_absent_or_identical() {
     safe_regular_file "$destination" "$([ "$mode" = 0755 ] && printf true || printf false)"
 }
 
+verify_package() (
+    # Bound the untrusted manifest before parsing it. Four fixed names with
+    # 64 lowercase hex digits, two spaces, and LF occupy exactly 321 bytes.
+    LC_ALL=C
+    export LC_ALL
+    package_manifest_path=$SCRIPT_DIR/MANIFEST.sha256
+    [ -f "$package_manifest_path" ] && [ ! -L "$package_manifest_path" ] ||
+        fail 'package requires a regular non-symlink MANIFEST.sha256'
+    package_manifest_bytes=$(stat -c '%s' -- "$package_manifest_path") ||
+        fail 'cannot inspect package manifest size'
+    [ "$package_manifest_bytes" -eq 321 ] || fail 'package manifest must contain exactly four bounded records'
+    for package_member in SOURCE.json sync-extend-client sync-extend.service syncd; do
+        [ -f "$SCRIPT_DIR/$package_member" ] && [ ! -L "$SCRIPT_DIR/$package_member" ] ||
+            fail "package requires a regular non-symlink file: $package_member"
+    done
+    package_manifest=$(dd if="$package_manifest_path" bs=322 count=1 2>/dev/null | awk '
+        {
+            name = substr($0, 67)
+            digest = substr($0, 1, 64)
+            if (NR > 4 || length(digest) != 64 || digest !~ /^[0-9a-f]+$/ ||
+                substr($0, 65, 2) != "  " ||
+                (name != "SOURCE.json" && name != "sync-extend-client" &&
+                 name != "sync-extend.service" && name != "syncd") || seen[name]++) {
+                invalid = 1
+                exit 1
+            }
+            record[NR] = $0
+        }
+        END {
+            if (invalid || NR != 4) exit 1
+            for (ordinal = 1; ordinal <= 4; ordinal++) print record[ordinal]
+        }
+    ') || fail 'package manifest has invalid, duplicate, or unexpected records'
+    # Feed only validated fixed-name records to sha256sum, never an arbitrary
+    # manifest pathname whose contents could select files outside the package.
+    (
+        cd -- "$SCRIPT_DIR"
+        printf '%s\n' "$package_manifest" | sha256sum --check --strict --status -
+    ) || fail 'package content differs from MANIFEST.sha256'
+)
+
 install_client() {
+    verify_package
+    [ -x "$SCRIPT_DIR/syncd" ] || fail 'package syncd must be executable'
     ensure_directory "$HOME/.local"
     ensure_directory "$BIN_DIR"
     ensure_directory "$HOME/.local/share"
@@ -176,6 +226,11 @@ install_client() {
 
 case "${1-help}" in
     help|-h|--help) usage ;;
+    verify-package)
+        [ "$#" -eq 1 ] || { usage >&2; exit 2; }
+        verify_package
+        printf 'Package hashes verified; signatures and binary build provenance are not certified.\n'
+        ;;
     install)
         [ "$#" -eq 1 ] || { usage >&2; exit 2; }
         install_client
