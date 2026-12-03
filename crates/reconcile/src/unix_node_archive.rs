@@ -28,5 +28,5 @@ pub use restore::{ClosedOriginalUnixRestore, OriginalUnixRestoredNode, OriginalU
 
 mod capture;
 pub use capture::{
-    capture_clean_stopped_unix_node, CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure,
+    capture_clean_stopped_unix_node, capture_clean_stopped_unix_node_with_config, CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure,
 };

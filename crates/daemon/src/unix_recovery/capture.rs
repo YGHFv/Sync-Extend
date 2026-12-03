@@ -4,7 +4,9 @@ use sync_extend_platform_fs::{
     OriginalUnixNamespace, OriginalUnixNamespaceCloseFailure, SealedUnixProtectedArtifact,
     UnixProtectedArtifactCreator, UnixProtectedArtifactParent,
 };
-use sync_extend_reconcile::capture_clean_stopped_unix_node;
+use sync_extend_reconcile::{
+    capture_clean_stopped_unix_node, capture_clean_stopped_unix_node_with_config,
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -12,6 +14,7 @@ struct CaptureRequest {
     format_version: u32,
     source_data: PathBuf,
     source_worktree: PathBuf,
+    explicit_config: Option<PathBuf>,
     archive_bounds: ArchiveBounds,
     inspection: InspectionRequest,
     max_content_hash_bytes: u64,
@@ -128,15 +131,34 @@ pub(super) fn run(path: &Path, output: &Path) -> Result<CaptureResult> {
             .ok_or("actual capture namespace absent")?;
         // The failure has no borrowed lifetime: every namespace loan has been
         // consumed through typed close, retaining static uncertain parents.
-        let captured = capture_clean_stopped_unix_node(
-            owner,
-            &request.source_data,
-            &request.source_worktree,
-            request.archive_bounds,
-            inspection,
-            request.max_content_hash_bytes,
-            deadline,
-        )
+        let captured = if let Some(config) = &request.explicit_config {
+            normal_absolute(config)?;
+            if !independent(config, path) || !independent(config, output) {
+                return Err(
+                    "independent original config, capture request and output required".into(),
+                );
+            }
+            capture_clean_stopped_unix_node_with_config(
+                owner,
+                &request.source_data,
+                &request.source_worktree,
+                config,
+                request.archive_bounds,
+                inspection,
+                request.max_content_hash_bytes,
+                deadline,
+            )
+        } else {
+            capture_clean_stopped_unix_node(
+                owner,
+                &request.source_data,
+                &request.source_worktree,
+                request.archive_bounds,
+                inspection,
+                request.max_content_hash_bytes,
+                deadline,
+            )
+        }
         .map_err(|failure| Box::new(failure.close_remaining()) as Box<dyn Error>)?;
         reread(&input, &bytes, deadline)?;
         let archive = captured.archive();

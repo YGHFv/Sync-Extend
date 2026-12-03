@@ -2204,5 +2204,5 @@ pub use native_final_observation::{
 
 #[cfg(target_os = "linux")]
 pub use unix_node_archive::{
-    capture_clean_stopped_unix_node, CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure,
+    capture_clean_stopped_unix_node, capture_clean_stopped_unix_node_with_config, CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure,
 };

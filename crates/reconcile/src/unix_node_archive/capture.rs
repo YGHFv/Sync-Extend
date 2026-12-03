@@ -16,7 +16,7 @@ use sync_extend_platform_fs::{
     AcquiredUnixChildDirectory, AcquiredUnixChildDirectoryFailure, ClosedUnixOriginalResources,
     ObservedUnixNativeFile, OriginalUnixNamespace, OriginalUnixNativeRoot,
     ReacquiredUnixSqliteFileFailure, ReacquiredUnixSqliteLock, UnixOriginalCloseAttempt,
-    UnixOriginalResourceCloseFailure,
+    UnixOriginalResourceCloseFailure, UnixProtectedArtifactSource,
 };
 
 pub struct CapturedCleanStoppedUnixNode {
@@ -179,6 +179,7 @@ impl<'n> Directory<'n> {
 struct Capture<'n> {
     directories: Vec<(Directory<'n>, Vec<String>)>,
     files: Vec<(ObservedUnixNativeFile<'n>, ContentId)>,
+    config: Option<(UnixProtectedArtifactSource, ContentId)>,
     locks: Vec<ReacquiredUnixSqliteLock<'n>>,
     directory_failures: Vec<AcquiredUnixChildDirectoryFailure<'n>>,
     lock_failures: Vec<ReacquiredUnixSqliteFileFailure<'n>>,
@@ -218,7 +219,7 @@ impl<'n> Capture<'n> {
             + self.locks.len()
             + self.directory_failures.len()
             + self.lock_failures.len();
-        if originals >= self.bounds.sections {
+        if originals + usize::from(self.config.is_some()) >= self.bounds.sections {
             return Err(ReconcileError::ResourceLimit(
                 "Unix source original inventory count",
             ));
@@ -301,6 +302,13 @@ impl<'n> Capture<'n> {
     }
     fn verify(&mut self) -> Result<()> {
         self.remaining()?;
+        if let Some((file, _)) = &self.config {
+            self.charge(file.bytes())?;
+            let (file, digest) = self.config.as_ref().expect("retained explicit config");
+            if ContentId::hash(&file.read_bounded_until(self.deadline)?) != *digest {
+                return Err(ReconcileError::Unstable);
+            }
+        }
         for lock in &self.locks {
             self.remaining()?;
             lock.verify()?;
@@ -326,6 +334,9 @@ impl<'n> Capture<'n> {
         // Complete every source file read before releasing either writer lock.
         // Close observations, then lock FDs, then parent scopes so no actual
         // retained lock loan is mistaken for an independently closable parent.
+        if let Some((file, _)) = self.config.take() {
+            close.append_result(file.close_retaining());
+        }
         for (file, _) in self.files.drain(..).rev() {
             close.append_result(file.close_retaining());
         }
@@ -442,9 +453,56 @@ pub fn capture_clean_stopped_unix_node<'n>(
     maximum_hash_bytes: u64,
     deadline: Instant,
 ) -> std::result::Result<CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure> {
+    capture_stopped_unix_node(
+        namespace,
+        data,
+        worktree,
+        None,
+        bounds,
+        inspection,
+        maximum_hash_bytes,
+        deadline,
+    )
+}
+
+/// Capture an explicitly named private configuration from outside the node roots.
+/// Its original FD stays live until the locked node and config are reverified.
+pub fn capture_clean_stopped_unix_node_with_config<'n>(
+    namespace: &'n OriginalUnixNamespace,
+    data: &Path,
+    worktree: &Path,
+    config: &Path,
+    bounds: ArchiveBounds,
+    inspection: NodeInspectionBounds,
+    maximum_hash_bytes: u64,
+    deadline: Instant,
+) -> std::result::Result<CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure> {
+    capture_stopped_unix_node(
+        namespace,
+        data,
+        worktree,
+        Some(config),
+        bounds,
+        inspection,
+        maximum_hash_bytes,
+        deadline,
+    )
+}
+
+fn capture_stopped_unix_node<'n>(
+    namespace: &'n OriginalUnixNamespace,
+    data: &Path,
+    worktree: &Path,
+    config: Option<&Path>,
+    bounds: ArchiveBounds,
+    inspection: NodeInspectionBounds,
+    maximum_hash_bytes: u64,
+    deadline: Instant,
+) -> std::result::Result<CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure> {
     let mut capture = Capture {
         directories: Vec::new(),
         files: Vec::new(),
+        config: None,
         locks: Vec::new(),
         directory_failures: Vec::new(),
         lock_failures: Vec::new(),
@@ -614,6 +672,33 @@ pub fn capture_clean_stopped_unix_node<'n>(
                 bytes: secret,
             },
         ];
+        if let Some(path) = config {
+            if !normal_absolute(path)
+                || [data, worktree]
+                    .into_iter()
+                    .any(|root| path.starts_with(root) || root.starts_with(path))
+            {
+                return Err(ReconcileError::Invariant(
+                    "independent original Unix config path",
+                ));
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or(ReconcileError::Invariant("original config leaf absent"))?;
+            capture.charge(0)?;
+            let file = UnixProtectedArtifactSource::open_original(path, 1024 * 1024, true)?;
+            let size = file.bytes();
+            capture.config = Some((file, ContentId::hash(&[])));
+            capture.charge(size)?;
+            let (file, digest) = capture.config.as_mut().expect("retained explicit config");
+            let bytes = file.read_bounded_until(deadline)?;
+            *digest = ContentId::hash(&bytes);
+            sections.push(SourceSection {
+                role: ArchiveRole::ExplicitConfig { name: name.into() },
+                bytes,
+            });
+        }
         let cas = capture.child(data_root, "cas")?;
         if capture.directories[cas].1 != ["objects", "tmp"] {
             return Err(ReconcileError::Invariant(
@@ -669,6 +754,11 @@ pub fn capture_clean_stopped_unix_node<'n>(
         let verified = JournalBackupImage::with_original_inspection_deadline(deadline, || {
             framed.verify_node_state(bounds, capture.inspection(inspection)?, maximum_hash_bytes)
         })?;
+        if config.is_some() && verified.original_config_data() != Some(data) {
+            return Err(ReconcileError::Invariant(
+                "original Unix config data scope differs",
+            ));
+        }
         let manifest = JournalBackupImage::with_original_inspection_deadline(deadline, || {
             verified.current_node_manifest(capture.inspection(inspection)?)
         })?;
