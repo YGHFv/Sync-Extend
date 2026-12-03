@@ -84,18 +84,30 @@ enum ParsedLinuxOwnerAction {
 #[cfg(target_os = "linux")]
 fn bounded_unix_input<T: serde::de::DeserializeOwned>(
     path: &Path,
+    parent: sync_extend_platform_fs::LinuxStorageCloseBudget,
 ) -> Result<T, Box<dyn std::error::Error>> {
     use std::io::Read;
     let limit =
         sync_extend_core_model::storage_retirement_unix::UNIX_STORAGE_RETIREMENT_REQUEST_BYTES;
     let mut bytes = Vec::new();
-    std::fs::File::open(path)?
-        .take(limit as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    check_owner_invocation(parent)?;
+    let mut reader = std::fs::File::open(path)?.take(limit as u64 + 1);
+    let mut chunk = [0u8; 8192];
+    loop {
+        check_owner_invocation(parent)?;
+        let count = reader.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    check_owner_invocation(parent)?;
     if bytes.is_empty() || bytes.len() > limit {
         return Err("bounded nonempty Unix retirement input required".into());
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    let input = serde_json::from_slice(&bytes)?;
+    check_owner_invocation(parent)?;
+    Ok(input)
 }
 
 /// Dedicated before-threads storage routing. A fresh intent is materialized
@@ -118,7 +130,7 @@ pub fn run_linux_owner_before_threads(
     );
     check_owner_invocation(parent)?;
     use std::sync::Arc;
-    use sync_extend_reconcile::{read_linux_storage_owner_config, LinuxStorageOwner};
+    use sync_extend_reconcile::{read_linux_storage_owner_config_until, LinuxStorageOwner};
     // Parse both complete typed inputs and IDs before owner/native acquisition.
     let parsed = match action {
         LinuxOwnerAction::BootstrapBudget => ParsedLinuxOwnerAction::BootstrapBudget,
@@ -130,10 +142,10 @@ pub fn run_linux_owner_before_threads(
             content_id,
         } => ParsedLinuxOwnerAction::Inspect(storage_id.parse()?, content_id.parse()?),
         LinuxOwnerAction::Admit { intent } => {
-            ParsedLinuxOwnerAction::Admit(Box::new(bounded_unix_input(intent)?))
+            ParsedLinuxOwnerAction::Admit(Box::new(bounded_unix_input(intent, parent)?))
         }
         LinuxOwnerAction::Replay { request } => {
-            ParsedLinuxOwnerAction::Replay(Box::new(bounded_unix_input(request)?))
+            ParsedLinuxOwnerAction::Replay(Box::new(bounded_unix_input(request, parent)?))
         }
         LinuxOwnerAction::History => ParsedLinuxOwnerAction::History,
         LinuxOwnerAction::NativeHistory => ParsedLinuxOwnerAction::NativeHistory,
@@ -142,7 +154,7 @@ pub fn run_linux_owner_before_threads(
             disposition,
             release,
         } => ParsedLinuxOwnerAction::Execute(
-            Box::new(bounded_unix_input(intent)?),
+            Box::new(bounded_unix_input(intent, parent)?),
             match disposition {
                 LinuxRetirementDisposition::Delete => {
                     sync_extend_journal::UnixStorageRetirementNativeDisposition::Delete
@@ -158,7 +170,7 @@ pub fn run_linux_owner_before_threads(
         }
     };
     let initialize = matches!(&parsed, ParsedLinuxOwnerAction::Init);
-    let config = read_linux_storage_owner_config(config_path)?;
+    let config = read_linux_storage_owner_config_until(config_path, parent)?;
     if matches!(&parsed, ParsedLinuxOwnerAction::BootstrapBudget) {
         config.storage.validate()?;
         let budget = sync_extend_journal::Journal::storage_bootstrap_physical_budget(

@@ -291,6 +291,7 @@ impl State {
     }
 
     pub(super) fn persist_owner_record(&self) -> io::Result<()> {
+        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
         let _guard = self
             .owner_record_lock
             .lock()
@@ -299,6 +300,7 @@ impl State {
     }
 
     fn persist_owner_record_locked(&self) -> io::Result<()> {
+        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
         let record = Record {
             generation: self.persistent_generation,
             backing_image: self.backing_image,
@@ -313,7 +315,13 @@ impl State {
             storage_sealed: self.storage_sealed,
             cas_receive_state: self.storage_cas_receive.load(Ordering::Acquire),
         };
-        self.files[4].file.write_all_at(&record.encode()?, 0)?;
+        crate::linux_write_lease::write_storage_original(
+            &self.files[4].file,
+            &record.encode()?,
+            0,
+            self.invocation_budget,
+        )?;
+        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
         self.files[4].file.sync_all()
     }
 
@@ -339,6 +347,7 @@ impl State {
         if current == next {
             return Ok(());
         }
+        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
         self.storage_cas_receive.store(next, Ordering::Release);
         if let Err(error) = self.persist_owner_record_locked() {
             // Never permit another live clean transition after a failed
@@ -348,9 +357,13 @@ impl State {
                 .store(CAS_RECEIVE_FAILED, Ordering::Release);
             return match self.persist_owner_record_locked() {
                 Ok(()) => Err(error),
-                Err(retained) => Err(io::Error::other(format!(
-                    "{error}; durable receive refusal checkpoint also failed: {retained}"
-                ))),
+                Err(retained) => Err(crate::linux_write_lease::storage_child_errors(
+                    vec![error, retained],
+                    0,
+                    0,
+                    0,
+                )
+                .expect("two actual durable receive errors")),
             };
         }
         Ok(())

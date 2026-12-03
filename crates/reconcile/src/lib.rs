@@ -99,7 +99,7 @@ mod storage_node;
 pub use storage_linux_cas::{LinuxStorageCasReadGuard, LinuxStorageCasSessionGuard};
 #[cfg(target_os = "linux")]
 pub use storage_linux_owner::{
-    read_linux_storage_owner_config, LinuxStorageCasRealm, LinuxStorageControlClosedObservation,
+    read_linux_storage_owner_config, read_linux_storage_owner_config_until, LinuxStorageCasRealm, LinuxStorageControlClosedObservation,
     LinuxStorageInsideCasClosed, LinuxStorageInsideCasConfig, LinuxStorageInsideCasExpectation,
     LinuxStorageInsideCasObservation, LinuxStorageMetadataLimits, LinuxStorageObjectIdentity,
     LinuxStorageOutsideControlBudget, LinuxStorageOutsideControlFileBudget, LinuxStorageOwner,

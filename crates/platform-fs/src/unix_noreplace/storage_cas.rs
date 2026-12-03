@@ -299,6 +299,15 @@ fn same_image(file: &File, owner: &LinuxNamespaceCapability, directory: bool) ->
 }
 
 fn directory_names(directory: &File, maximum: usize) -> io::Result<BTreeSet<String>> {
+    directory_names_with_budget(directory, maximum, None)
+}
+
+fn directory_names_with_budget(
+    directory: &File,
+    maximum: usize,
+    budget: Option<crate::LinuxStorageCloseBudget>,
+) -> io::Result<BTreeSet<String>> {
+    crate::linux_write_lease::check_optional_storage_budget(budget)?;
     let dot = CString::new(".").expect("fixed descriptor-relative component");
     let opened = open_directory_at(directory, &dot)?;
     if key(&opened)? != key(directory)? || mount_id(&opened)? != mount_id(directory)? {
@@ -319,6 +328,7 @@ fn directory_names(directory: &File, maximum: usize) -> io::Result<BTreeSet<Stri
     let mut values = BTreeSet::new();
     let result = (|| {
         loop {
+            crate::linux_write_lease::check_optional_storage_budget(budget)?;
             // SAFETY: thread-local errno and a live DIR owned exclusively here.
             unsafe { *libc::__errno_location() = 0 };
             // SAFETY: native is a live DIR; the result is consumed before the
@@ -364,14 +374,24 @@ fn close_original(file: File) -> io::Result<()> {
 }
 
 fn create_directory(parent: &File, component: &str) -> io::Result<File> {
+    create_directory_with_budget(parent, component, None)
+}
+
+fn create_directory_with_budget(
+    parent: &File,
+    component: &str,
+    budget: Option<crate::LinuxStorageCloseBudget>,
+) -> io::Result<File> {
     let component = name(component)?;
     absent(parent, &component)?;
+    crate::linux_write_lease::check_optional_storage_budget(budget)?;
     // SAFETY: original retained parent and fixed terminated native component;
     // mkdirat creates one fresh owner-only slot and does not follow a symlink.
     if unsafe { libc::mkdirat(parent.as_raw_fd(), component.as_ptr(), 0o700) } != 0 {
         return Err(io::Error::last_os_error());
     }
     parent.sync_all()?;
+    crate::linux_write_lease::check_optional_storage_budget(budget)?;
     let file = open_directory_at(parent, &component)?;
     private(&file, true)?;
     same_slot(parent, &component, &file)?;
@@ -379,6 +399,7 @@ fn create_directory(parent: &File, component: &str) -> io::Result<File> {
 }
 
 struct Graph {
+    invocation_budget: Option<crate::LinuxStorageCloseBudget>,
     root: File,
     cas: File,
     objects: File,
@@ -396,6 +417,7 @@ struct Graph {
 
 impl Graph {
     fn verify(&self) -> io::Result<()> {
+        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
         self.owner.verify()?;
         if self.owner.owner_generation() != self.generation
             || key(&self.root)? != key(self.owner.mount_descriptor())?
@@ -407,6 +429,7 @@ impl Graph {
             ));
         }
         for file in [&self.root, &self.cas, &self.objects, &self.temporary] {
+            crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
             same_image(file, &self.owner, true)?;
         }
         for (parent, component, original) in [
@@ -414,6 +437,7 @@ impl Graph {
             (&self.cas, "objects", &self.objects),
             (&self.cas, "tmp", &self.temporary),
         ] {
+            crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
             let component = name(component)?;
             same_slot(parent, &component, original)?;
             let current = open_directory_at(parent, &component)?;
@@ -449,19 +473,20 @@ impl Graph {
             expected_root.insert("lost+found".to_owned());
             same_slot(&self.root, &name("lost+found")?, lost_found)?;
             same_image(lost_found, &self.owner, true)?;
-            if !directory_names(lost_found, 1)?.is_empty() {
+            if !directory_names_with_budget(lost_found, 1, self.invocation_budget)?.is_empty() {
                 return Err(refuse("inside CAS original image lost+found is occupied"));
             }
         }
-        if directory_names(&self.root, 3)? != expected_root
-            || directory_names(&self.cas, 4)?
+        if directory_names_with_budget(&self.root, 3, self.invocation_budget)? != expected_root
+            || directory_names_with_budget(&self.cas, 4, self.invocation_budget)?
                 != BTreeSet::from(["objects".to_owned(), "tmp".to_owned(), REALM.to_owned()])
         {
             return Err(refuse(
                 "inside CAS original fixed scaffold contains foreign slots",
             ));
         }
-        self.owner.verify()
+        self.owner.verify()?;
+        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)
     }
 
     fn duplicate(&self) -> io::Result<Self> {
@@ -475,6 +500,7 @@ impl Graph {
                 &self.temporary,
                 &self.realm,
             ] {
+                crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
                 originals.push(original.try_clone()?);
             }
             if let Some(lost_found) = &self.lost_found {
@@ -490,6 +516,7 @@ impl Graph {
         }
         let mut originals = originals.into_iter();
         let result = Self {
+            invocation_budget: self.invocation_budget,
             root: originals.next().expect("retained original root"),
             cas: originals.next().expect("retained original CAS"),
             objects: originals.next().expect("retained original objects"),
@@ -514,21 +541,40 @@ impl Graph {
     }
 
     fn close(self, terminal: bool) -> io::Result<()> {
+        self.close_impl(terminal, None)
+    }
+
+    fn close_impl(
+        self,
+        terminal: bool,
+        parent: Option<crate::LinuxStorageCloseBudget>,
+    ) -> io::Result<()> {
+        let parent = match (self.invocation_budget, parent) {
+            (Some(original), Some(parent)) => Some(original.tighten(parent)),
+            (original @ Some(_), None) => original,
+            (None, parent) => parent,
+        };
         // Verification failure is not a close receipt, but it must not skip
         // explicit attempts to end any descriptor owned by this invocation.
-        let mut failure = self.verify().err();
+        let mut errors = Vec::new();
+        if let Err(error) = crate::linux_write_lease::check_optional_storage_budget(parent) {
+            errors.push(error);
+        }
+        if let Err(error) = self.verify() {
+            errors.push(error);
+        }
         if terminal && Arc::strong_count(&self.realm_lease) != 1 {
-            failure.get_or_insert_with(|| {
-                refuse("inside CAS original realm seal still has live guard loans")
-            });
+            errors.push(refuse(
+                "inside CAS original realm seal still has live guard loans",
+            ));
         }
         for file in [&self.temporary, &self.objects, &self.cas, &self.root] {
             if let Err(error) = file.sync_all() {
-                failure.get_or_insert(error);
+                errors.push(error);
             }
         }
         if let Err(error) = self.realm.sync_all() {
-            failure.get_or_insert(error);
+            errors.push(error);
         }
         let Self {
             owner,
@@ -546,21 +592,26 @@ impl Graph {
         if terminal {
             match Arc::try_unwrap(realm_lease) {
                 Ok(lease) => {
-                    if let Err(error) = lease.close() {
-                        failure.get_or_insert(error);
+                    let closed = match parent {
+                        Some(parent) => lease.close_until(parent),
+                        None => lease.close(),
+                    };
+                    if let Err(error) = closed {
+                        errors.push(error);
                     }
                 }
-                Err(_lease) => {
-                    failure.get_or_insert_with(|| {
-                        refuse("original realm lease cannot close while other loans remain")
-                    });
+                Err(lease) => {
+                    errors.push(refuse(
+                        "original realm lease cannot close while other loans remain",
+                    ));
+                    let _retained = Arc::into_raw(lease);
                 }
             }
             // SAFETY: query through this still-live original description after
             // the last lease owner has released F_SETLEASE and joined its watcher.
             let state = unsafe { libc::fcntl(realm.as_raw_fd(), F_GETLEASE) };
             if state != libc::F_UNLCK {
-                failure.get_or_insert_with(|| {
+                errors.push({
                     if state < 0 {
                         io::Error::last_os_error()
                     } else {
@@ -571,6 +622,8 @@ impl Graph {
         } else {
             drop(realm_lease);
         }
+        let mut closed_descriptors = 0;
+        let mut uncertain = 0;
         for file in [
             Some(realm),
             Some(temporary),
@@ -582,14 +635,23 @@ impl Graph {
         .into_iter()
         .flatten()
         {
-            if let Err(error) = close_original(file) {
-                failure.get_or_insert(error);
+            match close_original(file) {
+                Ok(()) => closed_descriptors += 1,
+                Err(error) => {
+                    uncertain += 1;
+                    errors.push(error);
+                }
             }
         }
         if let Err(error) = owner.verify() {
-            failure.get_or_insert(error);
+            errors.push(error);
         }
-        if let Some(error) = failure {
+        if let Err(error) = crate::linux_write_lease::check_optional_storage_budget(parent) {
+            errors.push(error);
+        }
+        if let Some(error) =
+            crate::linux_write_lease::storage_child_errors(errors, closed_descriptors, uncertain, 0)
+        {
             return Err(error);
         }
         Ok(())
@@ -641,32 +703,60 @@ impl LinuxStorageCas {
         limits: LinuxStorageCasLimits,
         make_binding: impl FnOnce(LinuxStorageCasExpectedLayout) -> io::Result<[u8; REALM_BYTES]>,
     ) -> io::Result<Self> {
+        Self::create_new_impl(owner, limits, make_binding, None)
+    }
+
+    pub fn create_new_until(
+        owner: Arc<LinuxNamespaceCapability>,
+        limits: LinuxStorageCasLimits,
+        make_binding: impl FnOnce(LinuxStorageCasExpectedLayout) -> io::Result<[u8; REALM_BYTES]>,
+        parent: crate::LinuxStorageCloseBudget,
+    ) -> io::Result<Self> {
+        Self::create_new_impl(owner, limits, make_binding, Some(parent))
+    }
+
+    fn create_new_impl(
+        owner: Arc<LinuxNamespaceCapability>,
+        limits: LinuxStorageCasLimits,
+        make_binding: impl FnOnce(LinuxStorageCasExpectedLayout) -> io::Result<[u8; REALM_BYTES]>,
+        parent: Option<crate::LinuxStorageCloseBudget>,
+    ) -> io::Result<Self> {
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         Self::preflight_new(&owner, limits)?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         let root = owner.mount_descriptor().try_clone()?;
-        let cas = create_directory(&root, "cas").map_err(|error| {
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        let cas = create_directory_with_budget(&root, "cas", parent).map_err(|error| {
             io::Error::other(format!("{error}; inside CAS CREATE prefix preserved: cas"))
         })?;
         same_image(&cas, &owner, true)?;
-        let objects = create_directory(&cas, "objects").map_err(|error| {
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        let objects = create_directory_with_budget(&cas, "objects", parent).map_err(|error| {
             io::Error::other(format!(
                 "{error}; inside CAS CREATE prefix preserved: cas/objects"
             ))
         })?;
         same_image(&objects, &owner, true)?;
-        let temporary = create_directory(&cas, "tmp").map_err(|error| {
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        let temporary = create_directory_with_budget(&cas, "tmp", parent).map_err(|error| {
             io::Error::other(format!(
                 "{error}; inside CAS CREATE prefix preserved: cas/tmp"
             ))
         })?;
         same_image(&temporary, &owner, true)?;
-        let mut realm = open_file_at(&cas, &name(REALM)?, true, true).map_err(|error| {
-            io::Error::other(format!(
-                "{error}; inside CAS CREATE prefix preserved: cas/{REALM}"
-            ))
-        })?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        let realm =
+            open_file_at_with_budget(&cas, &name(REALM)?, true, true, parent).map_err(|error| {
+                io::Error::other(format!(
+                    "{error}; inside CAS CREATE prefix preserved: cas/{REALM}"
+                ))
+            })?;
         same_image(&realm, &owner, false)?;
         same_slot(&cas, &name(REALM)?, &realm)?;
-        let lease = Arc::new(OriginalWriteLease::acquire(&realm)?);
+        let lease = Arc::new(match parent {
+            Some(parent) => OriginalWriteLease::acquire_until(&realm, parent)?,
+            None => OriginalWriteLease::acquire(&realm)?,
+        });
         // Inner st_dev is deliberately omitted from durable identity: a later
         // acquisition can use a different actual loop device and runtime mount.
         let expectation = LinuxStorageCasExpectedLayout {
@@ -681,13 +771,17 @@ impl LinuxStorageCas {
             realm_fingerprint: [0; REALM_BYTES],
             owner_uid: private(&root, true)?.uid(),
         };
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         let binding = make_binding(expectation)?;
         validate_binding(&binding)?;
-        realm.write_all(&binding)?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        crate::linux_write_lease::write_storage_original(&realm, &binding, 0, parent)?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         realm.sync_all()?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         cas.sync_all()?;
         Self::from_originals(
-            owner, limits, root, cas, objects, temporary, realm, lease, binding,
+            owner, limits, root, cas, objects, temporary, realm, lease, binding, parent,
         )
     }
 
@@ -696,7 +790,7 @@ impl LinuxStorageCas {
         limits: LinuxStorageCasLimits,
         expected: LinuxStorageCasExpectedLayout,
     ) -> io::Result<Self> {
-        Self::reopen_with_inventory(owner, limits, expected, None)
+        Self::reopen_with_inventory(owner, limits, expected, None, None)
     }
 
     /// A complete original Journal catalog may account immutable retirement
@@ -707,7 +801,17 @@ impl LinuxStorageCas {
         expected: LinuxStorageCasExpectedLayout,
         inventory: &LinuxStorageRetirementInventoryContext,
     ) -> io::Result<Self> {
-        Self::reopen_with_inventory(owner, limits, expected, Some(inventory))
+        Self::reopen_with_inventory(owner, limits, expected, Some(inventory), None)
+    }
+
+    pub fn reopen_existing_with_retirement_prefixes_until(
+        owner: Arc<LinuxNamespaceCapability>,
+        limits: LinuxStorageCasLimits,
+        expected: LinuxStorageCasExpectedLayout,
+        inventory: &LinuxStorageRetirementInventoryContext,
+        parent: crate::LinuxStorageCloseBudget,
+    ) -> io::Result<Self> {
+        Self::reopen_with_inventory(owner, limits, expected, Some(inventory), Some(parent))
     }
 
     fn reopen_with_inventory(
@@ -715,9 +819,12 @@ impl LinuxStorageCas {
         limits: LinuxStorageCasLimits,
         expected: LinuxStorageCasExpectedLayout,
         inventory: Option<&LinuxStorageRetirementInventoryContext>,
+        parent: Option<crate::LinuxStorageCloseBudget>,
     ) -> io::Result<Self> {
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         limits.validate()?;
         owner.verify()?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         let root = owner.mount_descriptor().try_clone()?;
         let image = geometry(&root)?;
         if expected.format_version != 1
@@ -731,10 +838,14 @@ impl LinuxStorageCas {
                 "inside CAS stale image/layout/geometry expectation; no CREATE",
             ));
         }
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         let cas = open_directory_at(&root, &name("cas")?)?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         let objects = open_directory_at(&cas, &name("objects")?)?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         let temporary = open_directory_at(&cas, &name("tmp")?)?;
         // An absent/partial/foreign seal is a refusal, never a repair or adopt.
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         let realm = open_file_at(&cas, &name(REALM)?, true, false)?;
         same_image(&realm, &owner, false)?;
         same_slot(&cas, &name(REALM)?, &realm)?;
@@ -746,7 +857,10 @@ impl LinuxStorageCas {
             ));
         }
         validate_binding(&expected.realm_fingerprint)?;
-        let lease = Arc::new(OriginalWriteLease::acquire(&realm)?);
+        let lease = Arc::new(match parent {
+            Some(parent) => OriginalWriteLease::acquire_until(&realm, parent)?,
+            None => OriginalWriteLease::acquire(&realm)?,
+        });
         let mut binding = [0; REALM_BYTES];
         realm.read_exact_at(&mut binding, 0)?;
         lease.verify()?;
@@ -756,7 +870,7 @@ impl LinuxStorageCas {
             ));
         }
         let result = Self::from_originals(
-            owner, limits, root, cas, objects, temporary, realm, lease, binding,
+            owner, limits, root, cas, objects, temporary, realm, lease, binding, parent,
         )?;
         if result.observation()?.expected_layout != expected {
             return Err(refuse(
@@ -775,6 +889,7 @@ impl LinuxStorageCas {
             ));
         }
         result.verify()?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         Ok(result)
     }
 
@@ -788,13 +903,16 @@ impl LinuxStorageCas {
         realm: File,
         realm_lease: Arc<OriginalWriteLease>,
         realm_fingerprint: [u8; REALM_BYTES],
+        parent: Option<crate::LinuxStorageCloseBudget>,
     ) -> io::Result<Self> {
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         let lost_found = if directory_names(&root, 3)?.contains("lost+found") {
             Some(open_directory_at(&root, &name("lost+found")?)?)
         } else {
             None
         };
         let graph = Graph {
+            invocation_budget: parent,
             filesystem_id: geometry(&root)?.filesystem_id,
             mount_id: owner.volume().observation().runtime_mount_id,
             generation: owner.owner_generation(),
@@ -811,6 +929,7 @@ impl LinuxStorageCas {
         };
         let result = Self { graph, limits };
         result.verify()?;
+        crate::linux_write_lease::check_optional_storage_budget(parent)?;
         Ok(result)
     }
 
@@ -933,7 +1052,10 @@ impl LinuxStorageCas {
             return Err(refuse("inside CAS original checked length differs"));
         }
         same_slot(&parent, &name(content)?, &file)?;
-        let lease = OriginalWriteLease::acquire(&file)?;
+        let lease = match self.graph.invocation_budget {
+            Some(parent) => OriginalWriteLease::acquire_until(&file, parent)?,
+            None => OriginalWriteLease::acquire(&file)?,
+        };
         let result = LinuxStorageCasFileGuard {
             graph: Some(self.graph.duplicate()?),
             parent: Some(parent),
@@ -1029,9 +1151,11 @@ impl LinuxStorageCas {
         let shard_name = name(&content[..2])?;
         let shard = match open_directory_at(&self.graph.objects, &shard_name) {
             Ok(original) => original,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                create_directory(&self.graph.objects, &content[..2])?
-            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => create_directory_with_budget(
+                &self.graph.objects,
+                &content[..2],
+                self.graph.invocation_budget,
+            )?,
             Err(error) => return Err(error),
         };
         same_image(&shard, &self.graph.owner, true)?;
@@ -1045,14 +1169,30 @@ impl LinuxStorageCas {
             .map(|value| format!("{value:02x}"))
             .collect::<String>();
         let component = name(&temporary)?;
-        let mut file = open_file_at(&self.graph.temporary, &component, true, true)?;
+        let file = open_file_at_with_budget(
+            &self.graph.temporary,
+            &component,
+            true,
+            true,
+            self.graph.invocation_budget,
+        )?;
         private(&file, false)?;
         same_image(&file, &self.graph.owner, false)?;
         same_slot(&self.graph.temporary, &component, &file)?;
-        let lease = OriginalWriteLease::acquire(&file)?;
+        let lease = match self.graph.invocation_budget {
+            Some(parent) => OriginalWriteLease::acquire_until(&file, parent)?,
+            None => OriginalWriteLease::acquire(&file)?,
+        };
         let written = (|| {
-            file.write_all(bytes)?;
+            crate::linux_write_lease::write_storage_original(
+                &file,
+                bytes,
+                0,
+                self.graph.invocation_budget,
+            )?;
+            crate::linux_write_lease::check_optional_storage_budget(self.graph.invocation_budget)?;
             file.sync_all()?;
+            crate::linux_write_lease::check_optional_storage_budget(self.graph.invocation_budget)?;
             self.graph.temporary.sync_all()?;
             lease.verify()?;
             same_slot(&self.graph.temporary, &component, &file)?;
@@ -1120,9 +1260,23 @@ impl LinuxStorageCas {
     /// Actual original directory FD closes precede the metadata checkpoint and
     /// the namespace owner's normal unmount. No persistent slot is removed.
     pub fn close(self) -> io::Result<LinuxStorageCasObservation> {
+        self.close_with_budget(None)
+    }
+
+    pub fn close_until(
+        self,
+        parent: crate::LinuxStorageCloseBudget,
+    ) -> io::Result<LinuxStorageCasObservation> {
+        self.close_with_budget(Some(parent))
+    }
+
+    fn close_with_budget(
+        self,
+        parent: Option<crate::LinuxStorageCloseBudget>,
+    ) -> io::Result<LinuxStorageCasObservation> {
         let verified = self.verify_closed_constraints();
         let observation = self.observation();
-        let closed = self.graph.close(true);
+        let closed = self.graph.close_impl(true, parent);
         match (verified, observation, closed) {
             (Ok(()), Ok(observation), Ok(())) => Ok(observation),
             (Err(error), _, _) | (Ok(()), Err(error), _) | (Ok(()), Ok(_), Err(error)) => {
@@ -1135,9 +1289,25 @@ impl LinuxStorageCas {
         self,
         inventory: &LinuxStorageRetirementInventoryContext,
     ) -> io::Result<LinuxStorageCasObservation> {
+        self.close_with_retirement_prefixes_impl(inventory, None)
+    }
+
+    pub fn close_with_retirement_prefixes_until(
+        self,
+        inventory: &LinuxStorageRetirementInventoryContext,
+        parent: crate::LinuxStorageCloseBudget,
+    ) -> io::Result<LinuxStorageCasObservation> {
+        self.close_with_retirement_prefixes_impl(inventory, Some(parent))
+    }
+
+    fn close_with_retirement_prefixes_impl(
+        self,
+        inventory: &LinuxStorageRetirementInventoryContext,
+        parent: Option<crate::LinuxStorageCloseBudget>,
+    ) -> io::Result<LinuxStorageCasObservation> {
         let verified = self.verify_closed_constraints_with_retirement_prefixes(inventory);
         let observation = self.observation();
-        let closed = self.graph.close(true);
+        let closed = self.graph.close_impl(true, parent);
         match (verified, observation, closed) {
             (Ok(()), Ok(observation), Ok(())) => Ok(observation),
             (Err(error), _, _) | (Ok(()), Err(error), _) | (Ok(()), Ok(_), Err(error)) => {
@@ -1208,6 +1378,16 @@ fn validate_binding(value: &[u8; REALM_BYTES]) -> io::Result<()> {
 }
 
 fn open_file_at(parent: &File, component: &CString, write: bool, create: bool) -> io::Result<File> {
+    open_file_at_with_budget(parent, component, write, create, None)
+}
+
+fn open_file_at_with_budget(
+    parent: &File,
+    component: &CString,
+    write: bool,
+    create: bool,
+    budget: Option<crate::LinuxStorageCloseBudget>,
+) -> io::Result<File> {
     let flags = (if write { libc::O_RDWR } else { libc::O_RDONLY })
         | libc::O_CLOEXEC
         | libc::O_NOFOLLOW
@@ -1217,6 +1397,7 @@ fn open_file_at(parent: &File, component: &CString, write: bool, create: bool) -
         } else {
             0
         };
+    crate::linux_write_lease::check_optional_storage_budget(budget)?;
     // SAFETY: original live parent and terminated single component. The optional
     // variadic owner-only mode is supplied only for an exclusive fresh CREATE.
     let descriptor = unsafe {
@@ -1340,17 +1521,27 @@ impl LinuxStorageCasFileGuard {
     /// Close the actual payload lease/file/parent first. The caller closes its
     /// original Journal guard before closing the returned inside directory loan.
     pub fn close_file(mut self) -> io::Result<LinuxStorageCasDirectoryGuard> {
-        let mut failure = self.verify().err();
+        let mut errors: Vec<_> = self.verify().err().into_iter().collect();
+        let mut closed_descriptors = 0;
+        let mut uncertain = 0;
         if let Some(lease) = self.lease.take() {
-            if let Err(error) = lease.close() {
-                failure.get_or_insert(error);
+            let closed = match self
+                .graph
+                .as_ref()
+                .and_then(|graph| graph.invocation_budget)
+            {
+                Some(parent) => lease.close_until(parent),
+                None => lease.close(),
+            };
+            if let Err(error) = closed {
+                errors.push(error);
             }
         }
         if let Some(file) = self.file.take() {
             // SAFETY: pointer-free query through the still-live original FD.
             let state = unsafe { libc::fcntl(file.as_raw_fd(), F_GETLEASE) };
             if state != libc::F_UNLCK {
-                failure.get_or_insert_with(|| {
+                errors.push({
                     if state < 0 {
                         io::Error::last_os_error()
                     } else {
@@ -1358,22 +1549,38 @@ impl LinuxStorageCasFileGuard {
                     }
                 });
             }
-            if let Err(error) = close_original(file) {
-                failure.get_or_insert(error);
+            match close_original(file) {
+                Ok(()) => closed_descriptors += 1,
+                Err(error) => {
+                    uncertain += 1;
+                    errors.push(error);
+                }
             }
         }
         if let Some(parent) = self.parent.take() {
-            if let Err(error) = close_original(parent) {
-                failure.get_or_insert(error);
+            match close_original(parent) {
+                Ok(()) => closed_descriptors += 1,
+                Err(error) => {
+                    uncertain += 1;
+                    errors.push(error);
+                }
             }
         }
         let graph = self
             .graph
             .take()
             .ok_or_else(|| refuse("original graph already closed"))?;
-        if let Some(error) = failure {
-            let _ = graph.close(false);
-            return Err(error);
+        if !errors.is_empty() {
+            if let Err(error) = graph.close(false) {
+                errors.push(error);
+            }
+            return Err(crate::linux_write_lease::storage_child_errors(
+                errors,
+                closed_descriptors,
+                uncertain,
+                0,
+            )
+            .expect("actual CAS file close error"));
         }
         Ok(LinuxStorageCasDirectoryGuard { graph })
     }

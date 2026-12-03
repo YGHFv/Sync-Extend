@@ -65,7 +65,66 @@ impl LinuxStorageCloseBudget {
     }
 }
 
+pub(crate) fn check_optional_storage_budget(
+    parent: Option<LinuxStorageCloseBudget>,
+) -> io::Result<()> {
+    if parent.is_some_and(|budget| budget.remaining().is_zero()) {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "original storage child invocation deadline",
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn write_storage_original(
+    file: &File,
+    input: &[u8],
+    offset: u64,
+    parent: Option<LinuxStorageCloseBudget>,
+) -> io::Result<()> {
+    check_optional_storage_budget(parent)?;
+    match parent {
+        Some(parent) => crate::unix_descriptor_io::write_all_until(
+            file,
+            input,
+            offset,
+            parent
+                .deadline()
+                .checked_sub(parent.terminal_reserve())
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "original storage child deadline reserve",
+                    )
+                })?,
+        ),
+        None => crate::unix_descriptor_io::write_all(file, input, offset),
+    }
+}
+
+pub(crate) fn storage_child_errors(
+    errors: Vec<io::Error>,
+    actual_closed_descriptors: usize,
+    uncertain_close_attempts: usize,
+    retained_parent_scopes: usize,
+) -> Option<io::Error> {
+    let mut errors = errors.into_iter();
+    let first = errors.next()?;
+    Some(io::Error::new(
+        first.kind(),
+        crate::protected_artifact_unix::UnixIoErrorChain {
+            first,
+            later: errors.collect(),
+            actual_closed_descriptors,
+            uncertain_close_attempts,
+            retained_parent_scopes,
+        },
+    ))
+}
+
 pub(crate) struct OriginalWriteLease {
+    invocation_budget: Option<LinuxStorageCloseBudget>,
     file: Option<File>,
     broken: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -78,12 +137,22 @@ pub(crate) struct OriginalWriteLease {
 
 impl OriginalWriteLease {
     pub(crate) fn acquire(original: &File) -> io::Result<Self> {
-        let budget = LinuxStorageCloseBudget::compatibility();
-        Self::acquire_retaining(original, budget).map_err(|failure| {
+        let mut lease = Self::acquire_until(original, LinuxStorageCloseBudget::compatibility())?;
+        lease.invocation_budget = None;
+        Ok(lease)
+    }
+
+    pub(crate) fn acquire_until(
+        original: &File,
+        budget: LinuxStorageCloseBudget,
+    ) -> io::Result<Self> {
+        let mut lease = Self::acquire_retaining(original, budget).map_err(|failure| {
             failure
                 .close_remaining_with_budget(budget)
                 .retain_and_report()
-        })
+        })?;
+        lease.invocation_budget = Some(budget);
+        Ok(lease)
     }
 
     /// Retain every acquired descriptor and the actual watcher task on refusal.
@@ -124,6 +193,7 @@ impl OriginalWriteLease {
             .try_clone()
             .map_err(|error| before(Stage::CloneOriginal, error))?;
         let mut lease = Self {
+            invocation_budget: None,
             file: Some(file),
             broken: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
@@ -321,14 +391,26 @@ impl OriginalWriteLease {
             .map_err(OriginalWriteLeaseCloseFailure::retain_and_report)
     }
 
+    pub(crate) fn close_until(self, budget: LinuxStorageCloseBudget) -> io::Result<()> {
+        self.close_retaining_with_budget(budget)
+            .map(|_| ())
+            .map_err(OriginalWriteLeaseCloseFailure::retain_and_report)
+    }
+
     pub(crate) fn close_retaining(self) -> Result<usize, OriginalWriteLeaseCloseFailure> {
-        self.close_retaining_with_budget(LinuxStorageCloseBudget::compatibility())
+        let budget = self
+            .invocation_budget
+            .unwrap_or_else(LinuxStorageCloseBudget::compatibility);
+        self.close_retaining_with_budget(budget)
     }
 
     pub(crate) fn close_retaining_with_budget(
         self,
         budget: LinuxStorageCloseBudget,
     ) -> Result<usize, OriginalWriteLeaseCloseFailure> {
+        let budget = self
+            .invocation_budget
+            .map_or(budget, |original| original.tighten(budget));
         let mut terminal = OriginalWriteLeaseCloseFailure {
             first: None,
             later: Vec::new(),
@@ -647,6 +729,7 @@ impl Drop for OriginalWriteLease {
             return;
         }
         let original = Self {
+            invocation_budget: self.invocation_budget,
             file: self.file.take(),
             broken: Arc::clone(&self.broken),
             stop: Arc::clone(&self.stop),

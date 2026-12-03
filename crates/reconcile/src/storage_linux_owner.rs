@@ -675,15 +675,44 @@ fn stable(before: &Metadata, after: &Metadata) -> bool {
 
 /// All config bytes are read through one private, bounded, nonfollowing original.
 pub fn read_linux_storage_owner_config(path: &Path) -> Result<LinuxStorageOwnerConfig> {
+    read_linux_storage_owner_config_impl(path, None)
+}
+
+pub fn read_linux_storage_owner_config_until(
+    path: &Path,
+    parent: LinuxStorageCloseBudget,
+) -> Result<LinuxStorageOwnerConfig> {
+    read_linux_storage_owner_config_impl(path, Some(parent))
+}
+
+fn read_linux_storage_owner_config_impl(
+    path: &Path,
+    parent: Option<LinuxStorageCloseBudget>,
+) -> Result<LinuxStorageOwnerConfig> {
+    if let Some(parent) = parent {
+        custody::check_budget(parent)?;
+    }
     let file = open_private(path, false)?;
     let before = file.metadata()?;
     if before.len() == 0 || before.len() > MAX_CONFIG_BYTES as u64 {
         return Err(ReconcileError::ResourceLimit("Linux storage owner config"));
     }
     let mut bytes = Vec::new();
-    (&file)
-        .take(MAX_CONFIG_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let mut reader = (&file).take(MAX_CONFIG_BYTES as u64 + 1);
+    let mut chunk = [0u8; 8192];
+    loop {
+        if let Some(parent) = parent {
+            custody::check_budget(parent)?;
+        }
+        let count = reader.read(&mut chunk)?;
+        if count == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&chunk[..count]);
+    }
+    if let Some(parent) = parent {
+        custody::check_budget(parent)?;
+    }
     let named = fs::symlink_metadata(path)?;
     if bytes.len() > MAX_CONFIG_BYTES
         || !stable(&before, &file.metadata()?)
@@ -692,7 +721,11 @@ pub fn read_linux_storage_owner_config(path: &Path) -> Result<LinuxStorageOwnerC
     {
         return Err(ReconcileError::Unstable);
     }
-    Ok(serde_json::from_slice(&bytes)?)
+    let config = serde_json::from_slice(&bytes)?;
+    if let Some(parent) = parent {
+        custody::check_budget(parent)?;
+    }
+    Ok(config)
 }
 
 fn process_start_ticks() -> Result<u64> {
@@ -1219,20 +1252,33 @@ impl LinuxStorageOwner {
         if let Some(parent) = parent {
             custody::check_budget(parent)?;
         }
-        children.metadata = Some(if initialize {
-            LinuxMetadataBudget::prepare_new_storage_only(
+        children.metadata = Some(match (initialize, parent) {
+            (true, Some(parent)) => LinuxMetadataBudget::prepare_new_storage_only_until(
                 owner,
                 &config.storage.data_dir,
                 root,
                 config.metadata_limits.into(),
-            )?
-        } else {
-            LinuxMetadataBudget::reopen_storage_only(
+                parent,
+            )?,
+            (false, Some(parent)) => LinuxMetadataBudget::reopen_storage_only_until(
                 owner,
                 &config.storage.data_dir,
                 root,
                 config.metadata_limits.into(),
-            )?
+                parent,
+            )?,
+            (true, None) => LinuxMetadataBudget::prepare_new_storage_only(
+                owner,
+                &config.storage.data_dir,
+                root,
+                config.metadata_limits.into(),
+            )?,
+            (false, None) => LinuxMetadataBudget::reopen_storage_only(
+                owner,
+                &config.storage.data_dir,
+                root,
+                config.metadata_limits.into(),
+            )?,
         });
         if let Some(parent) = parent {
             custody::check_budget(parent)?;
@@ -1246,21 +1292,30 @@ impl LinuxStorageOwner {
                     "inside CAS original coordination absent before realm CREATE",
                 ))?
                 .key()?;
-            Some(LinuxStorageCas::create_new(
-                Arc::clone(owner),
-                config.inside_cas_limits()?,
-                |layout| {
-                    realm_fingerprint(
-                        config,
-                        budget.persistent_owner_generation(),
-                        root_identity,
-                        original_coordination,
-                        layout,
-                    )
-                    .map(|fingerprint| binding_bytes(&fingerprint))
-                    .map_err(|error| std::io::Error::other(error))
-                },
-            )?)
+            let make_binding = |layout: sync_extend_platform_fs::LinuxStorageCasExpectedLayout| {
+                realm_fingerprint(
+                    config,
+                    budget.persistent_owner_generation(),
+                    root_identity,
+                    original_coordination,
+                    layout,
+                )
+                .map(|fingerprint| binding_bytes(&fingerprint))
+                .map_err(|error| std::io::Error::other(error))
+            };
+            Some(match parent {
+                Some(parent) => LinuxStorageCas::create_new_until(
+                    Arc::clone(owner),
+                    config.inside_cas_limits()?,
+                    make_binding,
+                    parent,
+                )?,
+                None => LinuxStorageCas::create_new(
+                    Arc::clone(owner),
+                    config.inside_cas_limits()?,
+                    make_binding,
+                )?,
+            })
         } else if config.format_version == 2 {
             let expected = config
                 .inside_image_cas
@@ -1289,14 +1344,24 @@ impl LinuxStorageOwner {
                     })
                 }
             };
-            let cas = LinuxStorageCas::reopen_existing_with_retirement_prefixes(
-                Arc::clone(owner),
-                cas_limits.ok_or(ReconcileError::Invariant(
-                    "original inside CAS limits absent",
-                ))?,
-                expected.platform(),
-                &inventory,
-            )?;
+            let limits = cas_limits.ok_or(ReconcileError::Invariant(
+                "original inside CAS limits absent",
+            ))?;
+            let cas = match parent {
+                Some(parent) => LinuxStorageCas::reopen_existing_with_retirement_prefixes_until(
+                    Arc::clone(owner),
+                    limits,
+                    expected.platform(),
+                    &inventory,
+                    parent,
+                )?,
+                None => LinuxStorageCas::reopen_existing_with_retirement_prefixes(
+                    Arc::clone(owner),
+                    limits,
+                    expected.platform(),
+                    &inventory,
+                )?,
+            };
             children.inventory = Some(inventory);
             Some(cas)
         } else {

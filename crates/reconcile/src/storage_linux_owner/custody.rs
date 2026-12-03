@@ -249,28 +249,20 @@ impl LinuxStorageOwnerFailure {
             }
         }
         if let Some(metadata) = &original.children.metadata {
-            match metadata.receipt() {
-                Ok(receipt) if receipt.storage_active_sqlite_files == Some(0) => {}
-                Ok(_) => {
-                    self.note(ReconcileError::Invariant(
-                        "actual full-FD SQLite files remain active",
-                    ));
-                    self.originals = Some(original);
-                    return;
-                }
-                Err(error) => {
-                    self.note(error.into());
-                    self.originals = Some(original);
-                    return;
-                }
+            if metadata.active_original_sqlite_files() != 0 {
+                self.note(ReconcileError::Invariant(
+                    "actual full-FD SQLite files remain active",
+                ));
+                self.originals = Some(original);
+                return;
             }
         }
         let mut child_errors = Vec::new();
         if let Some(cas) = original.children.inside_cas.take() {
             let closed = if let Some(inventory) = &original.children.inventory {
-                cas.close_with_retirement_prefixes(inventory)
+                cas.close_with_retirement_prefixes_until(inventory, self.budget)
             } else {
-                cas.close()
+                cas.close_until(self.budget)
             };
             if let Err(error) = closed {
                 child_errors.push(error);
@@ -282,7 +274,7 @@ impl LinuxStorageOwnerFailure {
             }
         }
         if let Some(metadata) = original.children.metadata.take() {
-            if let Err(error) = metadata.close_original() {
+            if let Err(error) = metadata.close_original_until(self.budget) {
                 child_errors.push(error);
             }
         }
@@ -399,7 +391,7 @@ impl LinuxStorageOwner {
                 "actual original namespace child loans remain active",
             ));
         }
-        if self.budget.receipt()?.storage_active_sqlite_files != Some(0) {
+        if self.budget.active_original_sqlite_files() != 0 {
             return Err(ReconcileError::Invariant(
                 "actual full-FD SQLite files remain active",
             ));
@@ -571,15 +563,8 @@ impl LinuxStorageOwner {
             .children
             .metadata
             .as_ref()
-            .map(|metadata| metadata.receipt());
-        let can_close = match active {
-            Some(Ok(receipt)) if receipt.storage_active_sqlite_files == Some(0) => !loans,
-            Some(Err(error)) => {
-                failure.note(error.into());
-                false
-            }
-            _ => false,
-        };
+            .map(|metadata| metadata.active_original_sqlite_files());
+        let can_close = active == Some(0) && !loans;
         if !can_close {
             failure.note(ReconcileError::Invariant(
                 "actual storage child loans prevent original close",
@@ -589,9 +574,9 @@ impl LinuxStorageOwner {
         }
         if let Some(cas) = originals.children.inside_cas.take() {
             let closed = if let Some(inventory) = &originals.children.inventory {
-                cas.close_with_retirement_prefixes(inventory)
+                cas.close_with_retirement_prefixes_until(inventory, budget)
             } else {
-                cas.close()
+                cas.close_until(budget)
             };
             if let Err(error) = closed {
                 originals.uncertain_child_closes += 1;
@@ -606,7 +591,7 @@ impl LinuxStorageOwner {
         }
         if let Some(original) = originals.children.metadata.take() {
             let persistent = original.persistent_owner_generation();
-            match original.close_original() {
+            match original.close_original_until(budget) {
                 Ok(receipt) => metadata = Some(metadata_observation(receipt, persistent)),
                 Err(error) => {
                     originals.uncertain_child_closes += 1;

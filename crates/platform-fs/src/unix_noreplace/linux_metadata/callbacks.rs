@@ -293,7 +293,11 @@ unsafe extern "C" fn read(
             output.fill(0);
             let logical = slot.logical_bytes.load(Ordering::Acquire);
             let available = logical.saturating_sub(offset).min(amount as u64) as usize;
-            let read = crate::unix_descriptor_io::read_until_eof(&slot.file, &mut output[..available], offset)?;
+            let read = crate::unix_descriptor_io::read_until_eof(
+                &slot.file,
+                &mut output[..available],
+                offset,
+            )?;
             Ok(if read == amount { OK } else { IOERR_SHORT_READ })
         })
     }
@@ -314,7 +318,12 @@ unsafe extern "C" fn write(
             let (offset, amount) = range(offset, amount, slot.capacity)?;
             // SAFETY: SQLite supplies this readable counted xWrite input.
             let input = std::slice::from_raw_parts(input.cast::<u8>(), amount);
-            crate::unix_descriptor_io::write_all(&slot.file, input, offset)?;
+            crate::linux_write_lease::write_storage_original(
+                &slot.file,
+                input,
+                offset,
+                opened.state.invocation_budget,
+            )?;
             slot.logical_bytes
                 .fetch_max(offset + amount as u64, Ordering::AcqRel);
             Ok(OK)
@@ -340,10 +349,21 @@ unsafe extern "C" fn truncate(file: *mut SqliteFile, size: i64) -> c_int {
                 // allocated block. No ftruncate/unlink ever releases the reservation.
                 let bytes = slot.file.metadata()?.len().min(32) as usize;
                 if bytes != 0 {
-                    slot.file.write_all_at(&[0u8; 32][..bytes], 0)?;
+                    crate::linux_write_lease::write_storage_original(
+                        &slot.file,
+                        &[0u8; 32][..bytes],
+                        0,
+                        opened.state.invocation_budget,
+                    )?;
                 }
+                crate::linux_write_lease::check_optional_storage_budget(
+                    opened.state.invocation_budget,
+                )?;
                 slot.file.sync_all()?;
             } else if size > slot.file.metadata()?.len() {
+                crate::linux_write_lease::check_optional_storage_budget(
+                    opened.state.invocation_budget,
+                )?;
                 slot.file.set_len(size)?;
             }
             slot.logical_bytes.store(size, Ordering::Release);
@@ -358,6 +378,9 @@ unsafe extern "C" fn sync(file: *mut SqliteFile, _: c_int) -> c_int {
         guarded(file, IOERR, |opened| {
             opened.state.files[opened.class].file.sync_all()?;
             opened.state.persist_owner_record()?;
+            crate::linux_write_lease::check_optional_storage_budget(
+                opened.state.invocation_budget,
+            )?;
             opened.state.directory.sync_all()?;
             Ok(OK)
         })
@@ -648,7 +671,12 @@ unsafe extern "C" fn delete(vfs: *mut Vfs, filename: *const c_char, _: c_int) ->
         let slot = &state.files[class];
         let amount = slot.file.metadata()?.len().min(32) as usize;
         if amount != 0 {
-            slot.file.write_all_at(&[0u8; 32][..amount], 0)?;
+            crate::linux_write_lease::write_storage_original(
+                &slot.file,
+                &[0u8; 32][..amount],
+                0,
+                state.invocation_budget,
+            )?;
         }
         slot.file.sync_all()?;
         slot.logical_bytes.store(0, Ordering::Release);
