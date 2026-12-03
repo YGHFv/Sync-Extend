@@ -142,7 +142,7 @@ impl<'n> super::source_retirement::RetiredOriginalUnixSnapshot<'n>{
         match owner.collect_remaining(){Ok(())=>Ok(owner),Err(error)=>Err(OriginalUnixCasCollectionFailure{error,later_errors:Vec::new(),owner:Some(owner),close:None,actual_closed_descriptors:0})}
     }
 }
-fn protected(connection:&rusqlite::Connection,content:&ContentId)->Result<bool>{
+pub(super) fn protected(connection:&rusqlite::Connection,content:&ContentId)->Result<bool>{
     let view=JournalReadView{connection,dav_read_charge_cache:None};
     view.require_cas_access(content)?;
     if view.gc_protected(content)?{return Ok(true);}
@@ -212,8 +212,7 @@ impl<'n> CollectedOriginalUnixSnapshot<'n>{
                     let view=JournalReadView{connection,dav_read_charge_cache:None};
                     if view.audit_original_provenance_capacity(&space,bounds.max_entries,bounds.capacity)?.rows!=baseline || protected(connection,&content)?{return Err(invalid("CAS disposal complete protection changed before native effect"));}
                     budget.check()?;
-                    if member.original_was_unlinked(){member.finish_unlinked(&loan)?;}else if member.unlink_was_attempted(){return Err(invalid("uncertain original unlink cannot target a later slot"));}else{member.unlink_original(&loan)?;}
-                    if !member.parent_was_synced(){return Err(invalid("actual original CAS parent sync absent"));}
+                    member.quarantine_original(&loan, pending.intent.retirement.as_str())?;
                     budget.check()?;tx.commit()?;Ok(())})();
                 let native=call.finish(native);drop(loan);
                 // Even post-unlink failure retains the actual still-open FD;
@@ -226,6 +225,8 @@ impl<'n> CollectedOriginalUnixSnapshot<'n>{
                 if original.expected==completion.predicted_rows{pending.complete=true;pending.completion=None;}
                 result?;
                 if !pending.complete{return Err(invalid("actual complete disposal prefix was not committed"));}
+                let loan = original.io.as_ref().ok_or(invalid("same original disposal IO absent"))?.session_loan()?;
+                member.remove_quarantined(&loan)?;
             }Ok(())
         })
     }

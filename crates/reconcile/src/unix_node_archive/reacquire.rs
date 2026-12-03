@@ -567,17 +567,6 @@ impl VerifiedNodeStateArchive {
                 ReconcileError::Journal(error)
             })?;
             node.journal = Some(journal);
-            for object in absent_cas {
-                let id = object.digest.as_ref().expect("exact CAS path checked");
-                let key = object.original.described();
-                let parent = object.parent.described();
-                let slot = slot(&object)?;
-                let directory = node.directories.get(&slot.parent()).ok_or(ReconcileError::Invariant("completed CAS parent absent"))?;
-                if directory.key()? != parent || !matches!(directory.child_is_directory(slot.name()), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
-                    || !node.journal.as_ref().expect("reopened Journal").recovered_completed_cas(id, object.bytes, (key.device,key.inode,key.uid), (parent.device,parent.inode,parent.uid))? {
-                    return Err(ReconcileError::Invariant("absent predecessor CAS lacks matching durable completion"));
-                }
-            }
             if let Some(source) = &node.record.source {
                 let image = super::plan::hash_until(node.archive.journal_bytes()?, node.execution_deadline)?;
                 node.journal
@@ -598,6 +587,7 @@ impl VerifiedNodeStateArchive {
             node.verify_retention_generations()?;
             node.verify_metadata_lineage()?;
             node.verify()?;
+            for object in absent_cas { node.recover_absent_cas(&object)?; }
             node.check_execution()
         })();
         match checked {
@@ -611,6 +601,46 @@ impl VerifiedNodeStateArchive {
     }
 }
 impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
+    fn recover_absent_cas(&mut self, object: &budget::Object) -> Result<()> {
+        self.check_execution()?;
+        let id = object.digest.as_ref().expect("exact CAS path checked");
+        let key = object.original.described();
+        let parent = object.parent.described();
+        let slot = slot(object)?;
+        let directory = self.directories.get(&slot.parent()).ok_or(ReconcileError::Invariant("absent CAS parent missing"))?;
+        if directory.key()? != parent || !matches!(directory.child_is_directory(slot.name()), Err(error) if error.kind() == std::io::ErrorKind::NotFound) { return Err(ReconcileError::Invariant("absent CAS original slot changed")); }
+        let original = (key.device,key.inode,key.uid);
+        let parent = (parent.device,parent.inode,parent.uid);
+        let journal = self.journal.as_ref().expect("reopened Journal");
+        let complete = journal.recovered_completed_cas(id, object.bytes, original, parent)?;
+        let name = journal.recovered_quarantine_name(id, object.bytes, original, parent)?;
+        let maximum = usize::try_from(object.bytes).map_err(|_| ReconcileError::ResourceLimit("original CAS recovery length"))?;
+        let observed = match directory.observe_file(&name, maximum, true) {
+            Err(error) if complete && error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            value => value?,
+        };
+        let recovered = journal.recover_quarantined_cas(self.root(true), &observed, id).map_err(ReconcileError::from);
+        match observed.end_observation() {
+            Ok(closed) => {
+                let mut close = UnixOriginalCloseAttempt::new();
+                if let Some(prior) = self.closed_observations.take() { close.append_result(Ok(prior)); }
+                close.append_result(Ok(closed));
+                self.closed_observations = Some(close.finish().expect("closed observations"));
+            }
+            Err(failure) => { let (error, failure) = failure.into_error_pair(); self.close_failures.push(failure); return Err(match recovered { Ok(()) => error.into(), Err(first) => append_terminal(first, error.into()) }); }
+        }
+        recovered?;
+        if !complete {
+            let observed = directory.observe_file(slot.name(), maximum, true)?;
+            self.observed.insert(slot.clone(), observed);
+            let observed = &self.observed[&slot];
+            if observed.key()? != key || observed.parent_key()? != object.parent.described() || observed.bytes()? != object.bytes || super::plan::hash_until(&read_observed(observed, self.execution_deadline)?, self.execution_deadline)? != *id {
+                return Err(ReconcileError::Invariant("recovered original CAS member differs"));
+            }
+        }
+        self.check_execution()
+    }
+
     fn check_execution(&self) -> Result<()> {
         super::plan::check_execution(self.execution_deadline)
     }

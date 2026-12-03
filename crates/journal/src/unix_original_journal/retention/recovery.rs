@@ -6,6 +6,7 @@ pub(in crate::unix_original_journal) struct RetirementPrefix {
     pub(super) release: Option<Release>,
     pub(super) members: BTreeMap<ContentId, (records::NativeKey, records::NativeKey)>,
     pub(in crate::unix_original_journal) completed: BTreeMap<ContentId, maintenance::DisposalRecord>,
+    intents: BTreeMap<ContentId, maintenance::DisposalRecord>,
     pub(in crate::unix_original_journal) pruning: Option<(crate::SnapshotPruning, Vec<JournalStoredRow>, Vec<JournalStoredRow>)>,
     pub(in crate::unix_original_journal) retirement: Option<maintenance::RetirementRecord>,
 }
@@ -37,7 +38,7 @@ impl OriginalUnixRestoredJournal<'_> {
         if owner.release.as_ref().is_some_and(|release| !release.custody_transferred || &release.generation_record != frame) {
             return Err(invalid("interrupted retirement has different release custody"));
         }
-        let mut prefix = RetirementPrefix { mapping: owner.mapping, release: owner.release, members: suffix[0].members.clone(), completed: BTreeMap::new(), pruning: None, retirement: None };
+        let mut prefix = RetirementPrefix { mapping: owner.mapping, release: owner.release, members: suffix[0].members.clone(), completed: BTreeMap::new(), intents: BTreeMap::new(), pruning: None, retirement: None };
         if local_commit::rows_digest(actual) == endpoint { return Ok(prefix); }
         if prefix.release.is_none() { return Err(invalid("interrupted retention endpoint differs")); }
         let pruning = crate::snapshot_pruning::pruning(connection, &self.space, &request.snapshot)?.ok_or(invalid("interrupted pruning intent absent"))?;
@@ -64,10 +65,11 @@ impl OriginalUnixRestoredJournal<'_> {
                     } else {
                         for effect in &step.transition.inserted {
                             if effect.row.table != "unix_original_cas_disposals" || after.remove(&(effect.row.table.clone(), effect.row.primary_key.clone())) != Some(effect.row.columns.clone()) { return Err(invalid("interrupted disposal effect differs")); }
-                            if step.action == "gc_complete" {
+                            if matches!(step.action.as_str(), "gc_complete" | "gc_intent") {
                                 let json = effect.row.columns.iter().find_map(|column| match (&column.value, column.name.as_str()) { (Value::Text(value), "record_json") => Some(value), _ => None }).ok_or(invalid("completed disposal payload absent"))?;
                                 let record: maintenance::DisposalRecord = serde_json::from_str(json)?;
-                                if record.retirement != step.retirement || record.stage != "complete" || prefix.completed.insert(record.content.clone(), record).is_some() { return Err(invalid("interrupted completed disposal differs")); }
+                                let (set, stage) = if step.action == "gc_complete" { (&mut prefix.completed, "complete") } else { (&mut prefix.intents, "intent") };
+                                if record.retirement != step.retirement || record.stage != stage || set.insert(record.content.clone(), record).is_some() { return Err(invalid("interrupted disposal record differs")); }
                             }
                         }
                         if !step.transition.removed.is_empty() { return Err(invalid("unexpected interrupted disposal removal")); }
@@ -75,9 +77,9 @@ impl OriginalUnixRestoredJournal<'_> {
                 }
             }
         }
-        if !prefix.completed.is_empty() {
+        if !prefix.intents.is_empty() || !prefix.completed.is_empty() {
             let hash = prefix.retirement.as_ref().ok_or(invalid("completed disposal retirement absent"))?.digest()?;
-            for record in prefix.completed.values() {
+            for record in prefix.completed.values().chain(prefix.intents.values()) {
                 if record.retirement != hash || prefix.members.get(&record.content) != Some(&(record.original, record.parent)) || prefix.mapping.pins.get(&record.content) != Some(&record.bytes) { return Err(invalid("completed disposal owner differs")); }
             }
         }
@@ -101,5 +103,24 @@ impl OriginalUnixRestoredJournal<'_> {
         let Some(record) = self.recovery.as_ref().and_then(|prefix| prefix.completed.get(content)) else { return Ok(false); };
         if u64::from(record.bytes) != bytes || record.original != original || record.parent != parent { return Err(invalid("completed CAS predecessor differs")); }
         Ok(true)
+    }
+
+    pub fn recovered_quarantine_name(&self, content: &ContentId, bytes: u64, original: (u64,u64,u32), parent: (u64,u64,u32)) -> Result<String> {
+        self.check_execution()?;
+        let record = self.recovery.as_ref().and_then(|prefix| prefix.intents.get(content)).ok_or(invalid("matching interrupted CAS intent absent"))?;
+        if u64::from(record.bytes) != bytes || record.original != original || record.parent != parent { return Err(invalid("interrupted CAS original differs")); }
+        Ok(OriginalUnixCasDisposalMember::quarantine_name(content.as_str(), record.retirement.as_str())?)
+    }
+
+    pub fn recover_quarantined_cas(&self, data: &OriginalUnixNativeRoot<'_>, member: &ObservedUnixNativeFile<'_>, content: &ContentId) -> Result<()> {
+        self.check_execution()?;
+        let prefix = self.recovery.as_ref().ok_or(invalid("interrupted CAS request absent"))?;
+        let record = prefix.intents.get(content).ok_or(invalid("verified CAS intent absent"))?;
+        if u64::from(record.bytes) != member.bytes()? || record.original != key(member.key()?) || record.parent != key(member.parent_key()?) { return Err(invalid("actual CAS quarantine identity differs")); }
+        let connection = &self.journal.as_ref().ok_or(invalid("actual recovery Journal absent"))?.connection;
+        if super::super::cas_disposal::protected(connection, content)? { return Err(invalid("quarantined CAS became protected")); }
+        let loan = self.io.as_ref().ok_or(invalid("original recovery IO absent"))?.session_loan()?;
+        member.recover_cas_quarantine(&loan, data, content.as_str(), record.retirement.as_str(), prefix.completed.contains_key(content))?;
+        self.check_execution()
     }
 }
