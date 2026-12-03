@@ -71,10 +71,11 @@ struct Mutation {
     kind: MutationKind,
     record: u64,
     trees: u64,
+    initial_records: Option<u64>,
 }
 impl Mutation {
     fn new(table: &'static str, events: u64, kind: MutationKind) -> Self {
-        Self { table, events, kind, record: 0, trees: 0 }
+        Self { table, events, kind, record: 0, trees: 0, initial_records: None }
     }
 }
 
@@ -183,7 +184,7 @@ fn effective_reserved_bytes(connection: &Connection) -> Result<u8> {
     u8::try_from(reserved).map_err(|_| JournalError::Invariant("original Unix physical effective reserved byte count overflow"))
 }
 
-fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mutation], transactions: u64) -> Result<[u64; 4]> {
+fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mutation], transactions: u64, checkpoint_each: bool) -> Result<[u64; 4]> {
     if crate::SCHEMA_VERSION != CATALOG_VERSION || crate::backup_image::validate(connection)? != CATALOG_VERSION {
         return Err(JournalError::Invariant("original Unix physical catalog version differs"));
     }
@@ -242,7 +243,21 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
         // Each pass raises depth at most one; count allocations, not net growth,
         // including temporary new pages subsequently freed/reused.
         let passes = mul(change.kind.passes(), change.events)?;
-        let split = balancing_pages(passes, depth)?;
+        let mut split = balancing_pages(passes, depth)?;
+        if let Some(initial) = change.initial_records {
+            // Non-vacuum SQLite allocateBtreePage consumes a freelist page
+            // before extending the file. At an extension, bound all live
+            // non-overflow tree pages, including old rows (never assume a
+            // particular packing). Each nonempty leaf owns at least one
+            // record; each non-root interior page has at least two children.
+            // Include an empty root and a transient insert. balance_nonroot
+            // can hold NB+2 destination pages per level before releasing its
+            // siblings; reserve a whole cursor path of them for every tree.
+            // Old pages, including old overflow, are already included in pages.
+            let records = add(add(initial, change.events)?, 1)?;
+            let tree_pages = add(mul(2, records)?, 1)?;
+            split = split.min(add(tree_pages, balancing_pages(1, 20)?)?);
+        }
         let overflow = if change.record > MIN_LOCAL { change.record.div_ceil(PAGE - 4) } else { 0 };
         growth = add(growth, add(split, mul(passes, overflow)?)?)?;
     }
@@ -261,7 +276,7 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
     // LocalCall verifies cache_spill=OFF before the actual ordinary writer.
     // One transaction emits <=one frame/dirty page, plus one FULL-sync sector
     // padding frame: this actual VFS's 4096-byte sector is smaller than 4120.
-    let frames = mul(add(dirty, 1)?, transactions)?;
+    let frames = mul(add(dirty, 1)?, if checkpoint_each { 1 } else { transactions })?;
     let wal = add(extents[1].0.max(32), mul(frames, FRAME)?)?;
     let total_frames = wal.checked_sub(32).ok_or(JournalError::Invariant("physical WAL header bound"))?.div_ceil(FRAME);
     // Actual SQLite first wal-index region holds 4062 frames; every later one
@@ -276,12 +291,39 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
 }
 
 impl OriginalUnixRestoredJournal<'_> {
-    /// The complete admission below counts every mutable B-tree. Even one
-    /// operations tree with the minimum depth must fit the same held main file.
+    pub(super) fn checkpoint_forwarded_wal(&mut self) -> Result<()> {
+        fn authorize(context: AuthContext<'_>) -> Authorization {
+            match context.action {
+                AuthAction::Pragma { pragma_name: "wal_checkpoint", pragma_value: Some("TRUNCATE") }
+                    if context.database_name == Some("main") => Authorization::Allow,
+                _ => restricted(context),
+            }
+        }
+        let loan = self.io.as_ref().ok_or(JournalError::Invariant("forwarded checkpoint IO absent"))?.session_loan()?;
+        loan.verify()?;
+        let connection = &mut self.journal.as_mut().ok_or(JournalError::Invariant("forwarded checkpoint Journal absent"))?.connection;
+        let call = OriginalInspectionCall::begin(connection, self.bounds)?;
+        let checked = (|| -> Result<()> {
+            if !call.connection.is_autocommit() {
+                return Err(JournalError::Invariant("forwarded checkpoint requires committed transaction"));
+            }
+            call.connection.authorizer(Some(authorize))?;
+            let result: (i64,i64,i64) = call.connection.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            if result != (0,0,0) || loan.file_extents()?[1].0 != 0 {
+                return Err(JournalError::Invariant("forwarded checkpoint incomplete"));
+            }
+            Ok(())
+        })();
+        let restored = call.connection.authorizer(Some(restricted)).map_err(JournalError::from);
+        call.finish(finish_journal_result(checked, [restored, loan.verify().map_err(JournalError::from), check()]))
+    }
+
+    /// The unique op_id index must store each distinct 64-byte key, even in
+    /// a perfectly packed database. Full admission uses the actual live slots.
     pub fn check_forwarded_operations_extent(operations: usize, maximum: u64) -> Result<()> {
         check()?;
-        let passes = mul(count(operations)?, MutationKind::Upsert.passes())?;
-        let main_floor = mul(balancing_pages(passes, 1)?, PAGE)?;
+        let main_floor = mul(mul(count(operations)?, 64)?.div_ceil(PAGE), PAGE)?;
         if main_floor > maximum {
             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!(
                 "original SQLite forwarded operations capacity exceeded: slot=main minimum_planned={main_floor} admitted={maximum}"
@@ -352,11 +394,11 @@ impl OriginalUnixRestoredJournal<'_> {
     }
 
     fn require_physical_mutations<const N: usize>(&mut self, changes: [Mutation; N]) -> Result<()> {
-        self.require_physical_transactions(changes.to_vec(), 1, None)
+        self.require_physical_transactions(changes.to_vec(), 1, None, false)
     }
 
     fn require_physical_transactions(&mut self, mut changes: Vec<Mutation>, transactions: u64,
-        capacity: Option<crate::JournalCapacityLimits>) -> Result<()> {
+        capacity: Option<crate::JournalCapacityLimits>, checkpoint_each: bool) -> Result<()> {
         check()?;
         let loan = self.io.as_ref().ok_or(JournalError::Invariant("actual physical IO absent"))?.session_loan()?;
         let extents = loan.file_extents()?;
@@ -389,7 +431,7 @@ impl OriginalUnixRestoredJournal<'_> {
                     })();
                     finish_journal_result(future, [source_phase.finish()])?;
                 }
-                required(&call.connection, extents, &mut changes, transactions)
+                required(&call.connection, extents, &mut changes, transactions, checkpoint_each)
             })();
             finish_journal_result(checked, [transaction.rollback().map_err(JournalError::from)])
         })();
@@ -404,11 +446,11 @@ impl OriginalUnixRestoredJournal<'_> {
 
 impl OriginalUnixRestoredJournal<'_> {
     pub(super) fn admit_local_storage_changes(&mut self, changes: std::collections::BTreeMap<&str, (u64,u64)>,
-        retention: bool, maximum_storage_entries: usize) -> Result<()> {
-        self.admit_local_storage_transactions(changes, if retention { 2 } else { 1 }, maximum_storage_entries)
+        retention: bool, maximum_storage_entries: usize, checkpoint_each: bool) -> Result<()> {
+        self.admit_local_storage_transactions(changes, if retention { 2 } else { 1 }, maximum_storage_entries, checkpoint_each)
     }
     pub(super) fn admit_local_storage_transactions(&mut self, mut changes: std::collections::BTreeMap<&str, (u64,u64)>,
-        transactions: u64, maximum_storage_entries: usize) -> Result<()> {
+        transactions: u64, maximum_storage_entries: usize, checkpoint_each: bool) -> Result<()> {
         if self.retention_control_started || self.completed_transition.is_some()
             || transactions == 0 || transactions > 256 || maximum_storage_entries == 0 {
             return Err(JournalError::Invariant("bounded uncontrolled original forwarded storage required"));
@@ -436,7 +478,12 @@ impl OriginalUnixRestoredJournal<'_> {
             };
             let mut change = Mutation::new(table, events, if table == "rename_observations" { MutationKind::Delete } else { MutationKind::Upsert });
             change.record = bytes;
-            for row in self.expected.iter().filter(|row| row.table() == table) { change.record = change.record.max(record_bytes(row)?); }
+            let mut initial = 0;
+            for row in self.expected.iter().filter(|row| row.table() == table) {
+                change.record = change.record.max(record_bytes(row)?);
+                initial = add(initial, 1)?;
+            }
+            if checkpoint_each { change.initial_records = Some(initial); }
             if events != 0 && change.record == 0 { return Err(JournalError::Invariant("unbounded forwarded physical record")); }
             mutations.push(change);
         }
@@ -447,6 +494,6 @@ impl OriginalUnixRestoredJournal<'_> {
         capacity.inventory.max_logical_bytes = capacity.inventory.max_logical_bytes.min(self.bounds.capacity.inventory.max_logical_bytes);
         capacity.max_rows = capacity.max_rows.min(self.bounds.capacity.max_rows);
         capacity.max_logical_bytes = capacity.max_logical_bytes.min(self.bounds.capacity.max_logical_bytes);
-        self.require_physical_transactions(mutations, transactions, Some(capacity))
+        self.require_physical_transactions(mutations, transactions, Some(capacity), checkpoint_each)
     }
 }

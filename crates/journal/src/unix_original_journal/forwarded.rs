@@ -782,6 +782,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             changes,
             count * if retention { 2 } else { 1 },
             maximum_storage_entries,
+            !retention && page.operations.len() > 1,
         )?;
         self.verify()?;
         // Keep only a hint from the completed full suffix preflight while the
@@ -1010,6 +1011,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             ]),
             retention,
             maximum_storage_entries,
+            !subtree && !retention && envelope.signed_page.page.operations.len() > 1,
         )?;
         let loan = self.io.as_ref().expect("same original IO").session_loan()?;
         let intent = serde_json::to_vec(&Intent {
@@ -1140,6 +1142,12 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             None,
         ));
         let (root, _) = call.finish(result)?;
+        if !prepared.subtree && !prepared.retention && prepared.envelope.signed_page.page.operations.len() > 1 {
+            // This ordinary multi-step writer reserves one complete dirty set
+            // at a time. Retire its WAL frames before permitting another step.
+            // No pointer, alternate database or pathname crosses this call.
+            self.checkpoint_forwarded_wal()?;
+        }
         // Establish the new WAL reader before observing its native state. The
         // generation PRAGMAs may be served without a B-tree read; the first
         // actual read after our commit can legitimately advance SHM read marks.
