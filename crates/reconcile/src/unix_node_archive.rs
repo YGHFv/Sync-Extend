@@ -24,3 +24,8 @@ mod plan;
 pub use plan::{PreparedUnixNodeRestore, UnixNodeRestoreBounds};
 mod restore;
 pub use restore::{ClosedOriginalUnixRestore, OriginalUnixRestoredNode, OriginalUnixRestoreFailure};
+
+mod capture;
+pub use capture::{
+    capture_clean_stopped_unix_node, CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure,
+};

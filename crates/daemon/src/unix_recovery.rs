@@ -1,4 +1,5 @@
-//! Bounded original-FD config preview. No target, namespace or writer is acquired.
+//! Bounded Unix recovery actions dispatched before services or worker threads.
+mod capture;
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -21,6 +22,13 @@ const MAX_HASH: u64 = 64 * 1024 * 1024;
 
 #[derive(Subcommand)]
 pub(super) enum Action {
+    /// Capture an ordinary, clean stopped node without modifying source state.
+    CaptureStopped {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+    },
     /// Verify an archive and summarize a pure explicit config mapping.
     MapConfigPreview {
         #[arg(long)]
@@ -132,13 +140,13 @@ fn remaining(deadline: Instant) -> Result<Duration> {
     deadline
         .checked_duration_since(Instant::now())
         .filter(|remaining| !remaining.is_zero())
-        .ok_or_else(|| "Unix config preview deadline expired".into())
+        .ok_or_else(|| "Unix recovery deadline expired".into())
 }
 
 fn reread(source: &UnixProtectedArtifactSource, bytes: &[u8], deadline: Instant) -> Result<()> {
     remaining(deadline)?;
     if source.read_bounded()? != bytes {
-        return Err("original preview input bytes changed".into());
+        return Err("original recovery input bytes changed".into());
     }
     remaining(deadline)?;
     Ok(())
@@ -258,6 +266,7 @@ fn preview(request_path: &Path) -> Result<Preview> {
 
 pub(super) fn run(action: &Action) -> Result<()> {
     match action {
+        Action::CaptureStopped { request, output } => super::print(&capture::run(request, output)?),
         Action::MapConfigPreview { request } => super::print(&preview(request)?),
     }
 }

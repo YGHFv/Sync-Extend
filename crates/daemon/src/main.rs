@@ -925,7 +925,7 @@ enum Command {
         #[arg(long)]
         data_dir: PathBuf,
     },
-    /// Preview explicit original config bytes without acquiring a target owner.
+    /// Capture a clean stopped Unix source or preview explicit config mapping.
     #[cfg(target_os = "linux")]
     RecoveredUnix {
         #[command(subcommand)]
@@ -1464,13 +1464,13 @@ fn run() -> ExitCode {
             || parsed.control_directory.is_some()
             || parsed.linux_namespace_config.is_some()
         {
-            eprintln!("syncd: Unix config preview accepts only its explicit request");
+            eprintln!("syncd: Unix recovery accepts only its explicit action arguments");
             return ExitCode::FAILURE;
         }
         return match unix_recovery::run(action) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                eprintln!("syncd: Unix config preview refused: {error}");
+                eprintln!("syncd: Unix recovery refused: {error}");
                 ExitCode::FAILURE
             }
         };
@@ -3160,7 +3160,7 @@ async fn execute(
         }
         #[cfg(target_os = "linux")]
         Command::RecoveredUnix { .. } => {
-            return Err("Unix config preview must run before owner preparation".into());
+            return Err("Unix recovery must run before owner preparation".into());
         }
         #[cfg(windows)]
         Command::RecoveredLocal { descriptor, action } => {

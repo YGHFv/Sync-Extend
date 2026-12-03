@@ -2199,3 +2199,8 @@ mod native_final_observation;
 pub use native_final_observation::{
     observe_original_linux_native_final, OriginalLinuxNativeFinalObservation,
 };
+
+#[cfg(target_os = "linux")]
+pub use unix_node_archive::{
+    capture_clean_stopped_unix_node, CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure,
+};
