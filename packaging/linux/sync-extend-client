@@ -131,8 +131,12 @@ copy_if_absent_or_identical() {
         cmp -s -- "$source" "$destination" || fail "refusing to replace a different file: $destination"
         return
     fi
-    temporary=$destination.sync-extend-new.$$
-    trap 'rm -f -- "$temporary"' EXIT HUP INT TERM
+    temporary=$(mktemp -- "$destination.sync-extend-new.XXXXXX") ||
+        fail "cannot create private staging file: $destination"
+    trap 'rm -f -- "$temporary"' EXIT
+    trap 'exit 129' HUP
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
     install -m "$mode" -- "$source" "$temporary" || fail "cannot stage file: $destination"
     if ln -- "$temporary" "$destination" 2>/dev/null; then
         rm -f -- "$temporary"
