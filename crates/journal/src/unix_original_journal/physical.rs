@@ -24,7 +24,15 @@ fn count(n: usize) -> Result<u64> {
 fn check() -> Result<()> { crate::backup_image::inspection_deadline::check() }
 
 fn balancing_pages(passes: u64, depth: u64) -> Result<u64> {
-    mul(mul(5, passes)?, add(add(depth, passes)?, 1)?)
+    // BTCURSOR_MAX_DEPTH in the locked bundled SQLite is 20. A successful
+    // cursor cannot reach a deeper page. Include the extra root balance as
+    // before, even on a pass which would exhaust the maximum cursor depth.
+    const MAX_DEPTH: u64 = 20;
+    if depth > MAX_DEPTH {
+        return Err(JournalError::Invariant("original SQLite cursor depth exceeds bundled maximum"));
+    }
+    let deepest = depth.saturating_add(passes).min(MAX_DEPTH);
+    mul(mul(5, passes)?, add(deepest, 1)?)
 }
 
 // One complete table record bounds every actual non-expression subset index:

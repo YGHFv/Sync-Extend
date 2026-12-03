@@ -268,6 +268,15 @@ fn manifest_for_step(
     manifest.validate()?;
     Ok(manifest)
 }
+
+fn snapshot_pins(manifest: &Manifest) -> Result<std::collections::BTreeSet<&ContentId>> {
+    let mut pins = std::collections::BTreeSet::new();
+    for content in manifest.entries.values().filter_map(|entry| entry.content.as_ref()) {
+        crate::backup_image::inspection_deadline::check()?;
+        pins.extend(content.chunks.iter().map(|chunk| &chunk.content_id));
+    }
+    Ok(pins)
+}
 // This function is private to the original-owner module and its inert planner.
 // The live caller reaches it only with an original-bound durable native intent.
 fn apply_sql(
@@ -540,7 +549,9 @@ fn apply_transaction(
             "Unix forwarded exact current handoff",
         ));
     }
-    crate::pin_snapshot(&tx, root.as_str(), manifest)?;
+    for content in snapshot_pins(manifest)? {
+        tx.execute("INSERT INTO snapshot_objects VALUES (?1,?2)", params![root.as_str(), content.as_str()])?;
+    }
     let after = audit()?;
     if !after.report.within_accounted_limits() {
         return Err(JournalError::Invariant(
@@ -720,15 +731,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                         ))?;
                     max_operation = max_operation.max(operation_bytes);
                     max_manifest = max_manifest.max(manifest_bytes);
-                    for content in manifest
-                        .entries
-                        .values()
-                        .filter_map(|entry| entry.content.as_ref())
-                    {
-                        pins = pins
-                            .checked_add(content.chunks.len() as u64)
-                            .ok_or(JournalError::Invariant("Unix page pin arithmetic"))?;
-                    }
+                    pins = pins.checked_add(snapshot_pins(&manifest)?.len() as u64)
+                        .ok_or(JournalError::Invariant("Unix page pin arithmetic"))?;
                     let (input, _) = crate::backup_image::native_history_persistence::bounded_digest(
                         &(envelope, &current, &manifest), 32 * 1024 * 1024,
                     )?;
@@ -976,12 +980,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             .ok_or(JournalError::Invariant("Unix forwarded nonempty page"))?;
         let envelope_bytes = serde_json::to_vec(envelope)?.len() as u64;
         let manifest_bytes = serde_json::to_vec(&manifest)?.len() as u64;
-        let pins = manifest
-            .entries
-            .values()
-            .filter_map(|e| e.content.as_ref())
-            .try_fold(0u64, |n, c| n.checked_add(c.chunks.len() as u64))
-            .ok_or(JournalError::Invariant("Unix forwarded pin count"))?;
+        let pins = snapshot_pins(&manifest)?.len() as u64;
         self.admit_local_storage_changes(
             std::collections::BTreeMap::from([
                 ("operations", (operation_count, operation_bytes + 512)),
