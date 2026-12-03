@@ -791,6 +791,10 @@ pub(super) fn verify_chain_metadata_sql(
             root: &generation.record.root,
         };
         verify_sql_transition(&generation.baseline, after, &pair, &scope, bounds)?;
+        if let MetadataReceiptOutcome::GcCustody(step)=&pair.terminal.2 {
+            let predecessor=generations.get(index+1).ok_or(ReconcileError::Invariant("GC custody predecessor generation missing"))?;
+            custody::verify_inventory_transition(&predecessor.record.current_objects,&generation.record.current_objects,step)?;
+        }
         if let MetadataReceiptOutcome::Retention(audit) = &pair.terminal.2 {
             verify_mapping_source(
                 &audit.mapping,
@@ -1134,7 +1138,11 @@ impl FreshRecoveredNodeWalV2Session {
         verify_pair_scope(&pair, &scope, &digest)?;
         verify_sql_transition(&baseline, &current, &pair, &scope, self.bounds)?;
         match &pair.terminal.2 {
-            MetadataReceiptOutcome::GcCustody(step) => custody::verify_terminal(&self.read,step)?,
+            MetadataReceiptOutcome::GcCustody(step) => {
+                custody::verify_terminal(&self.read,step)?;
+                let predecessor=super::history_chain8_records(&parent.file.exact_bytes(parent.bytes)?)?;
+                custody::verify_inventory_transition(&predecessor.current_objects,&super::history_current_objects(&self.read.read)?,step)?;
+            }
             MetadataReceiptOutcome::GcExecution(intent) => {
                 require_exclusive_cas(&self.read)?;
                 let mark = &intent.authorization.mark;
@@ -1262,6 +1270,9 @@ impl FreshRecoveredNodeWalV2Session {
         receipt.writer().write_all(&intention)?;
         receipt.writer().sync_all()?;
         crate::fault::checkpoint("recovered_retention_intended_before_sql");
+        if let Some(step)=plan.pending_exact_disposition() {
+            custody::dispose_original(&mut self.read,step)?;
+        }
         let outcome = plan.execute(&mut self.native)?;
         if let RecoveredMetadataOutcome::GcCustody(step) = &outcome {
             custody::apply(&mut self.read,step)?;

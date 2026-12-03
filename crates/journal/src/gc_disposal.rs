@@ -253,20 +253,7 @@ impl Journal {
             quarantine: q.intent,
             admitted_at_ms: time as u64,
         };
-        let json = serde_json::to_string(&intent).map_err(JournalError::from)?;
-        // Reserve the immutable restoration row; no physical action is admitted here.
-        check_storage_metadata_limit(&tx, max, 2, json.len() as u64)?;
-        tx.execute(
-            "INSERT INTO gc_disposals VALUES (?1,?2,?3,?4,?5)",
-            params![
-                id.as_str(),
-                intent.disposal_id.as_str(),
-                json,
-                ContentId::hash(json.as_bytes()).as_str(),
-                time
-            ],
-        )
-        .map_err(JournalError::from)?;
+        Self::insert_gc_disposal(&tx, &intent, max)?;
         let audit = self
             .gc_disposals(space, max)?
             .into_iter()
@@ -274,6 +261,13 @@ impl Journal {
             .ok_or(JournalError::Invariant("GC disposal disappeared"))?;
         tx.commit().map_err(JournalError::from)?;
         Ok((Some((coordination, guards)), audit))
+    }
+
+    pub(crate) fn insert_gc_disposal(tx: &Transaction<'_>, intent: &GcDisposalIntent, max: usize) -> Result<()> {
+        let json=serde_json::to_string(intent)?;
+        check_storage_metadata_limit(tx,max,2,json.len() as u64)?;
+        tx.execute("INSERT INTO gc_disposals VALUES (?1,?2,?3,?4,?5)",params![intent.execution_id.as_str(),intent.disposal_id.as_str(),json,ContentId::hash(json.as_bytes()).as_str(),sql_integer(intent.admitted_at_ms)?])?;
+        Ok(())
     }
 }
 

@@ -9509,6 +9509,12 @@ impl super::VerifiedNodeStateArchive {
                 gc_tmp: record.current_objects.iter().filter(|o|o.root=="data" && !o.directory && o.path.starts_with("cas/tmp/gc-")).cloned().collect(),
                 mutable_gc_slot: match &operation_preflight {
                     Some(RecoveredHistoryOperation::GcCustody { content, phase: sync_extend_journal::RecoveredGcCustodyPhase::Quarantine, .. }) => Some(data.join("cas/objects").join(&content.as_str()[..2]).join(content.as_str())),
+                    Some(RecoveredHistoryOperation::GcCustody { content, phase: sync_extend_journal::RecoveredGcCustodyPhase::Dispose, .. }) => {
+                        let mut candidates=record.current_objects.iter().filter(|o| o.root=="data" && !o.directory && o.digest.as_ref()==Some(*content) && o.path.strip_prefix("cas/tmp/gc-").and_then(|s|s.strip_suffix(".object")).is_some_and(|id|id.parse::<sync_extend_core_model::EntryId>().is_ok()));
+                        let selected=candidates.next().map(|o|data.join(&o.path));
+                        if candidates.next().is_some() {return Err(ReconcileError::Invariant("GC disposition exact quarantine slot ambiguous"));}
+                        selected
+                    }
                     _ => None,
                 },
                 original_rows,

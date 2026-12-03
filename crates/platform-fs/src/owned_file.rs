@@ -1028,6 +1028,17 @@ pub struct FreshRecoveredMutationFile {
     acquired: ReacquiredNodeFile,
 }
 impl FreshRecoveredMutationFile {
+    pub fn dispose_original_and_close(self) -> io::Result<()> {
+        self.verify()?;
+        super::request_readonly_delete_on_close(&self.acquired.file)?;
+        let mut attempt=crate::WindowsOriginalCloseAttempt::new();
+        self.close_into_attempt(&mut attempt);
+        attempt.finish().map(|_|()).map_err(|failure| {
+            let error=io::Error::new(failure.error.kind(), failure.error.to_string());
+            failure.retain_until_process_exit();
+            error
+        })
+    }
     pub fn close_into_attempt(self, attempt: &mut crate::WindowsOriginalCloseAttempt) {
         self.acquired.close_into_attempt(attempt);
     }

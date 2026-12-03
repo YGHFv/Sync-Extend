@@ -93,9 +93,14 @@ pub(super) fn select(
     max_bytes: u32,
     phase: Phase,
     bounds: NodeInspectionBounds,
-) -> Result<(GcExecutionIntent, Option<GcQuarantineIntent>)> {
+) -> Result<(
+    GcExecutionIntent,
+    Option<GcQuarantineIntent>,
+    Option<sync_extend_journal::GcDisposalIntent>,
+)> {
     require_exclusive_cas(read)?;
-    let (e, prior) = image.recovered_gc_custody_objects(space, id, crate::now_ms()?, bounds)?;
+    let (e, prior, disposal) =
+        image.recovered_gc_custody_objects(space, id, crate::now_ms()?, bounds)?;
     let mark = &e.authorization.mark;
     if mark.content_id != *content
         || !(1..=4 * 1024 * 1024).contains(&max_bytes)
@@ -118,13 +123,28 @@ pub(super) fn select(
             namespace(&read.read, &paths(&read.read.data, &q.intent).1)?;
             original_at(read, &e, &source)?;
         }
+        (Phase::PrepareDisposal | Phase::Dispose, Some(q))
+            if q.state == GcQuarantineState::Quarantined
+                && match phase {
+                    Phase::PrepareDisposal => disposal.is_none(),
+                    Phase::Dispose => disposal.as_ref().is_some_and(|d| {
+                        d.state == sync_extend_journal::GcDisposalState::DeletePending
+                            && d.intent.quarantine == q.intent
+                    }),
+                    _ => false,
+                } =>
+        {
+            owner_at(read, &q.intent)?;
+            namespace(&read.read, &source)?;
+            original_at(read, &e, &paths(&read.read.data, &q.intent).1)?;
+        }
         _ => {
             return Err(ReconcileError::Invariant(
                 "GC custody phase already used or missing predecessor",
             ))
         }
     }
-    Ok((e, prior.map(|q| q.intent)))
+    Ok((e, prior.map(|q| q.intent), disposal.map(|d| d.intent)))
 }
 
 pub(super) fn verify_terminal(
@@ -143,11 +163,152 @@ pub(super) fn verify_terminal(
             namespace(&read.read, &target)?;
             original_at(read, &step.execution, &source)
         }
-        Phase::Quarantine => {
+        Phase::Quarantine | Phase::PrepareDisposal => {
             namespace(&read.read, &source)?;
             original_at(read, &step.execution, &target)
         }
+        Phase::Dispose => {
+            namespace(&read.read, &source)?;
+            namespace(&read.read, &target)
+        }
     }
+}
+
+pub(super) fn verify_inventory_transition(
+    before: &[super::super::HistoryCurrentObject],
+    after: &[super::super::HistoryCurrentObject],
+    step: &RecoveredGcCustody,
+) -> Result<()> {
+    use super::super::HistoryCurrentObject;
+    fn inventory(items: &[HistoryCurrentObject]) -> BTreeMap<&str, &HistoryCurrentObject> {
+        items
+            .iter()
+            .filter(|o| o.root == "data" && o.path.starts_with("cas/"))
+            .map(|o| (o.path.as_str(), o))
+            .collect()
+    }
+    let mut previous = inventory(before);
+    let mut current = inventory(after);
+    let error = || ReconcileError::Invariant("recovered GC custody predecessor inventory differs");
+    let mark = &step.execution.authorization.mark;
+    let q = &step.quarantine;
+    let tmp = "cas/tmp";
+    let shard = format!("cas/objects/{}", &mark.content_id.as_str()[..2]);
+    let source = format!("{shard}/{}", mark.content_id);
+    let target = format!("{tmp}/gc-{}.object", q.plan_id);
+    let owner = format!("{tmp}/gc-{}.owner", q.plan_id);
+    let original = |file: &HistoryCurrentObject, parent: &HistoryCurrentObject| {
+        !file.directory
+            && file.parent == parent.key
+            && file.digest.as_ref() == Some(&mark.content_id)
+            && file.bytes == u64::from(mark.observation.length)
+            && ContentId::hash(file.key.as_bytes()) == mark.observation.physical_identity
+    };
+    let tmp_dir = *current.get(tmp).ok_or_else(error)?;
+    let shard_dir = *current.get(shard.as_str()).ok_or_else(error)?;
+    let held_owner = *current.get(owner.as_str()).ok_or_else(error)?;
+    if !tmp_dir.directory
+        || !shard_dir.directory
+        || ContentId::hash(tmp_dir.key.as_bytes()) != q.tmp_identity
+        || ContentId::hash(shard_dir.key.as_bytes()) != step.execution.authorization.boundary.shard
+        || held_owner.directory
+        || held_owner.parent != tmp_dir.key
+        || ContentId::hash(held_owner.key.as_bytes()) != q.owner_identity
+        || held_owner.bytes != 65
+        || held_owner.digest
+            != Some(ContentId::hash(
+                format!("{}:{}", q.execution_id, q.plan_id).as_bytes(),
+            ))
+    {
+        return Err(error());
+    }
+    match step.phase {
+        Phase::Prepare => {
+            if !current
+                .get(source.as_str())
+                .is_some_and(|f| original(f, shard_dir))
+                || current.contains_key(target.as_str())
+            {
+                return Err(error());
+            }
+            current.remove(owner.as_str());
+        }
+        Phase::Quarantine => {
+            let old = previous.remove(source.as_str()).ok_or_else(error)?;
+            let new = current.remove(target.as_str()).ok_or_else(error)?;
+            if current.contains_key(source.as_str())
+                || previous.contains_key(target.as_str())
+                || !original(old, shard_dir)
+                || !original(new, tmp_dir)
+                || old.key != new.key
+            {
+                return Err(error());
+            }
+        }
+        Phase::PrepareDisposal => {
+            if current.contains_key(source.as_str())
+                || !current
+                    .get(target.as_str())
+                    .is_some_and(|f| original(f, tmp_dir))
+            {
+                return Err(error());
+            }
+        }
+        Phase::Dispose => {
+            let old = previous.remove(target.as_str()).ok_or_else(error)?;
+            if !original(old, tmp_dir)
+                || current.contains_key(source.as_str())
+                || current.contains_key(target.as_str())
+            {
+                return Err(error());
+            }
+        }
+    }
+    if serde_json::to_vec(&previous)? != serde_json::to_vec(&current)? {
+        return Err(error());
+    }
+    Ok(())
+}
+
+pub(super) fn dispose_original(
+    read: &mut ReacquiredClosedNodeLockedReadScope,
+    step: &RecoveredGcCustody,
+) -> Result<()> {
+    require_exclusive_cas(read)?;
+    owner_at(read, &step.quarantine)?;
+    let mark = &step.execution.authorization.mark;
+    namespace(&read.read, &object_path(&read.read.data, &mark.content_id))?;
+    let target = paths(&read.read.data, &step.quarantine).1;
+    original_at(read, &step.execution, &target)?;
+    let index = read
+        .read
+        .files
+        .iter()
+        .position(|f| f.path == target)
+        .ok_or(ReconcileError::Invariant("GC disposition original absent"))?;
+    if crate::now_ms()? >= step.execution.authorization.expires_at_ms {
+        return Err(ReconcileError::Invariant(
+            "GC disposition authority expired before deletion",
+        ));
+    }
+    let RecoveredFileProtection::Mutation(original) = read.read.files.remove(index).file else {
+        return Err(ReconcileError::Invariant(
+            "GC disposition original mutation handle absent",
+        ));
+    };
+    original.dispose_original_and_close()?;
+    let parent = target.parent().ok_or(ReconcileError::Invariant(
+        "GC disposition original parent absent",
+    ))?;
+    read.read
+        .expected_membership
+        .get_mut(parent)
+        .ok_or(ReconcileError::Invariant(
+            "GC disposition held original parent absent",
+        ))?
+        .remove(&format!("gc-{}.object", step.quarantine.plan_id));
+    sync_extend_cas::sync_directory(parent)?;
+    verify_terminal(read, step)
 }
 
 pub(super) fn apply(
@@ -217,7 +378,7 @@ impl FreshRecoveredNodeWalV2Session {
     ) -> Result<RecoveredGcCustody> {
         self.require_metadata_boundary()?;
         let image = self.recovered_local_query_image()?;
-        let (execution, existing) = select(
+        let (execution, existing, prior_disposal) = select(
             &image,
             &self.space,
             &self.read,
@@ -275,9 +436,23 @@ impl FreshRecoveredNodeWalV2Session {
                 prepared_at_watermark_ms: now,
             }
         };
+        let disposal = if phase == Phase::PrepareDisposal {
+            Some(sync_extend_journal::GcDisposalIntent {
+                format_version: sync_extend_core_model::FORMAT_VERSION,
+                disposal_id: EntryId::random()?,
+                execution_id: id.clone(),
+                execution_hash: ContentId::hash(&serde_json::to_vec(&execution)?),
+                quarantine: quarantine.clone(),
+                quarantine_hash: ContentId::hash(&serde_json::to_vec(&quarantine)?),
+                admitted_at_ms: now,
+            })
+        } else {
+            prior_disposal
+        };
         let step = RecoveredGcCustody {
             execution,
             quarantine,
+            disposal,
             phase,
             observed_at_ms: now,
         };

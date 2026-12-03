@@ -451,7 +451,7 @@ impl JournalBackupImage {
     }
 
     #[cfg(windows)]
-    pub fn recovered_gc_custody_objects(&self, space: &SpaceId, id: &EntryId, now: u64, bounds: NodeInspectionBounds) -> Result<(crate::GcExecutionIntent, Option<crate::GcQuarantineAudit>)> {
+    pub fn recovered_gc_custody_objects(&self, space: &SpaceId, id: &EntryId, now: u64, bounds: NodeInspectionBounds) -> Result<(crate::GcExecutionIntent, Option<crate::GcQuarantineAudit>, Option<crate::GcDisposalAudit>)> {
         self.with_audited_readonly(space, bounds, |connection| {
             no_pending(connection, space, bounds)?;
             let view = crate::JournalReadView { connection, dav_read_charge_cache: None };
@@ -459,13 +459,13 @@ impl JournalBackupImage {
             let auth = view.gc_authorizations(space, &marks)?;
             let executions = view.gc_executions(&auth)?;
             let quarantines = view.audit_gc_quarantines(&executions)?;
-            view.audit_gc_disposals(&quarantines, &executions)?;
+            let disposals=view.audit_gc_disposals(&quarantines, &executions)?;
             let e = executions.iter().find(|e| e.intent.execution_id == *id).ok_or(JournalError::Invariant("unknown recovered GC execution"))?;
             let mark = &e.intent.authorization.mark;
             if !e.content_fenced || now >= e.intent.authorization.expires_at_ms || !marks.iter().any(|m| m.intent == *mark && m.state == crate::GcState::Marked) || view.gc_protected(&mark.content_id)? || !auth.iter().any(|a| a.intent == e.intent.authorization && a.revoked_at_ms.is_none() && now >= a.evaluated_at_watermark_ms) {
                 return Err(JournalError::Invariant("recovered GC execution expired, referenced or terminal"));
             }
-            Ok((e.intent.clone(),quarantines.into_iter().find(|q| q.intent.execution_id == *id)))
+            Ok((e.intent.clone(),quarantines.into_iter().find(|q| q.intent.execution_id == *id), disposals.into_iter().find(|d| d.intent.execution_id==*id)))
         })
     }
 

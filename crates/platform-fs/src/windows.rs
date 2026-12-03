@@ -572,7 +572,16 @@ impl LockedFile {
     /// metadata is readonly. Keep the original DELETE-capable handle and normal
     /// close semantics; neither alter attributes nor reopen a pathname.
     pub fn delete_readonly_on_close(&self) -> io::Result<()> {
-        regular(&self.file, false)?;
+        request_readonly_delete_on_close(&self.file)
+    }
+
+    pub fn rename_no_replace(&self, destination: &Path) -> io::Result<()> {
+        rename_no_replace(&self.file, destination)
+    }
+}
+
+fn request_readonly_delete_on_close(file: &File) -> io::Result<()> {
+        regular(file, false)?;
         let mut info = FILE_DISPOSITION_INFO_EX {
             Flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE,
         };
@@ -581,7 +590,7 @@ impl LockedFile {
         // systems return their actual error without a pathname fallback.
         let result = unsafe {
             SetFileInformationByHandle(
-                self.file.as_raw_handle() as HANDLE,
+                file.as_raw_handle() as HANDLE,
                 FileDispositionInfoEx,
                 ptr::from_mut(&mut info).cast(),
                 size_of::<FILE_DISPOSITION_INFO_EX>() as u32,
@@ -591,11 +600,6 @@ impl LockedFile {
             return Err(io::Error::last_os_error());
         }
         Ok(())
-    }
-
-    pub fn rename_no_replace(&self, destination: &Path) -> io::Result<()> {
-        rename_no_replace(&self.file, destination)
-    }
 }
 
 fn request_delete_on_close(file: &File) -> io::Result<()> {

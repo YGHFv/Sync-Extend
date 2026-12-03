@@ -222,6 +222,10 @@ impl Journal {
             return Err(JournalError::Invariant("recovered custody execution binding"));
         }
         self.recheck_gc_execution_authority(space, id, max, || Ok::<_,JournalError>(step.observed_at_ms))?;
+        use crate::RecoveredGcCustodyPhase as Phase;
+        if step.disposal.is_some() != matches!(step.phase,Phase::PrepareDisposal|Phase::Dispose) {
+            return Err(JournalError::Invariant("recovered disposition receipt family"));
+        }
         match step.phase {
             crate::RecoveredGcCustodyPhase::Prepare => {
                 if step.quarantine.prepared_at_watermark_ms != step.observed_at_ms { return Err(JournalError::Invariant("recovered quarantine preparation clock")); }
@@ -231,6 +235,22 @@ impl Journal {
                 let prior = self.gc_quarantines(space,max)?.into_iter().find(|row| row.intent.execution_id == *id).ok_or(JournalError::Invariant("recovered quarantine missing"))?;
                 if prior.intent != step.quarantine || prior.state != GcQuarantineState::Prepared { return Err(JournalError::Invariant("recovered quarantine original plan differs")); }
                 if tx.execute("UPDATE gc_quarantines SET state='quarantined' WHERE execution_id=?1 AND state='prepared'",[id.as_str()])? != 1 { return Err(JournalError::Invariant("recovered quarantine terminal count")); }
+            }
+            Phase::PrepareDisposal | Phase::Dispose => {
+                let q=self.gc_quarantines(space,max)?.into_iter().find(|q|q.intent.execution_id==*id).ok_or(JournalError::Invariant("recovered disposition quarantine missing"))?;
+                let d=step.disposal.as_ref().ok_or(JournalError::Invariant("recovered disposition intent missing"))?;
+                if q.state!=GcQuarantineState::Quarantined || q.intent!=step.quarantine || d.execution_id!=*id || d.quarantine!=q.intent {
+                    return Err(JournalError::Invariant("recovered disposition original quarantine differs"));
+                }
+                if step.phase==Phase::PrepareDisposal {
+                    if d.admitted_at_ms!=step.observed_at_ms {return Err(JournalError::Invariant("recovered disposition admission time differs"));}
+                    Self::insert_gc_disposal(&tx,d,max)?;
+                } else {
+                    let prior=self.gc_disposals(space,max)?.into_iter().find(|d|d.intent.execution_id==*id).ok_or(JournalError::Invariant("recovered disposition preparation missing"))?;
+                    if prior.state!=crate::GcDisposalState::DeletePending || prior.intent!=*d {return Err(JournalError::Invariant("recovered disposition exact predecessor differs"));}
+                    if tx.execute("INSERT INTO gc_execution_deletions SELECT ?1,observed_at_ms FROM gc_clock WHERE singleton=1",[id.as_str()])?!=1 {return Err(JournalError::Invariant("recovered disposition deletion count"));}
+                }
+                self.gc_disposals(space,max)?;
             }
         }
         self.gc_quarantines(space,max)?;

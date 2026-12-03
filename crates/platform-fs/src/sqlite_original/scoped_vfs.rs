@@ -2936,6 +2936,8 @@ pub enum FreshMetadataMode {
     GcExecution = 3,
     GcPrepare = 4,
     GcQuarantine = 5,
+    GcPrepareDisposal = 6,
+    GcDispose = 7,
 }
 impl From<bool> for FreshMetadataMode {
     fn from(gc_mark: bool) -> Self {
@@ -2983,8 +2985,8 @@ unsafe extern "C" fn retention_dml(
         let table = unsafe { CStr::from_ptr(first) }.to_bytes();
         let allowed = match data.addr() {
             0 => action == ffi::SQLITE_INSERT && table == b"local_state",
-            mode @ (1..=5) => (table == b"gc_clock" && matches!(action, ffi::SQLITE_INSERT | ffi::SQLITE_UPDATE))
-                || (action == ffi::SQLITE_INSERT && matches!((mode, table), (1, b"gc_marks") | (2, b"gc_authorizations") | (3, b"gc_executions") | (4,b"gc_quarantines")))
+            mode @ (1..=7) => (table == b"gc_clock" && matches!(action, ffi::SQLITE_INSERT | ffi::SQLITE_UPDATE))
+                || (action == ffi::SQLITE_INSERT && matches!((mode, table), (1, b"gc_marks") | (2, b"gc_authorizations") | (3, b"gc_executions") | (4,b"gc_quarantines") | (6,b"gc_disposals") | (7,b"gc_execution_deletions")))
                 || (mode == 5 && action == ffi::SQLITE_UPDATE && table == b"gc_quarantines"),
             _ => false,
         };
