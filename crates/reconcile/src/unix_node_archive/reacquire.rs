@@ -16,6 +16,7 @@ mod lineage;
 mod polling;
 mod writes;
 mod create_request;
+mod create_admission;
 pub use create_request::{OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest};
 pub use close::ClosedReacquiredUnixGeneration;
 
@@ -201,7 +202,14 @@ impl VerifiedNodeStateArchive {
                     ));
                 }
                 if let Some(request) = request {
-                    request.verify_closed_record(self, &record, expected_record)?;
+                    let prior = create_admission::prior_record_description(
+                        record.generation,
+                        expected_record,
+                        budget::Key::observed(record_file.key()?),
+                        budget::Key::observed(record_file.parent_key()?),
+                        record_file.bytes()?,
+                    );
+                    request.verify_closed_record(self, &record, expected_record, prior)?;
                 }
                 let manifest = self.current_node_manifest(inspection)?;
                 if record.generation == 0 && record.root != manifest.root()? {

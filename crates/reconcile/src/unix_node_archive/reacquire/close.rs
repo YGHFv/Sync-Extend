@@ -28,39 +28,27 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         additional: &[budget::Object],
         turns: u32,
     ) -> Result<()> {
-        let mut next = current.clone();
-        next.generation = next
-            .generation
-            .checked_add(1)
-            .filter(|n| *n < budget::MAX_GENERATIONS)
-            .ok_or(ReconcileError::ResourceLimit(
-                "future Unix generation count",
-            ))?;
-        next.predecessor = Some(self.record_digest.clone());
+        let prior = self.original_record_description(current.generation)?;
+        create_admission::require_next_close_budget(
+            current,
+            additional,
+            turns,
+            self.bounds,
+            &self.record_digest,
+            prior,
+        )
+    }
+    pub(super) fn original_record_description(&self, generation: u32) -> Result<budget::Object> {
         let prior = self.record_file.as_ref().ok_or(ReconcileError::Invariant(
             "future generation original record absent",
         ))?;
-        next.objects.push(budget::Object {
-            role: "generation_record".into(),
-            path: format!("unix-generation-{:04}.frames", current.generation),
-            original: budget::Key::observed(prior.key()?),
-            parent: budget::Key::observed(prior.parent_key()?),
-            bytes: prior.bytes()?,
-            digest: Some(self.record_digest.clone()),
-            projected_metadata: None,
-        });
-        let held = next.objects.iter().chain(additional).try_fold(0u64, |sum, object| {
-            sum.checked_add(object.bytes)
-                .filter(|bytes| *bytes <= self.bounds.maximum_total_bytes)
-                .ok_or(ReconcileError::ResourceLimit("configured Unix generation byte budget"))
-        })?;
-        let _ = held;
-        if next.objects.len().checked_add(additional.len()).and_then(|n| n.checked_add(10))
-            .is_none_or(|n| n > self.bounds.maximum_creations)
-        {
-            return Err(ReconcileError::ResourceLimit("configured Unix generation creator budget"));
-        }
-        budget::require_future_close(&next, additional, turns)
+        Ok(create_admission::prior_record_description(
+            generation,
+            &self.record_digest,
+            budget::Key::observed(prior.key()?),
+            budget::Key::observed(prior.parent_key()?),
+            prior.bytes()?,
+        ))
     }
     pub fn close_next_generation(
         mut self,

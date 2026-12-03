@@ -73,6 +73,7 @@ impl<'request> OriginalUnixRootFileRequest<'request> {
         archive: &VerifiedNodeStateArchive,
         record: &budget::Record,
         digest: &ContentId,
+        prior: budget::Object,
     ) -> Result<()> {
         if !std::ptr::eq(self.archive, archive)
             || self.record != *digest
@@ -92,6 +93,23 @@ impl<'request> OriginalUnixRootFileRequest<'request> {
                 "prepared original Unix root file destination collision",
             ));
         }
+        // Complete record membership supplies directory presence, not live
+        // creators. Missing ancestry is refused by the shared pure planner.
+        let directories = record
+            .objects
+            .iter()
+            .filter(|object| object.role == "data_directory")
+            .map(slot)
+            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        create_admission::plan_root_file(
+            record,
+            self.name,
+            self.bytes,
+            self.bounds,
+            &directories,
+            prior,
+            digest,
+        )?;
         Ok(())
     }
 

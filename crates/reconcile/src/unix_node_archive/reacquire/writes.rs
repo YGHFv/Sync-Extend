@@ -80,84 +80,27 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 "new original Unix root file required",
             ));
         }
-        if bytes.len() as u64 > self.bounds.maximum_file_bytes || bytes.len() > 32 * 1024 * 1024 {
-            return Err(ReconcileError::ResourceLimit("Unix native new file input"));
+        // Observe the actual data key again; the pure plan below cannot replace
+        // this live original check or any later native/Journal admission.
+        if budget::Key::observed(self.root(true).key()?) != self.record.data {
+            return Err(ReconcileError::Invariant("original CREATE data root differs"));
         }
-        let content =
-            sync_extend_cas::plan_bounded_content(bytes, self.bounds.maximum_file_bytes, 4096)?;
-        let mut additional = Vec::new();
-        let future = budget::Key::observed(self.root(true).key()?);
-        additional.push(budget::Object {
-            role: "work_file".into(),
-            path: name.into(),
-            original: future.clone(),
-            parent: future.clone(),
-            bytes: bytes.len() as u64,
-            digest: Some(ContentId::hash(bytes)),
-            projected_metadata: Some(budget::future_metadata()),
-        });
-        for (chunk, data) in &content.chunks {
-            let path = format!(
-                "cas/objects/{}/{}",
-                &chunk.content_id.as_str()[..2],
-                chunk.content_id
-            );
-            if !self
-                .record
-                .objects
-                .iter()
-                .any(|o| o.role == "data_file" && o.path == path)
-            {
-                additional.push(budget::Object {
-                    role: "data_file".into(),
-                    path,
-                    original: future.clone(),
-                    parent: future.clone(),
-                    bytes: data.len() as u64,
-                    digest: Some(chunk.content_id.clone()),
-                    projected_metadata: None,
-                });
-            }
-        }
-        let intent_name = format!(
-            "unix-local-{}-{}.intent",
-            self.record.generation, self.record.turns
-        );
-        additional.push(budget::Object {
-            role: "local_intent".into(),
-            path: intent_name.clone(),
-            original: future.clone(),
-            parent: future.clone(),
-            bytes: 4096,
-            digest: Some(ContentId::hash(&[])),
-            projected_metadata: None,
-        });
-        // Include possible new prefix directories before any creator effect.
-        let mut prefixes = std::collections::BTreeSet::new();
-        for (chunk, _) in &content.chunks {
-            let prefix = &chunk.content_id.as_str()[..2];
-            let slot = Slot::new(true, &["cas", "objects", prefix]);
-            if !self.directories.contains_key(&slot) {
-                prefixes.insert(prefix.to_owned());
-            }
-        }
-        for prefix in &prefixes {
-            additional.push(budget::Object {
-                role: "data_directory".into(),
-                path: format!("cas/objects/{prefix}"),
-                original: future.clone(),
-                parent: future.clone(),
-                bytes: 0,
-                digest: None,
-                projected_metadata: None,
-            });
-        }
-        self.require_next_close_budget(&self.record, &additional, 1)?;
-        if self.record.objects.len() + additional.len() + 10 > self.bounds.maximum_creations {
-            return Err(ReconcileError::ResourceLimit(
-                "Unix native complete creator membership",
-            ));
-        }
+        let directories = self.directories.keys().cloned().collect();
+        let prior = self.original_record_description(self.record.generation)?;
+        let create_admission::RootFilePlan {
+            path,
+            content,
+            prefixes,
+            intent_name,
+        } = create_admission::plan_root_file(
+            &self.record,
+            name,
+            bytes,
+            self.bounds,
+            &directories,
+            prior,
+            &self.record_digest,
+        )?;
         let entry_id = EntryId::random()?;
         let timestamp = crate::now_ms()?;
         self.poisoned = true;
