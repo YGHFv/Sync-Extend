@@ -1,6 +1,5 @@
 [Unit]
 Description=SyncExtend user deployment
-After=default.target
 
 [Service]
 Type=simple
@@ -11,11 +10,11 @@ KillMode=control-group
 TimeoutStopSec=60s
 UMask=0077
 NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=full
-ProtectKernelTunables=yes
-ProtectKernelModules=yes
-ProtectControlGroups=yes
+RuntimeDirectory=sync-extend
+RuntimeDirectoryMode=0700
+Environment=TMPDIR=%t/sync-extend
+# A user service must see the host owners of the deployment's ancestor directories.
+SystemCallFilter=~@mount @module @reboot @swap @raw-io
 RestrictSUIDSGID=yes
 LockPersonality=yes
 RestrictRealtime=yes
