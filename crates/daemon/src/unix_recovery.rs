@@ -1,5 +1,6 @@
 //! Bounded Unix recovery actions dispatched before services or worker threads.
 mod capture;
+mod install;
 mod restore;
 use clap::Subcommand;
 use serde::{Deserialize, Serialize};
@@ -14,7 +15,7 @@ use sync_extend_journal::{
     JournalCapacityLimits, NodeInspectionBounds, TreeRestoreInventoryLimits,
 };
 use sync_extend_platform_fs::{UnixOriginalCloseAttempt, UnixProtectedArtifactSource};
-use sync_extend_reconcile::{ArchiveBounds, FramedNodeArchive};
+use sync_extend_reconcile::{ArchiveBounds, ExplicitOriginalConfigMapping, FramedNodeArchive};
 
 type Result<T> = std::result::Result<T, Box<dyn Error>>;
 const MAX_REQUEST: usize = 256 * 1024;
@@ -46,6 +47,15 @@ pub(super) enum Action {
     MapConfigPreview {
         #[arg(long)]
         request: PathBuf,
+    },
+    /// Install an approved mapping as a new private configuration file.
+    InstallConfig {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        output: PathBuf,
+        #[arg(long)]
+        mapped_config_digest: ContentId,
     },
 }
 
@@ -117,18 +127,18 @@ struct Preview {
 
 /// Preserve the work error and the complete first/later native close chain.
 #[derive(Debug)]
-struct PreviewAndCloseFailure {
+struct OperationAndCloseFailure {
     first: Box<dyn Error>,
     close: io::Error,
 }
 
-impl fmt::Display for PreviewAndCloseFailure {
+impl fmt::Display for OperationAndCloseFailure {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(out, "{}; original input close: {}", self.first, self.close)
+        write!(out, "{}; original resource close: {}", self.first, self.close)
     }
 }
 
-impl Error for PreviewAndCloseFailure {
+impl Error for OperationAndCloseFailure {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         Some(self.first.as_ref())
     }
@@ -158,15 +168,25 @@ fn remaining(deadline: Instant) -> Result<Duration> {
 
 fn reread(source: &UnixProtectedArtifactSource, bytes: &[u8], deadline: Instant) -> Result<()> {
     remaining(deadline)?;
-    if source.read_bounded()? != bytes {
+    if source.read_bounded_until(deadline)? != bytes {
         return Err("original recovery input bytes changed".into());
     }
     remaining(deadline)?;
     Ok(())
 }
 
-fn preview(request_path: &Path) -> Result<Preview> {
+struct PreparedMapping {
+    summary: Preview,
+    mapping: ExplicitOriginalConfigMapping,
+    deadline: Instant,
+    input_closed_descriptors: usize,
+}
+
+fn prepare_mapping(request_path: &Path, output: Option<&Path>) -> Result<PreparedMapping> {
     normal_absolute(request_path)?;
+    if let Some(path) = output {
+        normal_absolute(path)?;
+    }
     // This single origin is established before either original input is read.
     // The descriptor's requested budget narrows this initial 60-second bound.
     let started = Instant::now();
@@ -174,9 +194,9 @@ fn preview(request_path: &Path) -> Result<Preview> {
     let mut invocation_deadline = initial_deadline;
     let descriptor = UnixProtectedArtifactSource::open_original(request_path, MAX_REQUEST, true)?;
     let mut archive_source = None;
-    let work = (|| -> Result<Preview> {
+    let work = (|| -> Result<(Preview, ExplicitOriginalConfigMapping)> {
         remaining(initial_deadline)?;
-        let descriptor_bytes = descriptor.read_bounded()?;
+        let descriptor_bytes = descriptor.read_bounded_until(initial_deadline)?;
         remaining(initial_deadline)?;
         let request: Request = serde_json::from_slice(&descriptor_bytes)
             .map_err(|_| "invalid explicit config preview request encoding")?;
@@ -216,12 +236,13 @@ fn preview(request_path: &Path) -> Result<Preview> {
             return Err("preview request and archive must be distinct original inputs".into());
         }
         remaining(deadline)?;
-        let archive_bytes = source.read_bounded()?;
+        let archive_bytes = source.read_bounded_until(deadline)?;
         reread(source, &archive_bytes, deadline)?;
-        let framing = FramedNodeArchive::verify_framing(
+        let framing = FramedNodeArchive::verify_framing_until(
             archive_bytes.clone(),
             &request.archive_digest,
             request.archive_bounds,
+            deadline,
         )?;
         let inspection = request.inspection.bounds(remaining(deadline)?)?;
         let verified = framing.verify_node_state(
@@ -232,6 +253,20 @@ fn preview(request_path: &Path) -> Result<Preview> {
         remaining(deadline)?;
         if verified.space() != &request.space || verified.device() != &request.device {
             return Err("preview archive space/device mismatch".into());
+        }
+        if let Some(path) = output {
+            for protected in [
+                request_path,
+                &request.archive,
+                &request.original_data,
+                verified.original_worktree(),
+                &request.new_data,
+                &request.new_worktree,
+            ] {
+                if path.starts_with(protected) || protected.starts_with(path) {
+                    return Err("config output must be independent of inputs and node roots".into());
+                }
+            }
         }
         let mapping = verified.map_explicit_original_config(
             &request.config_name,
@@ -255,7 +290,7 @@ fn preview(request_path: &Path) -> Result<Preview> {
         reread(&descriptor, &descriptor_bytes, deadline)?;
         reread(source, &archive_bytes, deadline)?;
         remaining(deadline)?;
-        Ok(result)
+        Ok((result, mapping))
     })();
     // No `?` may bypass the typed close of either successfully acquired input.
     let mut close = UnixOriginalCloseAttempt::new();
@@ -267,13 +302,18 @@ fn preview(request_path: &Path) -> Result<Preview> {
         .finish()
         .map_err(|failure| failure.close_remaining().retain_and_report());
     match (work, terminal) {
-        (Ok(value), Ok(_closed)) => {
+        (Ok((summary, mapping)), Ok(closed)) => {
             remaining(invocation_deadline)?;
-            Ok(value)
+            Ok(PreparedMapping {
+                summary,
+                mapping,
+                deadline: invocation_deadline,
+                input_closed_descriptors: closed.actual_closed_descriptors(),
+            })
         }
         (Err(error), Ok(_closed)) => Err(error),
         (Ok(_), Err(error)) => Err(Box::new(error)),
-        (Err(first), Err(close)) => Err(Box::new(PreviewAndCloseFailure { first, close })),
+        (Err(first), Err(close)) => Err(Box::new(OperationAndCloseFailure { first, close })),
     }
 }
 
@@ -284,6 +324,13 @@ pub(super) fn run(action: &Action) -> Result<()> {
             super::print(&restore::run(request, Some(previous))?)
         }
         Action::CaptureStopped { request, output } => super::print(&capture::run(request, output)?),
-        Action::MapConfigPreview { request } => super::print(&preview(request)?),
+        Action::MapConfigPreview { request } => {
+            super::print(&prepare_mapping(request, None)?.summary)
+        }
+        Action::InstallConfig {
+            request,
+            output,
+            mapped_config_digest,
+        } => super::print(&install::run(request, output, mapped_config_digest)?),
     }
 }
