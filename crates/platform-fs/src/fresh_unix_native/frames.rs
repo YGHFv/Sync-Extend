@@ -1,5 +1,6 @@
 //! Bounded append-only close evidence on one retained actual creator.
 use super::super::{refuse, ClosedUnixOriginalResources, UnixOriginalResourceCloseFailure};
+use super::sealed::check_deadline;
 use super::{FreshUnixNativeFile, SealedUnixNativeFile, UnixNativeFileSealFailure};
 use std::{io, time::Instant};
 
