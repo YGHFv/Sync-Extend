@@ -103,7 +103,8 @@ pub use storage_linux_owner::{
     LinuxStorageInsideCasClosed, LinuxStorageInsideCasConfig, LinuxStorageInsideCasExpectation,
     LinuxStorageInsideCasObservation, LinuxStorageMetadataLimits, LinuxStorageObjectIdentity,
     LinuxStorageOutsideControlBudget, LinuxStorageOutsideControlFileBudget, LinuxStorageOwner,
-    LinuxStorageOwnerClosed, LinuxStorageOwnerConfig, LinuxStorageOwnerObservation,
+    LinuxStorageOwnerClosed, LinuxStorageOwnerConfig, LinuxStorageOwnerFailure,
+    LinuxStorageOwnerObservation,
     LinuxStorageOwnerRole,
 };
 mod storage_retirement;

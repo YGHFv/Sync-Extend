@@ -104,7 +104,19 @@ fn bounded_unix_input<T: serde::de::DeserializeOwned>(
 pub fn run_linux_owner_before_threads(
     config_path: &Path,
     action: &LinuxOwnerAction,
+    owner_timeout_ms: u64,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // Exactly one invocation epoch, created before config/owner operations.
+    // Retry and rollback cannot replace this deadline with a fresh timeout.
+    let entry = std::time::Instant::now();
+    if !(1..=60_000).contains(&owner_timeout_ms) {
+        return Err("owner-timeout-ms must be in 1..=60000".into());
+    }
+    let parent = sync_extend_platform_fs::LinuxStorageCloseBudget::from_deadline(
+        entry + std::time::Duration::from_millis(owner_timeout_ms),
+        std::time::Duration::from_millis(40),
+    );
+    check_owner_invocation(parent)?;
     use std::sync::Arc;
     use sync_extend_reconcile::{read_linux_storage_owner_config, LinuxStorageOwner};
     // Parse both complete typed inputs and IDs before owner/native acquisition.
@@ -171,6 +183,7 @@ pub fn run_linux_owner_before_threads(
             && configured.owner_record >= budget.owner_record_bytes_minimum
             && configured.total_physical >= budget.total_physical_bytes_minimum
             && configured.total_physical >= configured_total;
+        check_owner_invocation(parent)?;
         super::print(&serde_json::json!({
             "exact_production_bootstrap_minima":budget,
             "explicit_configured_limits":config.metadata_limits,
@@ -215,18 +228,25 @@ pub fn run_linux_owner_before_threads(
         )?,
         _ => {}
     }
-    let owner = Arc::new(if initialize {
-        LinuxStorageOwner::prepare_new(config)?
+    check_owner_invocation(parent)?;
+    let acquired = if initialize {
+        LinuxStorageOwner::prepare_new_retaining(config, parent)
     } else {
-        LinuxStorageOwner::reopen_existing(config)?
-    });
-    let metadata_before_journal_open = owner.observation()?.metadata;
-    let opened = if initialize {
-        StorageNode::initialize_with_linux_storage_owner(storage_config.clone(), owner.clone())
-    } else {
-        StorageNode::open_with_linux_storage_owner(storage_config.clone(), owner.clone())
+        LinuxStorageOwner::reopen_existing_retaining(config, parent)
     };
+    let owner = Arc::new(match acquired {
+        Ok(owner) => owner,
+        Err(failure) => return Err(Box::new(failure.close_remaining_with_budget(parent))),
+    });
+    // Every observation/open failure flows through the terminal owner close.
     let report = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
+        check_owner_invocation(parent)?;
+        let metadata_before_journal_open = owner.observation()?.metadata;
+        let opened = if initialize {
+            StorageNode::initialize_with_linux_storage_owner(storage_config.clone(), owner.clone())
+        } else {
+            StorageNode::open_with_linux_storage_owner(storage_config.clone(), owner.clone())
+        };
         let node = opened?;
         let report = (|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
             let result = match &parsed {
@@ -257,10 +277,7 @@ pub fn run_linux_owner_before_threads(
                         (Err(error), Ok(())) => return Err(error.into()),
                         (Ok(_), Err(error)) => return Err(error.into()),
                         (Err(error), Err(closed)) => {
-                            return Err(format!(
-                                "{error}; original inspection closure refused: {closed}"
-                            )
-                            .into())
+                            return Err(owner_cli_errors(error.into(), closed.into()))
                         }
                     }
                 }
@@ -290,10 +307,7 @@ pub fn run_linux_owner_before_threads(
                             }),
                             (Err(error), Ok(_)) | (Ok(_), Err(error)) => return Err(error.into()),
                             (Err(error), Err(closed)) => {
-                                return Err(format!(
-                            "{error}; independent original terminal release/close refused: {closed}"
-                        )
-                                .into())
+                                return Err(owner_cli_errors(error.into(), closed.into()))
                             }
                         }
                     } else {
@@ -307,10 +321,7 @@ pub fn run_linux_owner_before_threads(
                             }),
                             (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
                             (Err(error), Err(closed)) => {
-                                return Err(format!(
-                                    "{error}; original terminal witness closure refused: {closed}"
-                                )
-                                .into())
+                                return Err(owner_cli_errors(error.into(), closed.into()))
                             }
                         }
                     }
@@ -355,32 +366,78 @@ pub fn run_linux_owner_before_threads(
                 "pending_resume_authority":false,
             }))
         })();
+        // Expiry refuses success/new commands, while actual child closure is
+        // still attempted before the enclosing owner/namespace terminal.
+        let report = report.and_then(|report| {
+            check_owner_invocation(parent)?;
+            Ok(report)
+        });
         let closed = node.close_linux_storage_owner_loan();
         match (report, closed) {
             (Ok(report), Ok(())) => Ok(report),
             (Err(error), Ok(())) => Err(error),
             (Ok(_), Err(error)) => Err(error.into()),
-            (Err(error), Err(closed)) => Err(format!(
-                "{error}; original storage node loan closure also refused: {closed}"
-            )
-            .into()),
+            (Err(error), Err(closed)) => Err(owner_cli_errors(error, closed.into())),
         }
     })();
-    let owner = Arc::try_unwrap(owner)
-        .map_err(|_| "storage-only node retained its live owner after closure")?;
-    let closed = owner.finish();
+    // Arc refusal returns the exact Arc in the typed failure graph. No map_err
+    // consumes a still-live owner merely to manufacture a string diagnostic.
+    let closed = LinuxStorageOwner::finish_shared_retaining(owner, parent);
     match (report, closed) {
         (Ok(report), Ok(closed)) => {
+            check_owner_invocation(parent)?;
             super::print(&serde_json::json!({"result":report,"closed":closed}))?;
             Ok(())
         }
         (Err(error), Ok(_)) => Err(error),
-        (Ok(_), Err(error)) => Err(error.into()),
-        (Err(error), Err(closed)) => Err(format!(
-            "{error}; storage-only original owner closure also refused: {closed}"
-        )
-        .into()),
+        (Ok(_), Err(error)) => Err(Box::new(error)),
+        (Err(error), Err(closed)) => Err(owner_cli_errors(error, Box::new(closed))),
     }
+}
+
+#[cfg(target_os = "linux")]
+fn check_owner_invocation(
+    parent: sync_extend_platform_fs::LinuxStorageCloseBudget,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if parent.remaining().is_zero() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "original storage owner invocation deadline",
+        )
+        .into());
+    }
+    Ok(())
+}
+
+/// Both original error objects survive, including a retaining owner failure.
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct OwnerCliErrors {
+    first: Box<dyn std::error::Error>,
+    later: Box<dyn std::error::Error>,
+}
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for OwnerCliErrors {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            out,
+            "{}; later original failure: {}",
+            self.first, self.later
+        )
+    }
+}
+#[cfg(target_os = "linux")]
+impl std::error::Error for OwnerCliErrors {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.first.as_ref())
+    }
+}
+#[cfg(target_os = "linux")]
+fn owner_cli_errors(
+    first: Box<dyn std::error::Error>,
+    later: Box<dyn std::error::Error>,
+) -> Box<dyn std::error::Error> {
+    Box::new(OwnerCliErrors { first, later })
 }
 
 #[derive(Subcommand)]

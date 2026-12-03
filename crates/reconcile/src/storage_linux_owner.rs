@@ -24,6 +24,9 @@ use sync_extend_platform_fs::{
     LinuxStorageCasLimits, LinuxStorageRetirementInventoryContext, UnixFileKey,
 };
 
+mod custody;
+pub use custody::LinuxStorageOwnerFailure;
+
 const MAX_CONFIG_BYTES: usize = 65_536;
 const NO_FOLLOW: i32 = 0x2_0000;
 const DIRECTORY: i32 = 0x1_0000;
@@ -595,6 +598,9 @@ pub struct LinuxStorageControlClosedObservation {
 
 /// Acquired live objects only. Its serialized observations cannot construct it.
 pub struct LinuxStorageOwner {
+    // Some only for an explicitly bounded invocation; legacy daemon lifetime
+    // keeps separate successful startup and later close epochs.
+    invocation_budget: Option<sync_extend_platform_fs::LinuxStorageCloseBudget>,
     config: LinuxStorageOwnerConfig,
     owner: Arc<LinuxNamespaceCapability>,
     budget: LinuxMetadataBudget,
@@ -970,15 +976,111 @@ impl LinuxStorageOwner {
     fn prepare(config: LinuxStorageOwnerConfig, initialize: bool) -> Result<Self> {
         config.validate(initialize)?;
         let root = open_private(&config.storage.data_dir, true)?;
+        let (root_identity, bootstrap_budget, process_start_ticks, image_identity) =
+            Self::preflight_original_owner(&config, initialize, &root, None)?;
+        let owner = Arc::new(
+            LinuxNamespaceCapability::acquire_storage_only_private_ext4_image(
+                &config.backing_image,
+                &config.mount_root,
+                image_identity,
+            )?,
+        );
+        let mut children = custody::OwnerChildren::default();
+        let prepared = Self::prepare_original_children(
+            &config,
+            initialize,
+            &owner,
+            &root,
+            root_identity,
+            &mut children,
+            None,
+        )
+        .map(|()| {
+            (
+                children.metadata.take().expect("original metadata"),
+                children.inside_cas.take(),
+                children.coordination.take(),
+                children.inventory.take(),
+            )
+        });
+        // Legacy successful acquisition keeps its independent later close
+        // epoch. The retaining entry preserves these children on any refusal.
+        drop(children);
+        let (budget, inside_cas, cas_coordination, retirement_inventory) = match prepared {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                // Local original FDs have closed; no persistent prefix is
+                // erased or adopted. Normal kernel unmount still must succeed.
+                let release = Arc::try_unwrap(owner)
+                    .map_err(|_| {
+                        std::io::Error::other(
+                            "original storage namespace still has live dependents",
+                        )
+                    })
+                    .and_then(LinuxNamespaceCapability::release_unarmed_mount);
+                if let Err(release) = release {
+                    return Err(std::io::Error::other(format!(
+                        "{error}; storage metadata preparation owner release refused: {release}"
+                    ))
+                    .into());
+                }
+                return Err(error);
+            }
+        };
+        let result = Self {
+            invocation_budget: None,
+            root_identity,
+            config,
+            owner,
+            budget,
+            inside_cas,
+            cas_coordination,
+            root,
+            process_start_ticks,
+            initialize,
+            bootstrap_budget,
+            cas_failure: Mutex::new(None),
+            retirement_inventory: Mutex::new(retirement_inventory),
+            control_loan_issued: AtomicBool::new(false),
+            control_closed: Mutex::new(None),
+        };
+        if let Err(error) = result.verify() {
+            if let Err(closed) = result.finish() {
+                return Err(std::io::Error::other(format!(
+                    "{error}; original storage preparation close also refused: {closed}"
+                ))
+                .into());
+            }
+            return Err(error);
+        }
+        Ok(result)
+    }
+
+    // Shared preparation sequence. Each successful child is installed before
+    // its next fallible verification; the typed caller keeps these on failure.
+    fn preflight_original_owner(
+        config: &LinuxStorageOwnerConfig,
+        initialize: bool,
+        root: &File,
+        parent: Option<sync_extend_platform_fs::LinuxStorageCloseBudget>,
+    ) -> Result<(
+        LinuxStorageObjectIdentity,
+        Option<StorageJournalBootstrapBudget>,
+        u64,
+        UnixFileKey,
+    )> {
         // Cooperative opening serialization only. It prevents a second
         // storage preflight from opening a first owner's leased metadata.
         // The five mandatory leases and acquired namespace supply ownership.
+        if let Some(parent) = parent {
+            custody::check_budget(parent)?;
+        }
         root.try_lock_exclusive()?;
         let root_identity = identity(&root.metadata()?);
-        layout(&config, initialize, &root)?;
+        layout(config, initialize, root)?;
         if config.format_version == 2 {
             if initialize {
-                LinuxStorageCasCoordination::preflight_new(&root)?;
+                LinuxStorageCasCoordination::preflight_new(root)?;
             } else if config
                 .inside_image_cas
                 .as_ref()
@@ -1043,7 +1145,7 @@ impl LinuxStorageOwner {
         }
         LinuxMetadataBudget::preflight_storage_only(
             &config.storage.data_dir,
-            &root,
+            root,
             image_identity,
             config.metadata_limits.into(),
             initialize,
@@ -1051,208 +1153,285 @@ impl LinuxStorageOwner {
         // Exact outside metadata ext4/kernel/profile validation above precedes
         // this read-only gate on the same acquired original root descriptor.
         LinuxStorageCasCoordination::preflight_outside_physical_capacity(
-            &root,
+            root,
             config
                 .outside_control_budget()?
                 .complete_physical_liability_bytes,
         )?;
         let process_start_ticks = process_start_ticks()?;
-        let owner = Arc::new(
-            LinuxNamespaceCapability::acquire_storage_only_private_ext4_image(
-                &config.backing_image,
-                &config.mount_root,
-                image_identity,
-            )?,
-        );
-        let prepared = (|| {
-            // Validate every inside scaffold, expectation and complete image
-            // geometry before the first outside sentinel/metadata/CAS CREATE.
-            let cas_limits = if config.format_version == 2 {
-                let limits = config.inside_cas_limits()?;
-                if initialize {
-                    LinuxStorageCas::preflight_new(&owner, limits)?;
-                }
-                Some(limits)
+        if let Some(parent) = parent {
+            custody::check_budget(parent)?;
+        }
+        Ok((
+            root_identity,
+            bootstrap_budget,
+            process_start_ticks,
+            image_identity,
+        ))
+    }
+
+    fn prepare_original_children(
+        config: &LinuxStorageOwnerConfig,
+        initialize: bool,
+        owner: &Arc<LinuxNamespaceCapability>,
+        root: &File,
+        root_identity: LinuxStorageObjectIdentity,
+        children: &mut custody::OwnerChildren,
+        parent: Option<sync_extend_platform_fs::LinuxStorageCloseBudget>,
+    ) -> Result<()> {
+        if let Some(parent) = parent {
+            custody::check_budget(parent)?;
+        }
+        // Validate every inside scaffold, expectation and complete image
+        // geometry before the first outside sentinel/metadata/CAS CREATE.
+        let cas_limits = if config.format_version == 2 {
+            let limits = config.inside_cas_limits()?;
+            if initialize {
+                LinuxStorageCas::preflight_new(owner, limits)?;
+            }
+            Some(limits)
+        } else {
+            None
+        };
+        if let Some(parent) = parent {
+            custody::check_budget(parent)?;
+        }
+        children.coordination = if config.format_version == 2 {
+            Some(if initialize {
+                LinuxStorageCasCoordination::create_new(Arc::clone(owner), root)?
             } else {
-                None
-            };
-            let coordination = if config.format_version == 2 {
-                Some(if initialize {
-                    LinuxStorageCasCoordination::create_new(Arc::clone(&owner), &root)?
-                } else {
-                    let expected = config
-                        .inside_image_cas
-                        .as_ref()
-                        .and_then(|cas| cas.expected_layout.as_ref())
-                        .ok_or(ReconcileError::Invariant(
-                            "inside CAS coordination expectation absent",
-                        ))?;
-                    LinuxStorageCasCoordination::reopen_existing(
-                        Arc::clone(&owner),
-                        &root,
-                        expected.coordination_key(),
-                    )?
-                })
-            } else {
-                None
-            };
-            let budget = if initialize {
-                LinuxMetadataBudget::prepare_new_storage_only(
-                    &owner,
-                    &config.storage.data_dir,
-                    &root,
-                    config.metadata_limits.into(),
-                )?
-            } else {
-                LinuxMetadataBudget::reopen_storage_only(
-                    &owner,
-                    &config.storage.data_dir,
-                    &root,
-                    config.metadata_limits.into(),
-                )?
-            };
-            let (inside_cas, retirement_inventory) = if config.format_version == 2 && initialize {
-                let original_coordination = coordination
-                    .as_ref()
-                    .ok_or(ReconcileError::Invariant(
-                        "inside CAS original coordination absent before realm CREATE",
-                    ))?
-                    .key()?;
-                (
-                    Some(LinuxStorageCas::create_new(
-                        Arc::clone(&owner),
-                        config.inside_cas_limits()?,
-                        |layout| {
-                            realm_fingerprint(
-                                &config,
-                                budget.persistent_owner_generation(),
-                                root_identity,
-                                original_coordination,
-                                layout,
-                            )
-                            .map(|fingerprint| binding_bytes(&fingerprint))
-                            .map_err(|error| std::io::Error::other(error.to_string()))
-                        },
-                    )?),
-                    None,
-                )
-            } else if config.format_version == 2 {
                 let expected = config
                     .inside_image_cas
                     .as_ref()
                     .and_then(|cas| cas.expected_layout.as_ref())
-                    .ok_or(ReconcileError::Invariant("inside CAS expectation absent"))?;
-                let journal = Journal::open_with_linux_storage_cas_coordination(
-                    &budget,
-                    config.storage.max_metadata_entries,
-                    coordination
-                        .as_ref()
-                        .ok_or(ReconcileError::Invariant(
-                            "original retirement catalog requires the reopened coordinator",
-                        ))?
-                        .loan()?,
-                )?;
-                let inventory =
-                    journal.unix_storage_retirement_inventory_context(expected.platform());
-                let closed = journal.close_linux_storage_cas_coordination();
-                let inventory = match (inventory, closed) {
-                    (Ok(inventory), Ok(())) => inventory,
-                    (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
-                    (Err(error), Err(closed)) => return Err(std::io::Error::other(format!(
-                        "{error}; original retirement catalog connection close also refused: {closed}"
-                    )).into()),
-                };
-                (
-                    Some(LinuxStorageCas::reopen_existing_with_retirement_prefixes(
-                        Arc::clone(&owner),
-                        cas_limits.ok_or(ReconcileError::Invariant(
-                            "original inside CAS limits absent",
-                        ))?,
-                        expected.platform(),
-                        &inventory,
-                    )?),
-                    Some(inventory),
-                )
-            } else {
-                (None, None)
-            };
-            if let Some(cas) = &inside_cas {
-                let original_coordination = coordination
+                    .ok_or(ReconcileError::Invariant(
+                        "inside CAS coordination expectation absent",
+                    ))?;
+                LinuxStorageCasCoordination::reopen_existing(
+                    Arc::clone(owner),
+                    root,
+                    expected.coordination_key(),
+                )?
+            })
+        } else {
+            None
+        };
+        if let Some(parent) = parent {
+            custody::check_budget(parent)?;
+        }
+        children.metadata = Some(if initialize {
+            LinuxMetadataBudget::prepare_new_storage_only(
+                owner,
+                &config.storage.data_dir,
+                root,
+                config.metadata_limits.into(),
+            )?
+        } else {
+            LinuxMetadataBudget::reopen_storage_only(
+                owner,
+                &config.storage.data_dir,
+                root,
+                config.metadata_limits.into(),
+            )?
+        });
+        if let Some(parent) = parent {
+            custody::check_budget(parent)?;
+        }
+        let budget = children.metadata.as_ref().expect("original metadata");
+        let coordination = &children.coordination;
+        children.inside_cas = if config.format_version == 2 && initialize {
+            let original_coordination = coordination
+                .as_ref()
+                .ok_or(ReconcileError::Invariant(
+                    "inside CAS original coordination absent before realm CREATE",
+                ))?
+                .key()?;
+            Some(LinuxStorageCas::create_new(
+                Arc::clone(owner),
+                config.inside_cas_limits()?,
+                |layout| {
+                    realm_fingerprint(
+                        config,
+                        budget.persistent_owner_generation(),
+                        root_identity,
+                        original_coordination,
+                        layout,
+                    )
+                    .map(|fingerprint| binding_bytes(&fingerprint))
+                    .map_err(|error| std::io::Error::other(error))
+                },
+            )?)
+        } else if config.format_version == 2 {
+            let expected = config
+                .inside_image_cas
+                .as_ref()
+                .and_then(|cas| cas.expected_layout.as_ref())
+                .ok_or(ReconcileError::Invariant("inside CAS expectation absent"))?;
+            let journal = Journal::open_with_linux_storage_cas_coordination(
+                budget,
+                config.storage.max_metadata_entries,
+                coordination
                     .as_ref()
                     .ok_or(ReconcileError::Invariant(
-                        "inside CAS original coordination absent after metadata reopen",
+                        "original retirement catalog requires the reopened coordinator",
                     ))?
-                    .key()?;
-                let fingerprint = realm_fingerprint(
-                    &config,
-                    budget.persistent_owner_generation(),
-                    root_identity,
-                    original_coordination,
-                    cas.observation()?.expected_layout,
-                )?;
-                cas.verify_realm_binding(binding_bytes(&fingerprint))?;
-                if config
-                    .inside_image_cas
-                    .as_ref()
-                    .and_then(|cas| cas.expected_layout.as_ref())
-                    .is_some_and(|expected| {
-                        expected.persistent_metadata_owner_generation
-                            != budget.persistent_owner_generation()
-                            || expected.realm_fingerprint != fingerprint
+                    .loan()?,
+            )?;
+            let inventory = journal.unix_storage_retirement_inventory_context(expected.platform());
+            let closed = journal.close_linux_storage_cas_coordination();
+            let inventory = match (inventory, closed) {
+                (Ok(inventory), Ok(())) => inventory,
+                (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
+                (Err(error), Err(closed)) => {
+                    return Err(ReconcileError::Terminal {
+                        first: Box::new(error.into()),
+                        later: vec![closed.into()],
                     })
-                {
-                    return Err(ReconcileError::Invariant(
-                        "actual persistent metadata generation/config/realm binding differs",
-                    ));
                 }
+            };
+            let cas = LinuxStorageCas::reopen_existing_with_retirement_prefixes(
+                Arc::clone(owner),
+                cas_limits.ok_or(ReconcileError::Invariant(
+                    "original inside CAS limits absent",
+                ))?,
+                expected.platform(),
+                &inventory,
+            )?;
+            children.inventory = Some(inventory);
+            Some(cas)
+        } else {
+            None
+        };
+        if let Some(parent) = parent {
+            custody::check_budget(parent)?;
+        }
+        if let Some(cas) = &children.inside_cas {
+            let original_coordination = coordination
+                .as_ref()
+                .ok_or(ReconcileError::Invariant(
+                    "inside CAS original coordination absent after metadata reopen",
+                ))?
+                .key()?;
+            let fingerprint = realm_fingerprint(
+                config,
+                budget.persistent_owner_generation(),
+                root_identity,
+                original_coordination,
+                cas.observation()?.expected_layout,
+            )?;
+            cas.verify_realm_binding(binding_bytes(&fingerprint))?;
+            if config
+                .inside_image_cas
+                .as_ref()
+                .and_then(|cas| cas.expected_layout.as_ref())
+                .is_some_and(|expected| {
+                    expected.persistent_metadata_owner_generation
+                        != budget.persistent_owner_generation()
+                        || expected.realm_fingerprint != fingerprint
+                })
+            {
+                return Err(ReconcileError::Invariant(
+                    "actual persistent metadata generation/config/realm binding differs",
+                ));
             }
-            Ok::<_, ReconcileError>((budget, inside_cas, coordination, retirement_inventory))
+        }
+        if let Some(parent) = parent {
+            custody::check_budget(parent)?;
+        }
+        Ok::<_, ReconcileError>(())
+    }
+
+    fn prepare_with_custody(
+        config: LinuxStorageOwnerConfig,
+        initialize: bool,
+        parent: sync_extend_platform_fs::LinuxStorageCloseBudget,
+    ) -> std::result::Result<Self, LinuxStorageOwnerFailure> {
+        use custody::{check_budget, NamespaceOriginal, OwnerOriginals};
+        let mut originals = OwnerOriginals::default();
+        let preflight = (|| {
+            check_budget(parent)?;
+            config.validate(initialize)?;
+            originals.open_root(&config.storage.data_dir, parent)?;
+            Self::preflight_original_owner(
+                &config,
+                initialize,
+                originals.root.as_ref().expect("original outside root"),
+                Some(parent),
+            )
         })();
-        let (budget, inside_cas, cas_coordination, retirement_inventory) = match prepared {
-            Ok(prepared) => prepared,
-            Err(error) => {
-                // Local original FDs have closed; no persistent prefix is
-                // erased or adopted. Normal kernel unmount still must succeed.
-                let release = Arc::try_unwrap(owner)
-                    .map_err(|_| {
-                        std::io::Error::other(
-                            "original storage namespace still has live dependents",
-                        )
-                    })
-                    .and_then(LinuxNamespaceCapability::release_unarmed_mount);
-                if let Err(release) = release {
-                    return Err(std::io::Error::other(format!(
-                        "{error}; storage metadata preparation owner release refused: {release}"
-                    ))
-                    .into());
-                }
-                return Err(error);
+        let (root_identity, bootstrap_budget, process_start_ticks, image_identity) = match preflight
+        {
+            Ok(values) => values,
+            Err(error) => return Err(LinuxStorageOwnerFailure::new(error, originals, parent)),
+        };
+        let acquired = LinuxNamespaceCapability::acquire_storage_only_private_ext4_image_retaining(
+            &config.backing_image,
+            &config.mount_root,
+            image_identity,
+            parent,
+        );
+        let owner = match acquired {
+            Ok(owner) => Arc::new(owner),
+            Err(failure) => {
+                let (error, failure) = failure.into_error_pair();
+                originals.namespace = Some(NamespaceOriginal::Acquire(failure));
+                return Err(LinuxStorageOwnerFailure::new(
+                    error.into(),
+                    originals,
+                    parent,
+                ));
             }
         };
-        let result = Self {
+        // The only extra Arc is this temporary borrow of the retained slot.
+        originals.namespace = Some(NamespaceOriginal::Live(Arc::clone(&owner)));
+        let prepared = Self::prepare_original_children(
+            &config,
+            initialize,
+            &owner,
+            originals.root.as_ref().expect("original outside root"),
             root_identity,
+            &mut originals.children,
+            Some(parent),
+        );
+        drop(owner);
+        if let Err(error) = prepared {
+            return Err(LinuxStorageOwnerFailure::new(error, originals, parent));
+        }
+        let owner = match originals.namespace.take().expect("original namespace") {
+            NamespaceOriginal::Live(owner) => owner,
+            _ => unreachable!("actual complete acquisition"),
+        };
+        let result = Self {
+            invocation_budget: Some(parent),
             config,
-            owner,
-            budget,
-            inside_cas,
-            cas_coordination,
-            root,
+            root_identity,
             process_start_ticks,
             initialize,
             bootstrap_budget,
+            owner,
+            root: originals.root.take().expect("original outside root"),
+            budget: originals
+                .children
+                .metadata
+                .take()
+                .expect("original metadata"),
+            inside_cas: originals.children.inside_cas.take(),
+            cas_coordination: originals.children.coordination.take(),
             cas_failure: Mutex::new(None),
-            retirement_inventory: Mutex::new(retirement_inventory),
+            retirement_inventory: Mutex::new(originals.children.inventory.take()),
             control_loan_issued: AtomicBool::new(false),
             control_closed: Mutex::new(None),
         };
         if let Err(error) = result.verify() {
-            if let Err(closed) = result.finish() {
-                return Err(std::io::Error::other(format!(
-                    "{error}; original storage preparation close also refused: {closed}"
-                ))
-                .into());
-            }
-            return Err(error);
+            let budget = parent;
+            return match result.finish_retaining(budget) {
+                Ok(_) => Err(LinuxStorageOwnerFailure::new(
+                    error,
+                    OwnerOriginals::default(),
+                    budget,
+                )),
+                Err(failure) => Err(failure.with_prior_error(error)),
+            };
         }
         Ok(result)
     }
@@ -1432,6 +1611,9 @@ impl LinuxStorageOwner {
     }
 
     pub fn verify(&self) -> Result<()> {
+        if let Some(parent) = self.invocation_budget {
+            custody::check_budget(parent)?;
+        }
         if let Some(failure) = self
             .cas_failure
             .lock()
@@ -1482,6 +1664,9 @@ impl LinuxStorageOwner {
             }
         }
         self.owner.verify()?;
+        if let Some(parent) = self.invocation_budget {
+            custody::check_budget(parent)?;
+        }
         Ok(())
     }
 

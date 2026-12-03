@@ -19,14 +19,14 @@ mod native_history_audit;
 mod protected_deployment;
 #[cfg(windows)]
 mod recovery;
-#[cfg(target_os = "linux")]
-mod unix_recovery;
 mod restore_preview_cli;
 mod shutdown;
 mod storage;
 mod storage_retirement_cli;
 mod transport_budget;
 mod tree_restore_selection_cli;
+#[cfg(target_os = "linux")]
+mod unix_recovery;
 mod webdav;
 mod webdav_conditions;
 mod webdav_credentials;
@@ -246,6 +246,9 @@ enum Command {
     StorageLinuxOwner {
         #[arg(long)]
         config: PathBuf,
+        /// One absolute budget shared by owner preparation, command and closure.
+        #[arg(long, default_value_t = 60_000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+        owner_timeout_ms: u64,
         #[command(subcommand)]
         action: storage_retirement_cli::LinuxOwnerAction,
     },
@@ -1488,7 +1491,12 @@ fn run() -> ExitCode {
         return ExitCode::FAILURE;
     }
     #[cfg(target_os = "linux")]
-    if let Command::StorageLinuxOwner { config, action } = &parsed.command {
+    if let Command::StorageLinuxOwner {
+        config,
+        action,
+        owner_timeout_ms,
+    } = &parsed.command
+    {
         // All original Unix inspection/admission modes run in this owner
         // lifetime, before ordinary namespace preparation, any watcher/helper
         // thread, deployment expansion or Tokio runtime.
@@ -1499,7 +1507,11 @@ fn run() -> ExitCode {
             eprintln!("syncd: storage-only owner uses only its explicit bounded configuration");
             return ExitCode::FAILURE;
         }
-        return match storage_retirement_cli::run_linux_owner_before_threads(config, action) {
+        return match storage_retirement_cli::run_linux_owner_before_threads(
+            config,
+            action,
+            *owner_timeout_ms,
+        ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
                 eprintln!("syncd: Linux storage-only owner refused: {error}");
