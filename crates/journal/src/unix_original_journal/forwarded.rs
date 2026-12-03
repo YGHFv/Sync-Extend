@@ -155,7 +155,15 @@ fn input_manifest(
     envelope
         .validate()
         .map_err(|_| JournalError::Invariant("Unix forwarded signatures"))?;
-    let page = &envelope.signed_page.page;
+    manifest_for_step(&envelope.signed_page.page, baseline, index)
+}
+
+fn manifest_for_step(
+    page: &sync_extend_transport::ForwardedOperationPage,
+    baseline: &Manifest,
+    index: usize,
+) -> Result<Manifest> {
+    crate::backup_image::inspection_deadline::check()?;
     if page.operations.is_empty()
         || page.operations.len() > 128
         || index >= page.operations.len()
@@ -292,10 +300,12 @@ fn apply_transaction(
     subtree: bool,
     mut charge: Option<&mut planner::PlannerCharge>,
 ) -> Result<(SnapshotId, ContentId)> {
+    // values verifies the complete signed envelope before this transaction.
+    let page_values = crate::forwarded_page_inbox::values(envelope)?;
     let planned = if subtree {
         subtree::plan(envelope, baseline)?.manifest
     } else {
-        input_manifest(envelope, baseline, index)?
+        manifest_for_step(&envelope.signed_page.page, baseline, index)?
     };
     if planned != *manifest {
         return Err(JournalError::Invariant(
@@ -316,7 +326,6 @@ fn apply_transaction(
         signature: signed.signature.clone(),
     };
     proof.verify()?;
-    let page_values = crate::forwarded_page_inbox::values(envelope)?;
     let root = manifest.root()?;
     let baseline_root = baseline.root()?;
     let tx = Transaction::new_unchecked(&journal.connection, TransactionBehavior::Immediate)?;
@@ -603,7 +612,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 return Ok(false);
             }
             for index in start..page.operations.len() {
-                let target=input_manifest(envelope,&current,index)?;
+                let target=manifest_for_step(page,&current,index)?;
                 apply_sql(planner,envelope,&current,&target,bounds,true,index,false,Some(&mut charge))?;
                 current=target;
             }
@@ -692,7 +701,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 let mut rows = before.clone();
                 let mut steps = Vec::with_capacity(page.operations.len() - start);
                 for index in start..page.operations.len() {
-                    let manifest = input_manifest(envelope, &current, index)?;
+                    let manifest = manifest_for_step(page, &current, index)?;
                     let (_, operation_bytes) =
                         crate::backup_image::native_history_persistence::bounded_digest(
                             &page.operations[index].operation,
@@ -817,6 +826,14 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         index: usize,
     ) -> Result<Manifest> {
         input_manifest(envelope, baseline, index)
+    }
+
+    pub fn verified_forwarded_file_manifest(
+        verified: &sync_extend_transport::VerifiedForwardedPage,
+        baseline: &Manifest,
+        index: usize,
+    ) -> Result<Manifest> {
+        manifest_for_step(verified.page(), baseline, index)
     }
     /// Both keys must come from the caller's current independent approval
     /// store. Wire identities verify signatures and never approve themselves.

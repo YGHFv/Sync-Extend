@@ -22,7 +22,11 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         &mut self,envelope:&ForwardedPageEnvelope,contents:&BTreeMap<ContentId,Vec<u8>>,
         limits:&sync_extend_core_model::limits::LocalLimits,start:usize,local_turn:u32)->Result<()> {
         self.observe_forwarded_native()?;
-        let page=&envelope.signed_page.page;
+        let signed = &envelope.signed_page;
+        let verified = signed.verify(&envelope.origin, &envelope.forwarder, &envelope.receiver,
+            &signed.page.channel_binding, signed.page.after_sequence)
+            .map_err(|_| ReconcileError::Invariant("Unix forwarded page signatures"))?;
+        let page = verified.page();
         let mut record=self.record.clone();
         let mut checkpoint = self.pending_forwarded.clone().map_or_else(
             || PendingForwardedPage::new(envelope, &self.record, local_turn),
@@ -44,7 +48,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         let mut supplied_bytes = 0u64;
         for (index, signed) in page.operations.iter().enumerate().skip(start) {
             let manifest =
-                OriginalUnixRestoredJournal::forwarded_file_manifest(envelope, &current, index)?;
+                OriginalUnixRestoredJournal::verified_forwarded_file_manifest(&verified, &current, index)?;
             let turn = self
                 .record
                 .turns
