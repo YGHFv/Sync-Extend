@@ -490,7 +490,7 @@ fn verify_sql_transition(
     }
     let mut expected = retention_records(before, scope.space, bounds)?;
     match &pair.terminal.2 {
-        MetadataReceiptOutcome::GcCustody(step) => { before.recovered_gc_custody_objects(scope.space,&step.execution.execution_id,step.observed_at_ms,bounds)?; }
+        MetadataReceiptOutcome::GcCustody(step) => { before.recovered_gc_custody_objects(scope.space,&step.execution.execution_id,step.observed_at_ms,step.phase,bounds)?; }
         MetadataReceiptOutcome::GcExecution(intent) => {
             before.recovered_gc_execution_authorization(scope.space, &intent.authorization.authorization_id, intent.admitted_at_ms, bounds)?;
         }

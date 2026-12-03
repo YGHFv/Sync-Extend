@@ -221,12 +221,27 @@ impl Journal {
         if before.intent != step.execution || step.quarantine.execution_id != *id || step.quarantine.format_version != FORMAT_VERSION {
             return Err(JournalError::Invariant("recovered custody execution binding"));
         }
-        self.recheck_gc_execution_authority(space, id, max, || Ok::<_,JournalError>(step.observed_at_ms))?;
         use crate::RecoveredGcCustodyPhase as Phase;
-        if step.disposal.is_some() != matches!(step.phase,Phase::PrepareDisposal|Phase::Dispose) {
+        if step.phase.is_restoration() {
+            self.audit_gc_owners(space,max)?;
+            self.gc_observe_clock(step.observed_at_ms,max)?;
+        } else {self.recheck_gc_execution_authority(space, id, max, || Ok::<_,JournalError>(step.observed_at_ms))?;}
+        if !step.phase.is_restoration() && step.disposal.is_some() != matches!(step.phase,Phase::PrepareDisposal|Phase::Dispose) {
             return Err(JournalError::Invariant("recovered disposition receipt family"));
         }
         match step.phase {
+            Phase::PrepareRestore|Phase::Restore => {
+                let q=self.gc_quarantines(space,max)?.into_iter().find(|q|q.intent.execution_id==*id).ok_or(JournalError::Invariant("recovered restoration quarantine missing"))?;
+                let disposal=self.gc_disposals(space,max)?.into_iter().find(|d|d.intent.execution_id==*id);
+                if !before.content_fenced || q.intent!=step.quarantine || disposal.map(|d|d.intent)!=step.disposal {return Err(JournalError::Invariant("recovered restoration binding differs"));}
+                let (prior,next)=if step.phase==Phase::PrepareRestore {(GcQuarantineState::Quarantined,GcQuarantineState::RestorePending)}else{(GcQuarantineState::RestorePending,GcQuarantineState::Restored)};
+                if q.state!=prior || tx.execute("UPDATE gc_quarantines SET state=?1 WHERE execution_id=?2 AND state=?3",params![next.as_str(),id.as_str(),prior.as_str()])?!=1 {return Err(JournalError::Invariant("recovered restoration phase differs"));}
+                if step.phase==Phase::Restore {
+                    tx.execute("INSERT INTO gc_execution_aborts SELECT ?1,observed_at_ms FROM gc_clock WHERE singleton=1",[id.as_str()])?;
+                    tx.execute("INSERT INTO gc_disposal_restorations SELECT d.execution_id,c.observed_at_ms FROM gc_disposals d JOIN gc_clock c ON c.singleton=1 WHERE d.execution_id=?1",[id.as_str()])?;
+                }
+                self.gc_disposals(space,max)?;
+            }
             crate::RecoveredGcCustodyPhase::Prepare => {
                 if step.quarantine.prepared_at_watermark_ms != step.observed_at_ms { return Err(JournalError::Invariant("recovered quarantine preparation clock")); }
                 self.insert_gc_quarantine(&tx, &step.quarantine, max)?;

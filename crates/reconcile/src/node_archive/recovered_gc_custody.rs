@@ -100,7 +100,7 @@ pub(super) fn select(
 )> {
     require_exclusive_cas(read)?;
     let (e, prior, disposal) =
-        image.recovered_gc_custody_objects(space, id, crate::now_ms()?, bounds)?;
+        image.recovered_gc_custody_objects(space, id, crate::now_ms()?, phase, bounds)?;
     let mark = &e.authorization.mark;
     if mark.content_id != *content
         || !(1..=4 * 1024 * 1024).contains(&max_bytes)
@@ -123,16 +123,24 @@ pub(super) fn select(
             namespace(&read.read, &paths(&read.read.data, &q.intent).1)?;
             original_at(read, &e, &source)?;
         }
-        (Phase::PrepareDisposal | Phase::Dispose, Some(q))
-            if q.state == GcQuarantineState::Quarantined
-                && match phase {
-                    Phase::PrepareDisposal => disposal.is_none(),
-                    Phase::Dispose => disposal.as_ref().is_some_and(|d| {
-                        d.state == sync_extend_journal::GcDisposalState::DeletePending
-                            && d.intent.quarantine == q.intent
-                    }),
-                    _ => false,
-                } =>
+        (
+            Phase::PrepareDisposal | Phase::Dispose | Phase::PrepareRestore | Phase::Restore,
+            Some(q),
+        ) if q.state
+            == (if phase == Phase::Restore {
+                GcQuarantineState::RestorePending
+            } else {
+                GcQuarantineState::Quarantined
+            })
+            && match phase {
+                Phase::PrepareRestore | Phase::Restore => true,
+                Phase::PrepareDisposal => disposal.is_none(),
+                Phase::Dispose => disposal.as_ref().is_some_and(|d| {
+                    d.state == sync_extend_journal::GcDisposalState::DeletePending
+                        && d.intent.quarantine == q.intent
+                }),
+                _ => false,
+            } =>
         {
             owner_at(read, &q.intent)?;
             namespace(&read.read, &source)?;
@@ -159,11 +167,11 @@ pub(super) fn verify_terminal(
     );
     let target = paths(&read.read.data, &step.quarantine).1;
     match step.phase {
-        Phase::Prepare => {
+        Phase::Prepare | Phase::Restore => {
             namespace(&read.read, &target)?;
             original_at(read, &step.execution, &source)
         }
-        Phase::Quarantine | Phase::PrepareDisposal => {
+        Phase::Quarantine | Phase::PrepareDisposal | Phase::PrepareRestore => {
             namespace(&read.read, &source)?;
             original_at(read, &step.execution, &target)
         }
@@ -245,7 +253,7 @@ pub(super) fn verify_inventory_transition(
                 return Err(error());
             }
         }
-        Phase::PrepareDisposal => {
+        Phase::PrepareRestore | Phase::PrepareDisposal => {
             if current.contains_key(source.as_str())
                 || !current
                     .get(target.as_str())
@@ -259,6 +267,18 @@ pub(super) fn verify_inventory_transition(
             if !original(old, tmp_dir)
                 || current.contains_key(source.as_str())
                 || current.contains_key(target.as_str())
+            {
+                return Err(error());
+            }
+        }
+        Phase::Restore => {
+            let old = previous.remove(target.as_str()).ok_or_else(error)?;
+            let restored = current.remove(source.as_str()).ok_or_else(error)?;
+            if previous.contains_key(source.as_str())
+                || current.contains_key(target.as_str())
+                || !original(old, tmp_dir)
+                || !original(restored, shard_dir)
+                || restored.key != old.key
             {
                 return Err(error());
             }
@@ -315,8 +335,10 @@ pub(super) fn apply(
     read: &mut ReacquiredClosedNodeLockedReadScope,
     step: &RecoveredGcCustody,
 ) -> Result<()> {
-    if step.phase == Phase::Quarantine {
-        if crate::now_ms()? >= step.execution.authorization.expires_at_ms {
+    if matches!(step.phase, Phase::Quarantine | Phase::Restore) {
+        if step.phase == Phase::Quarantine
+            && crate::now_ms()? >= step.execution.authorization.expires_at_ms
+        {
             return Err(ReconcileError::Invariant(
                 "GC custody authority expired before rename",
             ));
@@ -326,6 +348,11 @@ pub(super) fn apply(
             &step.execution.authorization.mark.content_id,
         );
         let target = paths(&read.read.data, &step.quarantine).1;
+        let (source, target) = if step.phase == Phase::Restore {
+            (target, source)
+        } else {
+            (source, target)
+        };
         namespace(&read.read, &target)?;
         original_at(read, &step.execution, &source)?;
         owner_at(read, &step.quarantine)?;
@@ -349,14 +376,23 @@ pub(super) fn apply(
                 "GC custody original mutation handle absent",
             ));
         };
-        let name = format!("gc-{}.object", step.quarantine.plan_id);
+        let name = target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or(ReconcileError::Invariant("GC destination name missing"))?
+            .to_string();
         original.rename_no_replace_to_parent(&held.file, &name)?;
         file.path = target.clone();
         read.read
             .expected_membership
             .get_mut(source.parent().unwrap())
             .ok_or(ReconcileError::Invariant("GC original parent absent"))?
-            .remove(step.execution.authorization.mark.content_id.as_str());
+            .remove(
+                source
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .ok_or(ReconcileError::Invariant("GC source name missing"))?,
+            );
         read.read
             .expected_membership
             .get_mut(parent)

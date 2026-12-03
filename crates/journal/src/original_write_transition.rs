@@ -988,8 +988,10 @@ fn metadata_history_diff(
         "gc_quarantines",
         "gc_disposals",
         "gc_execution_deletions",
+        "gc_execution_aborts",
+        "gc_disposal_restorations",
     ] {
-        if matches!(table, "gc_authorizations" | "gc_executions" | "gc_quarantines" | "gc_disposals" | "gc_execution_deletions") && !gc_authorization { continue; }
+        if matches!(table, "gc_authorizations" | "gc_executions" | "gc_quarantines" | "gc_disposals" | "gc_execution_deletions" | "gc_execution_aborts" | "gc_disposal_restorations") && !gc_authorization { continue; }
         for (key, row) in new.iter().filter(|(k, _)| k.0 == table) {
             if old.get(key).is_some_and(|old| *old == *row) {
                 continue;
@@ -1077,7 +1079,7 @@ fn metadata_history_diff(
         }
     }
     for (key, row) in &new {
-        if !allowed(&key.0) && !(gc_authorization && matches!(key.0.as_str(), "gc_authorizations" | "gc_executions" | "gc_quarantines" | "gc_disposals" | "gc_execution_deletions")) && old.get(key) != Some(row) {
+        if !allowed(&key.0) && !(gc_authorization && matches!(key.0.as_str(), "gc_authorizations" | "gc_executions" | "gc_quarantines" | "gc_disposals" | "gc_execution_deletions" | "gc_execution_aborts" | "gc_disposal_restorations")) && old.get(key) != Some(row) {
             return Err(JournalError::Invariant(
                 "original history changes another owner family",
             ));
@@ -1441,7 +1443,7 @@ fn recovered_gc_rows(
     space: &SpaceId,
     bounds: NodeInspectionBounds,
 ) -> Result<(OriginalSqliteRows, Vec<OriginalSqliteRows>)> {
-    const TABLES: [&str; 9] = [
+    const TABLES: [&str; 11] = [
         "gc_clock",
         "gc_marks",
         "gc_cancellations",
@@ -1451,6 +1453,8 @@ fn recovered_gc_rows(
         "gc_quarantines",
         "gc_disposals",
         "gc_execution_deletions",
+        "gc_execution_aborts",
+        "gc_disposal_restorations",
     ];
     image.with_audited_readonly(space, bounds, |connection| {
         let mut aggregate = ExpectedAggregate { rows: 0, bytes: 0 };
@@ -1458,7 +1462,7 @@ fn recovered_gc_rows(
             &mut connection.prepare(
                 "SELECT type,name,tbl_name,sql FROM main.sqlite_schema
                  WHERE type='table' AND name IN
-                 ('gc_clock','gc_marks','gc_cancellations','gc_invalidations','gc_authorizations','gc_executions','gc_quarantines','gc_disposals','gc_execution_deletions')
+                 ('gc_clock','gc_marks','gc_cancellations','gc_invalidations','gc_authorizations','gc_executions','gc_quarantines','gc_disposals','gc_execution_deletions','gc_execution_aborts','gc_disposal_restorations')
                  ORDER BY type,name",
             )?,
             bounds,
@@ -1495,7 +1499,10 @@ fn recovered_gc_rows(
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum RecoveredGcCustodyPhase { Prepare, Quarantine, PrepareDisposal, Dispose }
+pub enum RecoveredGcCustodyPhase { Prepare, Quarantine, PrepareDisposal, Dispose, PrepareRestore, Restore }
+impl RecoveredGcCustodyPhase {
+    pub fn is_restoration(self)->bool {matches!(self,Self::PrepareRestore|Self::Restore)}
+}
 
 #[derive(Clone,Debug,PartialEq,Eq,serde::Serialize,serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1797,7 +1804,7 @@ impl JournalBackupImage {
 
     pub fn plan_recovered_gc_custody(&self, lease: sync_extend_platform_fs::FreshNativeRetentionLease, step: &RecoveredGcCustody, bounds: NodeInspectionBounds) -> Result<RecoveredRetentionPlan> {
         use sync_extend_platform_fs::FreshMetadataMode as Mode;
-        let mode = match step.phase { RecoveredGcCustodyPhase::Prepare => Mode::GcPrepare, RecoveredGcCustodyPhase::Quarantine => Mode::GcQuarantine, RecoveredGcCustodyPhase::PrepareDisposal => Mode::GcPrepareDisposal, RecoveredGcCustodyPhase::Dispose => Mode::GcDispose };
+        let mode = match step.phase { RecoveredGcCustodyPhase::Prepare => Mode::GcPrepare, RecoveredGcCustodyPhase::Quarantine => Mode::GcQuarantine, RecoveredGcCustodyPhase::PrepareDisposal => Mode::GcPrepareDisposal, RecoveredGcCustodyPhase::Dispose => Mode::GcDispose,RecoveredGcCustodyPhase::PrepareRestore=>Mode::GcQuarantine,RecoveredGcCustodyPhase::Restore=>Mode::GcRestore };
         self.plan_recovered_metadata(&step.execution.authorization.mark.space_id, bounds, lease, mode, |planner| {
             planner.plan_recovered_custody_step(step, bounds.max_entries)?;
             Ok(RecoveredMetadataOutcome::GcCustody(step.clone()))

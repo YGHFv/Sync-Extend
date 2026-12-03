@@ -148,6 +148,10 @@ pub enum Action {
     PrepareGcDisposal(GcCustodyRequest),
     /// Dispose the original quarantined NTFS file and close its successor.
     DisposeGcExecution(GcCustodyRequest),
+    /// Bind restoration of the exact quarantined object, including after expiry.
+    PrepareGcRestore(GcCustodyRequest),
+    /// Restore the bound NTFS original and finish the execution fence.
+    RestoreGcExecution(GcCustodyRequest),
     /// Map an explicitly captured config to new absolute roots; no install.
     MapConfig {
         #[arg(long)]
@@ -687,7 +691,7 @@ fn run_on_archive(descriptor: Descriptor, framed: FramedNodeArchive, action: Act
     let archive = verify_archive(framed, &descriptor)?;
     let replace_action = matches!(&action, Action::Replace { .. });
     use sync_extend_journal::RecoveredGcCustodyPhase as Phase;
-    let quarantine_phase = match &action {Action::PrepareGcQuarantine(_)=>Phase::Prepare, Action::PrepareGcDisposal(_)=>Phase::PrepareDisposal,Action::DisposeGcExecution(_)=>Phase::Dispose,_=>Phase::Quarantine};
+    let quarantine_phase = match &action {Action::PrepareGcQuarantine(_)=>Phase::Prepare, Action::PrepareGcDisposal(_)=>Phase::PrepareDisposal,Action::DisposeGcExecution(_)=>Phase::Dispose,Action::PrepareGcRestore(_)=>Phase::PrepareRestore,Action::RestoreGcExecution(_)=>Phase::Restore,_=>Phase::Quarantine};
     match action {
         Action::Capture {
             source_data,
@@ -1186,7 +1190,7 @@ fn run_on_archive(descriptor: Descriptor, framed: FramedNodeArchive, action: Act
             print(&serde_json::json!({"gc_execution": execution, "closed_history_chain": closed_history_chain,
                 "next_descriptor": next, "physical_disposal_executed": false}))?;
         }
-        Action::PrepareGcQuarantine(request) | Action::QuarantineGcExecution(request) | Action::PrepareGcDisposal(request) | Action::DisposeGcExecution(request) => {
+        Action::PrepareGcQuarantine(request) | Action::QuarantineGcExecution(request) | Action::PrepareGcDisposal(request) | Action::DisposeGcExecution(request) | Action::PrepareGcRestore(request) | Action::RestoreGcExecution(request) => {
             let GcCustodyRequest{execution,content,max_object_bytes}=request;
             let mut local=archive.open_recovered_history_operation(&descriptor.worktree,&descriptor.data,&descriptor.original_frames,&descriptor.restore_ledger,&descriptor.history_chain,descriptor.inspection(),descriptor.ledger(),RecoveredHistoryOperation::GcCustody{execution:&execution,content:&content,max_object_bytes,phase:quarantine_phase})?;
             let step=local.transition_history_gc_custody(&execution,&content,max_object_bytes,quarantine_phase)?;
