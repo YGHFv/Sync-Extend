@@ -77,7 +77,11 @@ fn visit(original: libc::c_int, mut visit: impl FnMut(&[u8]) -> io::Result<()>) 
             // SAFETY: this thread owns stream and its errno. Clearing errno
             // distinguishes a complete directory from a failed readdir.
             unsafe {
-                *libc::__errno_location() = 0;
+                #[cfg(target_os = "linux")]
+                let errno = libc::__errno_location();
+                #[cfg(target_os = "android")]
+                let errno = libc::__errno();
+                *errno = 0;
             }
             // SAFETY: stream remains open and is never shared or concurrently read.
             let entry = unsafe { libc::readdir(stream) };

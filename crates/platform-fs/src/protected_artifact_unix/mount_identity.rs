@@ -15,9 +15,16 @@ fn observe(descriptor: RawFd, component: &std::ffi::CStr, flags: i32) -> io::Res
     let mut observed = MaybeUninit::<libc::statx>::uninit();
     // SAFETY: descriptor is borrowed from an owned live FD. AT_EMPTY_PATH binds
     // the query to that FD; statx initializes the supplied structure on success.
-    if unsafe { libc::statx(descriptor, component.as_ptr(), flags,
-        libc::STATX_MNT_ID, observed.as_mut_ptr()) } != 0
-    {
+    let result = unsafe {
+        // Android API 26 does not export a libc statx wrapper.
+        #[cfg(target_os = "android")]
+        { libc::syscall(libc::SYS_statx, descriptor, component.as_ptr(), flags,
+            libc::STATX_MNT_ID, observed.as_mut_ptr()) }
+        #[cfg(target_os = "linux")]
+        { libc::statx(descriptor, component.as_ptr(), flags,
+            libc::STATX_MNT_ID, observed.as_mut_ptr()) }
+    };
+    if result != 0 {
         return Err(io::Error::last_os_error());
     }
     // SAFETY: the successful statx call initialized the complete output.
