@@ -13,6 +13,8 @@ use sync_extend_journal::{JournalBackupImage, NativeHistoryPreparedProjectionEvi
 pub struct UnixNodeRestoreBounds {
     pub maximum_creations: usize,
     pub maximum_file_bytes: u64,
+    /// Aggregate allocation bound, including the full admitted main database
+    /// capacity and all three sidecar capacities, rather than current lengths.
     pub maximum_total_bytes: u64,
     pub maximum_journal_bytes: usize,
     pub journal_sidecar_bytes: u64,
@@ -35,6 +37,22 @@ impl UnixNodeRestoreBounds {
             ));
         }
         Ok(())
+    }
+
+    // Generation records describe database identities separately from their
+    // sized objects. Reserve these capacities once in every aggregate plan;
+    // neither current file lengths nor record membership can replace them.
+    pub(super) fn database_reserved_bytes(self) -> Result<u64> {
+        u64::try_from(self.maximum_journal_bytes)
+            .ok()
+            .and_then(|main| {
+                self.journal_sidecar_bytes
+                    .checked_mul(3)
+                    .and_then(|sidecars| main.checked_add(sidecars))
+            })
+            .ok_or(ReconcileError::ResourceLimit(
+                "Unix database reserved capacity sum",
+            ))
     }
 }
 
@@ -221,7 +239,7 @@ impl VerifiedNodeStateArchive {
         let mut files = BTreeMap::new();
         // The live original database may grow after entering WAL mode. Reserve
         // its entire admitted creator capacity alongside all sidecar bounds.
-        let mut total = bounds.maximum_journal_bytes as u64;
+        let mut total = bounds.database_reserved_bytes()?;
         for role in self.archive.roles() {
             check_execution(execution_deadline)?;
             let slot = match role {
@@ -319,13 +337,7 @@ impl VerifiedNodeStateArchive {
         );
         // Account all actual fixed creators and the intent bytes before effects.
         total = total
-            .checked_add(
-                bounds
-                    .journal_sidecar_bytes
-                    .checked_mul(3)
-                    .ok_or(ReconcileError::ResourceLimit("Unix sidecar sum"))?,
-            )
-            .and_then(|bytes| bytes.checked_add(65_536))
+            .checked_add(65_536)
             .ok_or(ReconcileError::ResourceLimit("Unix restore allocated sum"))?;
         if total > bounds.maximum_total_bytes
             || files

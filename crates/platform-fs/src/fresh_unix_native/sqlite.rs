@@ -237,9 +237,12 @@ impl OriginalUnixSqliteSessionLoan<'_, '_> {
         self.verify()?;
         let checked = (|| {
             let extents = self.file_extents()?;
-            for ((current, maximum), needed) in extents.into_iter().zip(required) {
+            for (slot, ((current, maximum), needed)) in extents.into_iter().zip(required).enumerate() {
                 if current > needed || needed > maximum {
-                    return Err(refuse("held original SQLite physical extent capacity exceeded"));
+                    let name = ["main", "WAL", "rollback", "SHM"][slot];
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, format!(
+                        "held original SQLite physical extent capacity exceeded: slot={name} current={current} needed={needed} admitted={maximum}",
+                    )));
                 }
             }
             Ok(())

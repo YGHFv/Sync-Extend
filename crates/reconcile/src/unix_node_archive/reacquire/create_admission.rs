@@ -62,11 +62,20 @@ pub(super) fn require_next_close_budget(
         ))?;
     next.predecessor = Some(record_digest.clone());
     next.objects.push(prior);
+    // Record.database contains keys, not sized objects. Its main and three
+    // sidecars remain live alongside all members and the future close file.
+    // Charge their complete admitted capacities once, even when empty now.
+    let database = bounds.database_reserved_bytes()?;
+    if database > bounds.maximum_total_bytes.min(budget::MAX_HELD_BYTES) {
+        return Err(ReconcileError::ResourceLimit(
+            "configured Unix generation database byte budget",
+        ));
+    }
     let held = next
         .objects
         .iter()
         .chain(additional)
-        .try_fold(0u64, |sum, object| {
+        .try_fold(database, |sum, object| {
             sum.checked_add(object.bytes)
                 .filter(|bytes| *bytes <= bounds.maximum_total_bytes.min(budget::MAX_HELD_BYTES))
                 .ok_or(ReconcileError::ResourceLimit(
