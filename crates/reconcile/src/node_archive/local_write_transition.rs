@@ -1083,6 +1083,28 @@ impl OriginalRestoredLocalSpace<'_> {
 }
 
 impl OriginalNodeWriteSession<'_> {
+    /// Observe the complete logical Journal rows in one bounded read snapshot,
+    /// using the retained backend's existing inspection budget. Original session
+    /// resources and captured Journal identities are verified before and after.
+    /// This is not physical WAL/main byte stability, proof that no temporary
+    /// writes occurred, Closed evidence, or mutation authority.
+    pub fn original_complete_rows_digest(&self) -> Result<ContentId> {
+        self.verify()?;
+        if self.original.actual_native_keys()? != self.native_keys {
+            return Err(ReconcileError::Invariant(
+                "original logical rows Journal native keys changed",
+            ));
+        }
+        let digest = self.original.actual_complete_rows_digest()?;
+        self.verify()?;
+        if self.original.actual_native_keys()? != self.native_keys {
+            return Err(ReconcileError::Invariant(
+                "original logical rows Journal native keys changed",
+            ));
+        }
+        Ok(digest)
+    }
+
     pub fn original_current_manifest(&self) -> Result<sync_extend_core_model::Manifest> {
         self.verify()?;
         self.original
