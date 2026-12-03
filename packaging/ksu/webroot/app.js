@@ -1067,7 +1067,7 @@ function exportRow(item) {
     throw new Error("Invalid export response");
   }
   const address = new URL(item.url);
-  if (address.protocol !== "http:" || address.username || address.password || address.search ||
+  if (!(["http:", "https:"].includes(address.protocol)) || address.username || address.password || address.search ||
       address.hash || !/^(127(?:\.\d{1,3}){3}|\[::1\])$/.test(address.hostname) ||
       address.pathname !== `/${item.name}/`) {
     throw new Error("Invalid export address");
