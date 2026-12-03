@@ -209,7 +209,7 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
          FROM main.sqlite_schema s LEFT JOIN dbstat('main') d ON d.name=s.name
          WHERE s.type IN ('table','index') AND s.rootpage>0 AND s.tbl_name IN
          ('operations','snapshots','snapshot_objects','current_manifests','receive_cursors','gc_invalidations',
-          'original_operation_provenance','forwarded_page_inbox','rename_observations','deletion_retention_clock','deletion_retention_observations','local_state')
+          'original_operation_provenance','forwarded_page_inbox','rename_observations','deletion_retention_clock','deletion_retention_observations','local_state','snapshot_prunings','native_history_hold_retirements','unix_original_maintenance_steps','unix_original_cas_disposals')
          GROUP BY s.tbl_name,s.name ORDER BY s.tbl_name,s.name"
     )?;
     let mut rows = query.query([])?;
@@ -252,6 +252,7 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
     // every other listed table has its one actual PK autoindex.
     if add(seen_pages, free)? > pages || changes.iter().any(|change| change.trees != match change.table {
         "operations" | "snapshot_objects" | "original_operation_provenance" => 3,
+        "unix_original_maintenance_steps" => 1,
         _ => 2,
     }) {
         return Err(JournalError::Invariant("actual physical mutable table or index inventory differs"));
@@ -289,6 +290,52 @@ impl OriginalUnixRestoredJournal<'_> {
         Ok(())
     }
 
+    pub(super) fn require_maintenance_physical(&mut self, inserted:&[JournalStoredRow])->Result<()> {
+        let mut changes=[Mutation::new("native_history_hold_retirements",0,MutationKind::Insert),
+            Mutation::new("unix_original_maintenance_steps",0,MutationKind::Insert),Mutation::new("unix_original_cas_disposals",0,MutationKind::Insert)];
+        for row in inserted { let change=changes.iter_mut().find(|change|change.table==row.table())
+            .ok_or(JournalError::Invariant("maintenance physical unexpected table"))?;
+            change.events=add(change.events,1)?;change.record=change.record.max(record_bytes(row)?); }
+        self.require_physical_mutations(changes)
+    }
+
+    pub(super) fn require_snapshot_pruning_physical(
+        &mut self, intent: &crate::SnapshotPruning, minimum_days: u32,
+    ) -> Result<()> {
+        let encoded = serde_json::to_vec(intent)?;
+        if encoded.len() > crate::MAX_OPERATION_BYTES {
+            return Err(JournalError::Invariant("native snapshot pruning receipt encoding bound"));
+        }
+        let mut receipt = Mutation::new("snapshot_prunings", 1, MutationKind::Insert);
+        // Six actual columns, plus the conservative row/index header allowance.
+        receipt.record = add(9 + 6 * 9 + 64 + 32 + 64 + 64 + 8 + 17, count(encoded.len())?)?;
+        let mut objects = Mutation::new("snapshot_objects", 0, MutationKind::Delete);
+        for row in self.expected.iter().filter(|row| row.table() == "snapshot_objects"
+            && row.primary_key().first().map(String::as_str) == Some(intent.snapshot_id.as_str())) {
+            objects.events = add(objects.events, 1)?;
+            objects.record = objects.record.max(record_bytes(row)?);
+        }
+        // The live policy may require a clock even when the caller's minimum is zero.
+        let clock_possible = minimum_days != 0 || self.expected.iter().any(|row| row.table() == "deletion_retention_policies");
+        let mut clock = Mutation::new("deletion_retention_clock", u64::from(clock_possible),
+            if clock_possible { MutationKind::Upsert } else { MutationKind::ReadOnly });
+        // Derive the finite widest clock record from the existing registered
+        // schema, rather than increasing any native file or metadata limit.
+        let table = crate::deletion_retention::schema::TABLES.iter()
+            .find(|table| table.name == "deletion_retention_clock")
+            .ok_or(JournalError::Invariant("registered pruning clock table absent"))?;
+        clock.record = 9 + 17;
+        for column in table.columns {
+            use crate::storage_inventory::reader::ColumnKind;
+            let bytes = match column.kind {
+                ColumnKind::Integer => 8,
+                ColumnKind::Text(bytes) => count(bytes)?,
+                ColumnKind::Utf8 { max, .. } | ColumnKind::Blob { max, .. } => count(max)?,
+            };
+            clock.record = add(clock.record, add(9, bytes)?)?;
+        }
+        self.require_physical_mutations([receipt, objects, clock])
+    }
     pub(super) fn require_local_physical(&mut self, manifest: &Manifest, operations: &[Operation],
         predicted: &[JournalStoredRow]) -> Result<()> {
         check()?;

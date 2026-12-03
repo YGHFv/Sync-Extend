@@ -90,6 +90,10 @@ pub(super) struct RestoreResult {
     retention_id: Option<sync_extend_core_model::EntryId>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mapping_digest: Option<ContentId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retired_snapshot: Option<sync_extend_core_model::SnapshotId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retirement_digest: Option<ContentId>,
     format_version: u32,
     request_digest: ContentId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -426,9 +430,11 @@ fn runtime_failure(
     }
 }
 
+#[derive(Clone, Copy)]
 pub(super) enum Retention<'a> {
     Retain,
     Release(&'a sync_extend_core_model::EntryId, &'a ContentId),
+    Retire(&'a sync_extend_core_model::SnapshotId, u32),
 }
 pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>, retention: Option<Retention<'_>>) -> Result<RestoreResult> {
     normal_absolute(path)?;
@@ -598,9 +604,15 @@ pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>, retention:
             })
         };
         let mut retention_result = None;
+        let mut retired_snapshot = None;
+        let mut retirement_digest = None;
         let closed = if let Some(prior) = previous {
-            let mut resumed = archive
-                .reacquire_unix_generation_until(
+            let resumed = if let Some(Retention::Retire(snapshot, minimum_days)) = retention {
+                archive.reacquire_unix_retirement_until(owner, &request.new_data, &request.new_worktree, prior.generation,
+                    &prior.generation_record_digest, inspection, restore_bounds, deadline,
+                    &sync_extend_journal::UnixRetirementRequest { request_digest: request_digest.clone(), snapshot: snapshot.clone(), minimum_days })
+            } else {
+                archive.reacquire_unix_generation_until(
                     owner,
                     &request.new_data,
                     &request.new_worktree,
@@ -610,12 +622,19 @@ pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>, retention:
                     restore_bounds,
                     deadline,
                 )
-                .map_err(|failure| resume_failure(failure, None, &mut inputs))?;
+            };
+            let mut resumed = resumed.map_err(|failure| resume_failure(failure, None, &mut inputs))?;
             let operation = check_inputs(&inputs).and_then(|()| {
                 retention_result = match retention {
                     None => return Ok(()),
                     Some(Retention::Retain) => Some(resumed.retain_history_members()?),
                     Some(Retention::Release(id, digest)) => Some(resumed.release_history_members(id, digest)?),
+                    Some(Retention::Retire(snapshot, minimum_days)) => {
+                        resumed.verify_retirement_target(snapshot, minimum_days)?;
+                        Some(resumed.retain_retirement_members(sync_extend_journal::UnixRetirementRequest {
+                            request_digest: request_digest.clone(), snapshot: snapshot.clone(), minimum_days,
+                        })?)
+                    }
                 };
                 check_inputs(&inputs)
             });
@@ -631,11 +650,30 @@ pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>, retention:
                     Err(failure) => Err(resume_failure(failure, Some(first), &mut inputs)),
                 };
             }
-            Closed::Resumed(
-                resumed
-                    .close_next_generation()
-                    .map_err(|failure| resume_failure(failure, None, &mut inputs))?,
-            )
+            let successor = if let Some(Retention::Retire(snapshot, minimum_days)) = retention {
+                macro_rules! drain {
+                    ($result:expr) => {
+                        $result.map_err(|failure| {
+                            let mut failure = failure.close_remaining();
+                            let descriptors = failure.actual_closed_descriptors();
+                            let retained = failure.has_retained_originals();
+                            let mut close = failure.take_close_failure();
+                            runtime_failure(descriptors, retained, &mut failure.error, &mut close, None, &mut inputs)
+                        })?
+                    };
+                }
+                let transferred = drain!(resumed.release_history_members_for_retirement());
+                let pruned = drain!(transferred.prune_snapshot(snapshot, minimum_days));
+                let prepared = drain!(pruned.prepare_exact_source_hold_retirement());
+                let retired = drain!(prepared.retire_exact_source_hold());
+                retirement_digest = Some(retired.retired().retirement_digest().clone());
+                retired_snapshot = Some(snapshot.clone());
+                let collected = drain!(retired.collect_unprotected_original_cas());
+                collected.close_next_generation()
+            } else {
+                resumed.close_next_generation()
+            };
+            Closed::Resumed(successor.map_err(|failure| resume_failure(failure, None, &mut inputs))?)
         } else {
             let restored = plan
                 .ok_or("initial restore plan absent")?
@@ -669,6 +707,8 @@ pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>, retention:
             Ok(RestoreResult {
                 retention_id: retention_result.as_ref().map(|(id, _)| id.clone()),
                 mapping_digest: retention_result.map(|(_, digest)| digest),
+                retired_snapshot,
+                retirement_digest,
                 format_version: 1,
                 request_digest,
                 previous_generation_record_digest: previous

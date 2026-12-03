@@ -130,6 +130,132 @@ pub(crate) fn validate_pruned_snapshot(
     Ok(())
 }
 
+/// Read-only complete protection gate. The caller must hold the same live
+/// connection's IMMEDIATE transaction. Returning an observation issues no
+/// pruning, retirement or GC authority and writes no clock or owner row.
+pub(crate) fn require_pruning_protections(
+    journal: &Journal, intent: &SnapshotPruning, minimum_days: u32, max_rows: usize,
+    after_exact_pruning: bool,
+) -> Result<Option<crate::deletion_retention::ClockRecord>> {
+    if journal.connection.is_autocommit() {
+        return Err(JournalError::Invariant("snapshot protection requires the actual transaction"));
+    }
+    let tx = &journal.connection;
+    let view = journal.read_view();
+    let mut snapshots = view.retained_snapshots(&intent.space_id)?;
+    if after_exact_pruning {
+        if pruning(tx, &intent.space_id, &intent.snapshot_id)?.as_ref() != Some(intent)
+            || snapshots.iter().any(|snapshot| snapshot.snapshot_id == intent.snapshot_id)
+        {
+            return Err(JournalError::Invariant("exact already-pruned protection target differs"));
+        }
+        // Reconstruct only this actual terminal's just-pruned target for the
+        // unchanged complete policy/causal/current+three gate below. Its
+        // immutable manifest and empty current pin rows are audited together.
+        snapshots.push(audit_snapshot(tx, &intent.space_id, &intent.snapshot_id)?);
+    }
+    let current = view
+        .current(&intent.space_id)?
+        .ok_or(JournalError::Invariant("missing current snapshot"))?;
+    if current.root()? != intent.baseline_root {
+        return Err(JournalError::Invariant("snapshot pruning baseline changed"));
+    }
+    let (policy, _) = crate::deletion_retention::effective_policy(
+        &tx,
+        &intent.space_id,
+        sync_extend_core_model::config::HistoryPolicy {
+            deleted_min_retention_days: minimum_days,
+            ..Default::default()
+        },
+        max_rows,
+    )?;
+    // Real local clock sampled inside this owned write transaction. The
+    // caller's audit timestamp cannot age a sender-controlled Delete.
+    let now = crate::deletion_retention::local_now_ms().unwrap_or(0);
+    let protections = crate::deletion_retention::protections(
+        &tx,
+        &intent.space_id,
+        &snapshots,
+        policy.deleted_min_retention_days,
+        now,
+        max_rows,
+    )?;
+    if protections
+        .get(&intent.snapshot_id)
+        .is_some_and(|reasons| !reasons.is_empty())
+    {
+        return Err(JournalError::Invariant(
+            "snapshot protected by local deletion retention",
+        ));
+    }
+    let retention_clock =
+        journal.pruning_retention_clock(&intent.space_id, policy.deleted_min_retention_days, now)?;
+    let target = snapshots
+        .iter()
+        .find(|s| s.snapshot_id == intent.snapshot_id)
+        .ok_or(JournalError::Invariant("pruning target not retained"))?;
+    if target.locked || target.state != "materialized" {
+        return Err(JournalError::Invariant("snapshot pruning target protected"));
+    }
+    // The complete prewrite capacity audit validates every durable owner.
+    validate_pruned_snapshot(
+        &tx,
+        &intent.space_id,
+        &intent.snapshot_id,
+        0,
+        "materialized",
+    )?;
+    let mut ordered = Vec::new();
+    let mut visits = 0usize;
+    for snapshot in &snapshots {
+        for content in snapshot
+            .manifest
+            .entries
+            .values()
+            .filter_map(|e| e.content.as_ref())
+        {
+            visits = visits
+                .checked_add(content.chunks.len())
+                .filter(|n| *n <= max_rows)
+                .ok_or(JournalError::Invariant("pruning reference count limit"))?;
+        }
+        let rank = snapshot
+            .manifest
+            .version_vector
+            .0
+            .values()
+            .try_fold(0u64, |sum, n| sum.checked_add(*n))
+            .ok_or(JournalError::Invariant("pruning causal rank overflow"))?;
+        ordered.push((
+            rank,
+            &snapshot.snapshot_id,
+            &snapshot.manifest.version_vector,
+        ));
+    }
+    ordered.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
+    if ordered.last().map(|s| s.1) != Some(&intent.baseline_root)
+        || ordered
+            .windows(2)
+            .any(|p| p[1].2 == p[0].2 || !p[1].2.dominates(p[0].2))
+        || ordered
+            .iter()
+            .rev()
+            .take(4)
+            .any(|s| s.1 == &intent.snapshot_id)
+        || ordered.iter().rev().take(4).any(|s| {
+            snapshots
+                .iter()
+                .find(|snapshot| &snapshot.snapshot_id == s.1)
+                .is_none_or(|snapshot| snapshot.state != "materialized")
+        })
+    {
+        return Err(JournalError::Invariant(
+            "pruning requires causal history outside current plus three",
+        ));
+    }
+    Ok(retention_clock)
+}
+
 impl Journal {
     pub fn check_snapshot_prunings(&self, space: &SpaceId, max_entries: usize) -> Result<()> {
         self.snapshot_audit(space, max_entries)?;
@@ -175,7 +301,23 @@ impl Journal {
         max_entries: usize,
         minimum_days: u32,
     ) -> Result<SnapshotPruning> {
-        let bounds = self.writer_capacity_limits(max_entries)?;
+        self.prune_snapshot_with_original_rows(intent, max_entries, minimum_days, None, None, false)
+            .map(|(record, _, _)| record)
+    }
+
+    /// The native consuming owner retains these actual transaction row sets.
+    /// No caller can supply a clock, SQL closure, row prediction or terminal.
+    pub(crate) fn prune_snapshot_with_original_rows(
+        &mut self,
+        intent: &SnapshotPruning,
+        max_entries: usize,
+        minimum_days: u32,
+        original_limits: Option<crate::JournalCapacityLimits>,
+        original_baseline: Option<&[crate::JournalStoredRow]>,
+        require_new: bool,
+    ) -> Result<(SnapshotPruning, Vec<crate::JournalStoredRow>, Vec<crate::JournalStoredRow>)> {
+        let ordinary = self.writer_capacity_limits(max_entries)?;
+        let bounds = original_limits.unwrap_or(ordinary);
         let physical = crate::deletion_retention::physical::PhysicalMetadataGuard::capture(self)?;
         if intent.format_version != FORMAT_VERSION || intent.snapshot_id == intent.baseline_root {
             return Err(JournalError::Invariant("invalid snapshot pruning intent"));
@@ -184,7 +326,17 @@ impl Journal {
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
         let view = self.read_view();
         let before = view.audit_history_capacity(&intent.space_id, bounds)?;
+        if original_baseline.is_some_and(|expected| before.rows != expected) {
+            return Err(JournalError::Invariant(
+                "native snapshot pruning IMMEDIATE complete baseline differs",
+            ));
+        }
         if let Some(old) = pruning(&tx, &intent.space_id, &intent.snapshot_id)? {
+            if require_new {
+                return Err(JournalError::Invariant(
+                    "native snapshot pruning requires a new actual transaction terminal",
+                ));
+            }
             if old.baseline_root != intent.baseline_root {
                 return Err(JournalError::Invariant(
                     "snapshot pruning request baseline mismatch",
@@ -192,109 +344,12 @@ impl Journal {
             }
             physical.verify(self)?;
             tx.commit()?;
-            return Ok(old);
+            return Ok((old, Vec::new(), Vec::new()));
         }
         storage_policy::history::within(&before.report)?;
-        let snapshots = view.retained_snapshots(&intent.space_id)?;
-        let current = view
-            .current(&intent.space_id)?
-            .ok_or(JournalError::Invariant("missing current snapshot"))?;
-        if current.root()? != intent.baseline_root {
-            return Err(JournalError::Invariant("snapshot pruning baseline changed"));
-        }
-        let (policy, _) = crate::deletion_retention::effective_policy(
-            &tx,
-            &intent.space_id,
-            sync_extend_core_model::config::HistoryPolicy {
-                deleted_min_retention_days: minimum_days,
-                ..Default::default()
-            },
-            bounds.max_rows as usize,
+        let retention_clock = require_pruning_protections(
+            self, intent, minimum_days, bounds.max_rows as usize, false,
         )?;
-        // Real local clock sampled inside this owned write transaction. The
-        // caller's audit timestamp cannot age a sender-controlled Delete.
-        let now = crate::deletion_retention::local_now_ms().unwrap_or(0);
-        let protections = crate::deletion_retention::protections(
-            &tx,
-            &intent.space_id,
-            &snapshots,
-            policy.deleted_min_retention_days,
-            now,
-            bounds.max_rows as usize,
-        )?;
-        if protections
-            .get(&intent.snapshot_id)
-            .is_some_and(|reasons| !reasons.is_empty())
-        {
-            return Err(JournalError::Invariant(
-                "snapshot protected by local deletion retention",
-            ));
-        }
-        let retention_clock =
-            self.pruning_retention_clock(&intent.space_id, policy.deleted_min_retention_days, now)?;
-        let target = snapshots
-            .iter()
-            .find(|s| s.snapshot_id == intent.snapshot_id)
-            .ok_or(JournalError::Invariant("pruning target not retained"))?;
-        if target.locked || target.state != "materialized" {
-            return Err(JournalError::Invariant("snapshot pruning target protected"));
-        }
-        // The complete prewrite capacity audit validates every durable owner.
-        validate_pruned_snapshot(
-            &tx,
-            &intent.space_id,
-            &intent.snapshot_id,
-            0,
-            "materialized",
-        )?;
-        let mut ordered = Vec::new();
-        let mut visits = 0usize;
-        for snapshot in &snapshots {
-            for content in snapshot
-                .manifest
-                .entries
-                .values()
-                .filter_map(|e| e.content.as_ref())
-            {
-                visits = visits
-                    .checked_add(content.chunks.len())
-                    .filter(|n| *n <= bounds.max_rows as usize)
-                    .ok_or(JournalError::Invariant("pruning reference count limit"))?;
-            }
-            let rank = snapshot
-                .manifest
-                .version_vector
-                .0
-                .values()
-                .try_fold(0u64, |sum, n| sum.checked_add(*n))
-                .ok_or(JournalError::Invariant("pruning causal rank overflow"))?;
-            ordered.push((
-                rank,
-                &snapshot.snapshot_id,
-                &snapshot.manifest.version_vector,
-            ));
-        }
-        ordered.sort_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)));
-        if ordered.last().map(|s| s.1) != Some(&intent.baseline_root)
-            || ordered
-                .windows(2)
-                .any(|p| p[1].2 == p[0].2 || !p[1].2.dominates(p[0].2))
-            || ordered
-                .iter()
-                .rev()
-                .take(4)
-                .any(|s| s.1 == &intent.snapshot_id)
-            || ordered.iter().rev().take(4).any(|s| {
-                snapshots
-                    .iter()
-                    .find(|snapshot| &snapshot.snapshot_id == s.1)
-                    .is_none_or(|snapshot| snapshot.state != "materialized")
-            })
-        {
-            return Err(JournalError::Invariant(
-                "pruning requires causal history outside current plus three",
-            ));
-        }
         let json = serde_json::to_string(intent)?;
         storage_policy::history::admit_pruning(&before, &json, retention_clock.as_ref())?;
         if let Some(clock) = &retention_clock {
@@ -325,6 +380,13 @@ impl Journal {
         )?;
         storage_policy::history::within(&after.report)?;
         physical.verify(self)?;
+        // Ordinary callers retain their old allocation behavior. Only the
+        // actual consuming native caller requests complete terminal evidence.
+        let rows = if require_new {
+            (before.rows.clone(), after.rows.clone())
+        } else {
+            (Vec::new(), Vec::new())
+        };
         tx.commit()?;
         physical
             .verify(self)
@@ -333,7 +395,7 @@ impl Journal {
                 identity: intent.snapshot_id.to_string(),
                 error: Box::new(error),
             })?;
-        Ok(intent.clone())
+        Ok((intent.clone(), rows.0, rows.1))
     }
 }
 

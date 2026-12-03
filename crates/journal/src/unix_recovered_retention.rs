@@ -188,7 +188,21 @@ pub(crate) struct UnixRecoveredRetentionMapping {
     pub(crate) root: SnapshotId,
     pub(crate) before_rows: ContentId,
     pub(crate) pins: BTreeMap<ContentId, u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retirement_request: Option<UnixRetirementRequest>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) retirement_clock: Option<Vec<crate::JournalStorageColumn>>,
 }
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UnixRetirementRequest {
+    pub request_digest: ContentId,
+    pub snapshot: SnapshotId,
+    pub minimum_days: u32,
+}
+
+pub(crate) const RETIREMENT_REQUEST_TAG: &str = "sync-extend.unix-recovered-retirement-request.v1";
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -258,7 +272,12 @@ impl UnixRecoveredRetentionMapping {
 
     pub(crate) fn validate(&self) -> Result<()> {
         keys(&self.native_keys)?;
-        if self.tag != "sync-extend.unix-recovered-retention.v1"
+        let tag = if self.retirement_request.is_some() {
+            RETIREMENT_REQUEST_TAG
+        } else {
+            "sync-extend.unix-recovered-retention.v1"
+        };
+        if self.tag != tag || (self.retirement_clock.is_some() && self.retirement_request.is_none())
             || self.generation >= 64
             || self.pins.is_empty() || self.pins.len() > MAX_PINS
             || self.pins.values().any(|length| !(1..=MAX_CHUNK_BYTES).contains(length))

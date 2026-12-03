@@ -14,6 +14,7 @@ use sync_extend_platform_fs::*;
 mod close;
 mod lineage;
 mod retention;
+mod pruning;
 mod polling;
 mod writes;
 mod create_request;
@@ -29,6 +30,9 @@ mod forwarded_request;
 pub use forwarded_request::{OriginalUnixForwardedOutcome, OriginalUnixForwardedRequest};
 pub(in crate::unix_node_archive) use forwarded::PendingForwardedPage;
 pub use close::{ClosedReacquiredUnixGeneration, ClosedPendingUnixPage};
+pub use retention::UnixNodeHistoryTransferFailure;
+pub use pruning::{ClosedOriginalUnixNodeSnapshotPruning, PrunedOriginalUnixNode, UnixNodeSnapshotPruningFailure};
+pub use pruning::{PreparedOriginalUnixSourceRetirementNode, UnixNodeSourceRetirementFailure,RetiredOriginalUnixNode,CollectedOriginalUnixNode,UnixNodeCasCollectionFailure};
 
 pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     archive: &'archive VerifiedNodeStateArchive,
@@ -185,7 +189,7 @@ impl VerifiedNodeStateArchive {
         UnixGenerationReacquireFailure<'archive, 'namespace>,
     > {
         self.reacquire_unix_generation_for_create(
-            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, None,
+            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, None, None,
         )
     }
 
@@ -206,8 +210,17 @@ impl VerifiedNodeStateArchive {
         UnixGenerationReacquireFailure<'archive, 'namespace>,
     > {
         self.reacquire_unix_generation_for_create(
-            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, Some(deadline),
+            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, Some(deadline), None,
         )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reacquire_unix_retirement_until<'archive, 'namespace>(
+        &'archive self, namespace: &'namespace OriginalUnixNamespace, data: &Path, worktree: &Path,
+        generation: u32, frame: &ContentId, inspection: NodeInspectionBounds, bounds: UnixNodeRestoreBounds,
+        deadline: std::time::Instant, request: &sync_extend_journal::UnixRetirementRequest,
+    ) -> std::result::Result<ReacquiredOriginalUnixNode<'archive, 'namespace>, UnixGenerationReacquireFailure<'archive, 'namespace>> {
+        self.reacquire_unix_generation_for_create(namespace, data, worktree, generation, frame, inspection, bounds, None, None, Some(deadline), Some(request))
     }
 
     fn reacquire_unix_generation_for_create<'archive, 'namespace>(
@@ -222,6 +235,7 @@ impl VerifiedNodeStateArchive {
         forwarded_request: Option<&OriginalUnixForwardedRequest<'_>>,
         request: Option<&OriginalUnixRootFileRequest<'_>>,
         execution_deadline: Option<std::time::Instant>,
+        retirement: Option<&sync_extend_journal::UnixRetirementRequest>,
     ) -> std::result::Result<
         ReacquiredOriginalUnixNode<'archive, 'namespace>,
         UnixGenerationReacquireFailure<'archive, 'namespace>,
@@ -536,11 +550,12 @@ impl VerifiedNodeStateArchive {
                 node.io_failures.push(f);
                 ReconcileError::Io(error)
             })?;
-            let journal = match node.execution_deadline {
-                Some(end) => OriginalUnixRestoredJournal::reopen_original_until(
+            let journal = match (node.execution_deadline, retirement) {
+                (Some(end), Some(request)) => OriginalUnixRestoredJournal::reopen_retirement_until(native_io, &node.record.rows, &node.record.root, self.space(), inspection, end, request, expected_record),
+                (Some(end), None) => OriginalUnixRestoredJournal::reopen_original_until(
                     native_io, &node.record.rows, &node.record.root, self.space(), inspection, end,
                 ),
-                None => OriginalUnixRestoredJournal::reopen_original(
+                (None, _) => OriginalUnixRestoredJournal::reopen_original(
                     native_io, &node.record.rows, &node.record.root, self.space(), inspection,
                 ),
             }
@@ -705,6 +720,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
     // Whole native graph audit for the one consuming pending-transfer owner.
     // It supplies no Journal mutation authority and never changes poison.
     fn verify_original_graph(&self) -> Result<()> {
+        self.check_execution()?;
         self.root(true).verify()?;
         self.root(false).verify()?;
         for d in self.directories.values() {

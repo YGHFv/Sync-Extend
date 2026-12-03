@@ -88,9 +88,17 @@ pub(super) struct Record {
     pub(super) retention_basis: Option<ContentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) retention_gc: Option<ContentId>,
+    #[serde(default,skip_serializing_if="retention_zero")]
+    pub(super) maintenance_revision:u32,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub(super) maintenance_head:Option<ContentId>,
 }
 fn retention_zero(value: &u32) -> bool { *value == 0 }
 impl Record {
+    pub(super) fn maintenance_boundary(&self)->sync_extend_journal::OriginalUnixMaintenanceBoundary{
+        sync_extend_journal::OriginalUnixMaintenanceBoundary{revision:self.maintenance_revision,head:self.maintenance_head.clone()}
+    }
+    pub(super) fn set_maintenance_boundary(&mut self,value:sync_extend_journal::OriginalUnixMaintenanceBoundary){self.maintenance_revision=value.revision;self.maintenance_head=value.head;}
     pub(super) fn retention_boundary(&self) -> sync_extend_journal::OriginalUnixRetentionBoundary {
         sync_extend_journal::OriginalUnixRetentionBoundary { revision: self.retention_revision,
             head: self.retention_head.clone(), basis: self.retention_basis.clone(), gc: self.retention_gc.clone() }
@@ -147,6 +155,7 @@ pub(super) fn encode(record: &Record) -> Result<Vec<u8>> {
         || record.generation >= MAX_GENERATIONS
         || (record.generation == 0) != record.predecessor.is_none()
         || record.turns > MAX_TURNS
+        || record.maintenance_revision>512 || (record.maintenance_revision==0)!=record.maintenance_head.is_none()
         || record.retention_revision > 256
         || (record.retention_revision == 0) != (record.retention_head.is_none()
             && record.retention_basis.is_none() && record.retention_gc.is_none())
@@ -247,6 +256,7 @@ pub(super) fn require_future_close(
         future.retention_basis = Some(widest.clone());
         future.retention_gc = Some(widest);
     }
+    if future.maintenance_revision!=0{future.maintenance_revision=512;future.maintenance_head=Some(ContentId::hash(&[]));}
     future.turns = future
         .turns
         .checked_add(future_turns)

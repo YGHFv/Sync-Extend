@@ -244,6 +244,7 @@ impl OriginalUnixRestoredJournal<'_> {
                 "close and reacquire the control generation before original local preparation",
             ));
         }
+        if self.has_interrupted_retirement() { return Err(JournalError::Invariant("dedicated retirement completion required")); }
         if self.poisoned {
             return Err(JournalError::Invariant("original Unix Journal failed mutation retained",
             ));

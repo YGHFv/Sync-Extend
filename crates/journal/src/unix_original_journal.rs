@@ -26,7 +26,13 @@ mod physical;
 mod planner;
 mod planner_close;
 mod retention;
+mod snapshot_pruning;
+mod source_retirement;
+mod cas_disposal;
+pub use cas_disposal::{CollectedOriginalUnixSnapshot, OriginalUnixCasCollectionFailure};
 pub use retention::{OriginalUnixHistoryRetention, OriginalUnixRetainedMember, OriginalUnixRetentionBoundary};
+pub use snapshot_pruning::{ClosedOriginalUnixSnapshotPruning, OriginalUnixSnapshotPruningFailure, PrunedOriginalUnixSnapshot};
+pub use source_retirement::{OriginalUnixSourceRetirementFailure, PreparedOriginalUnixSourceRetirement, RetiredOriginalUnixSnapshot};
 pub use local_commit::PreparedOriginalUnixLocalCommit;
 pub use planner_close::OriginalUnixPlannerCloseFailure;
 
@@ -148,6 +154,7 @@ pub struct OriginalUnixRestoredJournal<'namespace> {
     retention_control_started: bool,
     completed_transition: Option<Vec<u8>>,
     forwarded_plan: Option<forwarded_plan::ForwardedPlan>,
+    recovery: Option<retention::RetirementPrefix>,
 }
 
 /// An audited observation of the current original session. Numeric keys and
@@ -325,6 +332,7 @@ fn restricted(context: AuthContext<'_>) -> Authorization {
         } if matches!(
             pragma_name.to_ascii_lowercase().as_str(),
             "user_version"
+                | "database_list"
                 | "integrity_check"
                 | "foreign_key_check"
                 | "page_size"
@@ -332,7 +340,6 @@ fn restricted(context: AuthContext<'_>) -> Authorization {
                 | "journal_mode"
                 | "data_version"
                 | "schema_version"
-                | "database_list"
         ) =>
         {
             Authorization::Allow
@@ -358,7 +365,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
-        Self::open_original_binding(io, Some(image), None, space, bounds, None)
+        Self::open_original_binding(io, Some(image), None, space, bounds, None, None)
     }
 
     /// Retain one invocation deadline across opening and every subsequent
@@ -370,7 +377,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         bounds: NodeInspectionBounds,
         deadline: Instant,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
-        Self::open_original_binding(io, Some(image), None, space, bounds, Some(deadline))
+        Self::open_original_binding(io, Some(image), None, space, bounds, Some(deadline), None)
     }
 
     fn execution_scope(&self) -> Option<crate::backup_image::inspection_deadline::Scope> {
@@ -405,6 +412,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             space,
             bounds,
             None,
+            None,
         )
     }
 
@@ -419,9 +427,20 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         deadline: Instant,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
         Self::open_original_binding(
-            io, None, Some((expected_rows, expected_root)), space, bounds, Some(deadline),
+            io, None, Some((expected_rows, expected_root)), space, bounds, Some(deadline), None,
         )
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn reopen_retirement_until(
+        io: FreshUnixNativeSqliteIo<'namespace>, expected_rows: &sync_extend_core_model::ContentId,
+        expected_root: &sync_extend_core_model::SnapshotId, space: &SpaceId, bounds: NodeInspectionBounds,
+        deadline: Instant, request: &crate::UnixRetirementRequest, frame: &sync_extend_core_model::ContentId,
+    ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
+        Self::open_original_binding(io, None, Some((expected_rows, expected_root)), space, bounds, Some(deadline), Some((request, frame)))
+    }
+
+    pub fn has_interrupted_retirement(&self) -> bool { self.recovery.is_some() }
 
     fn open_original_binding(
         io: FreshUnixNativeSqliteIo<'namespace>,
@@ -433,6 +452,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
         execution_deadline: Option<Instant>,
+        retirement: Option<(&crate::UnixRetirementRequest, &sync_extend_core_model::ContentId)>,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
         let mut original = Self {
             journal: None,
@@ -448,6 +468,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             retention_control_started: false,
             completed_transition: None,
             forwarded_plan: None,
+            recovery: None,
         };
         let checked = (|| -> Result<()> {
             let _execution_scope = original.execution_scope();
@@ -490,7 +511,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             if execution_deadline.is_some() {
                 let call = OriginalInspectionCall::begin(connection, bounds)?;
                 let configured = (|| -> Result<()> {
-                    call.connection.execute_batch("PRAGMA temp_store=MEMORY;PRAGMA mmap_size=0;PRAGMA synchronous=FULL;PRAGMA locking_mode=EXCLUSIVE;PRAGMA journal_mode=WAL;PRAGMA trusted_schema=OFF;")?;
+                    call.connection.execute_batch("PRAGMA temp_store=MEMORY;PRAGMA mmap_size=0;PRAGMA main.cache_size=-8192;PRAGMA synchronous=FULL;PRAGMA locking_mode=EXCLUSIVE;PRAGMA journal_mode=WAL;PRAGMA trusted_schema=OFF;")?;
                     let mode: String =
                         call.connection
                             .query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
@@ -503,7 +524,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 })();
                 call.finish(configured)?;
             } else {
-                connection.execute_batch("PRAGMA temp_store=MEMORY;PRAGMA mmap_size=0;PRAGMA synchronous=FULL;PRAGMA locking_mode=EXCLUSIVE;PRAGMA journal_mode=WAL;PRAGMA trusted_schema=OFF;")?;
+                connection.execute_batch("PRAGMA temp_store=MEMORY;PRAGMA mmap_size=0;PRAGMA main.cache_size=-8192;PRAGMA synchronous=FULL;PRAGMA locking_mode=EXCLUSIVE;PRAGMA journal_mode=WAL;PRAGMA trusted_schema=OFF;")?;
                 let mode: String = connection.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
                 if mode != "wal" {
                     return Err(JournalError::Invariant(
@@ -562,9 +583,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                     None => local_commit::rows_digest(&actual.rows),
                 };
                 if digest != *expected_rows {
-                    return Err(JournalError::Invariant(
-                        "reacquired Unix complete rows differ from closed generation",
-                    ));
+                    let (request, frame) = retirement.ok_or(JournalError::Invariant("reacquired Unix complete rows differ from closed generation"))?;
+                    original.recovery = Some(original.retirement_prefix(request, frame, expected_rows, &actual.rows)?);
                 }
                 original.expected = actual.rows;
                 let current = actual.current.ok_or(JournalError::Invariant(

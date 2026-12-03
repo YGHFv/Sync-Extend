@@ -110,6 +110,9 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             if self.pending_forwarded.is_some() != pending || self.record.pending_forwarded.is_some() != pending {
                 return Err(ReconcileError::Invariant("explicit original page checkpoint close required"));
             }
+            if self.journal.as_ref().is_some_and(OriginalUnixRestoredJournal::has_interrupted_retirement) {
+                return Err(ReconcileError::Invariant("dedicated retirement completion required"));
+            }
             self.verify()?;
             self.require_next_close_budget(&self.record, &[], 0)?;
             let generation = self

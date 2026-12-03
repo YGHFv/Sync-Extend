@@ -24,6 +24,9 @@ mod reacquire;
 pub use reacquire::{ClosedPendingUnixPage, ReacquiredOriginalUnixNode, UnixGenerationReacquireFailure, ClosedReacquiredUnixGeneration};
 pub use reacquire::{OriginalUnixForwardedOutcome, OriginalUnixForwardedRequest};
 pub use reacquire::{OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest};
+pub use reacquire::{ClosedOriginalUnixNodeSnapshotPruning, PrunedOriginalUnixNode, UnixNodeSnapshotPruningFailure};
+pub use reacquire::UnixNodeHistoryTransferFailure;
+pub use reacquire::{PreparedOriginalUnixSourceRetirementNode, UnixNodeSourceRetirementFailure,RetiredOriginalUnixNode,CollectedOriginalUnixNode,UnixNodeCasCollectionFailure};
 pub use layout::{ArchiveBounds, ArchiveRole, FramedNodeArchive};
 pub use verifier::VerifiedNodeStateArchive;
 #[path = "node_archive/config_mapping.rs"]

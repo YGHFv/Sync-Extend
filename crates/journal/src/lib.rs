@@ -95,6 +95,7 @@ pub enum JournalError {
 pub type Result<T> = std::result::Result<T, JournalError>;
 
 mod unix_recovered_retention;
+pub use unix_recovered_retention::UnixRetirementRequest;
 mod native_history_retirement;
 pub use native_history_retirement::OriginalUnixMaintenanceBoundary;
 
@@ -125,6 +126,7 @@ pub use unix_original_journal::{
     OriginalUnixHistoryRetention, OriginalUnixJournalObservation, OriginalUnixPlannerCloseFailure,
     OriginalUnixRestoredJournal, OriginalUnixRetainedMember, OriginalUnixRetentionBoundary,
     OriginalUnixRestoredJournalFailure, PreparedOriginalUnixLocalCommit,
+    ClosedOriginalUnixSnapshotPruning, OriginalUnixSnapshotPruningFailure, PrunedOriginalUnixSnapshot, OriginalUnixSourceRetirementFailure, PreparedOriginalUnixSourceRetirement, RetiredOriginalUnixSnapshot, CollectedOriginalUnixSnapshot, OriginalUnixCasCollectionFailure,
 };
 
 /// Pure-memory initialization accounting, not a writer or native certificate.

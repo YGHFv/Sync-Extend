@@ -42,6 +42,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 || previous.database != current.database
                 || previous.turns > current.turns
                 || previous.retention_revision > current.retention_revision
+                || previous.maintenance_revision>current.maintenance_revision
             {
                 return Err(ReconcileError::Invariant(
                     "Unix predecessor original generation binding differs",
@@ -56,9 +57,13 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 if old.role.starts_with("work_") && !protected_work {
                     continue;
                 }
-                let next = find_object(&current.objects, self.execution_deadline, |object| {
-                    object.path == old.path && object.role == old.role
-                })?.ok_or(ReconcileError::Invariant("Unix generation lost protected predecessor member"))?;
+                let next = find_object(&current.objects, self.execution_deadline,
+                    |o| o.path == old.path && o.role == old.role)?;
+                let Some(next) = next else {
+                    if previous.maintenance_revision < current.maintenance_revision && old.role == "data_file"
+                        && old.digest.as_ref().is_some_and(|id| old.path == format!("cas/objects/{}/{}", &id.as_str()[..2], id)) { continue; }
+                    return Err(ReconcileError::Invariant("Unix generation lost protected predecessor member"));
+                };
                 if serde_json::to_vec(old)? != serde_json::to_vec(next)? {
                     return Err(ReconcileError::Invariant(
                         "Unix protected predecessor member changed",
@@ -70,7 +75,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             // before returning any writable generation owner to the caller.
             if previous.turns == current.turns
                 && (previous.root != current.root
-                    || previous.retention_revision == current.retention_revision && previous.rows != current.rows)
+                    || previous.retention_revision == current.retention_revision && previous.maintenance_revision==current.maintenance_revision && previous.rows != current.rows)
             {
                 return Err(ReconcileError::Invariant(
                     "Unix generation changed without committed local turn",

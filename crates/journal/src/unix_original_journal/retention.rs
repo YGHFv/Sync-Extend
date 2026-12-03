@@ -1,6 +1,8 @@
 //! Native custody for one explicitly retained original generation. Persisted
 //! rows describe this custody; only these actual objects can finish its loan.
 use super::*;
+mod recovery;
+pub(super) use recovery::RetirementPrefix;
 use crate::unix_recovered_retention::{self as records, UnixRecoveredRetentionControl as Control,
     UnixRecoveredRetentionMapping as Mapping, UnixRecoveredRetentionRelease as Release};
 use crate::{JournalStorageColumn, JournalStorageColumnValue as Value};
@@ -8,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use rusqlite::params;
 use std::collections::{BTreeMap, BTreeSet};
 use sync_extend_core_model::{ContentId, EntryId, SnapshotId};
-use sync_extend_platform_fs::{ObservedUnixNativeFile, OriginalUnixNativeRoot,
+use sync_extend_platform_fs::{ObservedUnixNativeFile, OriginalUnixNativeRoot, OriginalUnixCasDisposalMember,
     OriginalUnixSqliteSessionBinding, OriginalUnixSqliteSessionLoan, SealedUnixNativeFile,
     UnixOriginalResourceCloseFailure, UnixOriginalCloseAttempt};
 
@@ -57,13 +59,73 @@ pub struct OriginalUnixHistoryRetention<'n> {
     mapping: Mapping,
     member_keys: BTreeMap<ContentId, (records::NativeKey, records::NativeKey)>,
     members: BTreeMap<ContentId, OriginalUnixRetainedMember<'n>>,
+    disposal_members: BTreeMap<ContentId, OriginalUnixCasDisposalMember<'n>>,
     closed: BTreeMap<ContentId, ClosedUnixOriginalResources>,
     failures: BTreeMap<ContentId, UnixOriginalResourceCloseFailure>,
     active: bool,
     released: bool,
     release: Option<Release>,
+    pending_transfer: Option<PendingOriginalHistoryTransfer>,
+    transfer_cleanup_started: bool,
 }
-impl OriginalUnixHistoryRetention<'_> {
+struct PendingOriginalHistoryTransfer {
+    budget: Option<crate::OriginalStorageControlBudget>,
+    before: Vec<JournalStoredRow>,
+    effect: Option<(String, String, Control, Rows)>,
+    committed: bool,
+    first_error: Option<std::sync::Arc<JournalError>>,
+    later_errors: Vec<std::sync::Arc<JournalError>>,
+}
+impl PendingOriginalHistoryTransfer {
+    fn finish_attempt(&mut self, result: Result<()>) -> Result<()> {
+        if let Err(error) = result {
+            let error = std::sync::Arc::new(error);
+            if self.first_error.is_none() { self.first_error = Some(error); }
+            else { self.later_errors.push(error); }
+        }
+        match &self.first_error {
+            None => Ok(()),
+            Some(first) if self.later_errors.is_empty() => Err(JournalError::SharedOriginal(std::sync::Arc::clone(first))),
+            Some(first) => Err(JournalError::Terminal {
+                first: Box::new(JournalError::SharedOriginal(std::sync::Arc::clone(first))),
+                later: self.later_errors.iter().map(|error| JournalError::SharedOriginal(std::sync::Arc::clone(error))).collect(),
+            }),
+        }
+    }
+}
+
+impl<'n> OriginalUnixHistoryRetention<'n> {
+    pub(super) fn original_binding(&self)->&OriginalUnixSqliteSessionBinding{ &self.binding }
+    pub(super) fn disposal_members_mut(&mut self)->&mut BTreeMap<ContentId,OriginalUnixCasDisposalMember<'n>>{ &mut self.disposal_members }
+
+    pub(super) fn verify_snapshot_pruning_custody(
+        &self, loan: &OriginalUnixSqliteSessionLoan<'_, '_>,
+    ) -> Result<()> {
+        loan.verify_binding(&self.binding)?;
+        if self.active || !self.released || self.release.is_none()
+            || !self.members.is_empty() || !self.failures.is_empty()
+        {
+            return Err(invalid("snapshot pruning needs this same Journal's actual released member custody"));
+        }
+        if self.has_transferred_disposal_custody() {
+            if !self.closed.is_empty() || self.disposal_members.keys().ne(self.mapping.pins.keys()) {
+                return Err(invalid("snapshot pruning transferred original member coverage differs"));
+            }
+            for member in self.disposal_members.values() { member.verify_named(loan)?; }
+        } else if !self.disposal_members.is_empty() || self.closed.keys().ne(self.mapping.pins.keys())
+            || self.closed.values().any(|closed| closed.actual_closed_descriptors() == 0)
+        { return Err(invalid("snapshot pruning actual closed member coverage differs")); }
+        Ok(())
+    }
+    pub(super) fn snapshot_pruning_mapping(&self) -> &Mapping { &self.mapping }
+    pub(super) fn source_retirement_binding(&self) -> Result<(Mapping, Release)> {
+        if self.transfer_cleanup_started || self.pending_transfer.is_some() || !self.has_transferred_disposal_custody()
+            || self.active || !self.released || !self.members.is_empty()
+            || !self.closed.is_empty() || !self.failures.is_empty()
+            || self.disposal_members.keys().ne(self.mapping.pins.keys())
+        { return Err(invalid("source retirement requires same actual released v3 disposal owner")); }
+        Ok((self.mapping.clone(), self.release.as_ref().expect("validated v3 release retained").clone()))
+    }
     pub fn retention_id(&self) -> &EntryId { &self.mapping.retention_id }
     pub fn mapping_digest(&self) -> Result<ContentId> { self.mapping.digest() }
     pub fn pin_count(&self) -> usize { self.mapping.pins.len() }
@@ -73,16 +135,69 @@ impl OriginalUnixHistoryRetention<'_> {
             return Err(invalid("retained Unix member close is incomplete or uncertain"));
         }
         for member in self.members.values() { member.verify()?; }
+        for member in self.disposal_members.values() { member.verify_retained()?; }
         Ok(())
     }
     pub fn is_released(&self) -> bool { self.released }
+    pub fn transfer_cleanup_started(&self) -> bool { self.transfer_cleanup_started }
+    /// Close actual retained children after a failed v3 attempt without
+    /// manufacturing a release. Any committed active pin stays active in SQL.
+    /// No time/VM budget is needed to drain original native resources.
+    pub fn close_failed_transfer_members(&mut self) -> Result<()> {
+        self.transfer_cleanup_started = true;
+        let mut first = None;
+        let mut later = Vec::new();
+        for (id, member) in std::mem::take(&mut self.members) {
+            match member.close_retaining() {
+                Ok(closed) => { self.closed.insert(id, closed); },
+                Err(failure) => {
+                    let (error, failure) = failure.into_error_pair();
+                    push_journal_error(&mut first, &mut later, error.into());
+                    self.failures.insert(id, failure);
+                },
+            }
+        }
+        if let Err(error) = self.close_transferred_members() {
+            push_journal_error(&mut first, &mut later, error);
+        }
+        match terminal_journal_error(first, later) { Some(error) => Err(error), None => Ok(()) }
+    }
+    pub fn has_transferred_disposal_custody(&self) -> bool {
+        self.release.as_ref().is_some_and(|release| release.custody_transferred)
+    }
+    /// Close these same transferred originals before the Journal/parent loan.
+    /// A failure is retained even when a subsequent close finishes its prefix.
+    pub fn close_transferred_members(&mut self) -> Result<()> {
+        let mut first = None;
+        let mut later = Vec::new();
+        for (id, failure) in std::mem::take(&mut self.failures) {
+            let failure = if failure.retained_parent_scopes() != 0 { failure.close_remaining() } else { failure };
+            self.failures.insert(id, failure);
+        }
+        for (id, member) in std::mem::take(&mut self.disposal_members) {
+            match member.close_retaining() {
+                Ok(closed) => { self.closed.insert(id, closed); },
+                Err(failure) => {
+                    let (error, failure) = failure.into_error_pair();
+                    push_journal_error(&mut first, &mut later, error.into());
+                    self.failures.insert(id, failure);
+                },
+            }
+        }
+        if let Some(error) = terminal_journal_error(first, later) { return Err(error); }
+        if !self.failures.is_empty() {
+            return Err(invalid("transferred original member closure remains uncertain"));
+        }
+        Ok(())
+    }
     pub fn native_failures(&self) -> impl Iterator<Item = &UnixOriginalResourceCloseFailure> { self.failures.values() }
     pub fn actual_closed_descriptors(&self) -> usize {
         self.closed.values().map(ClosedUnixOriginalResources::actual_closed_descriptors).sum::<usize>()
             + self.failures.values().map(|f| f.actual_closed_descriptors).sum::<usize>()
     }
     pub fn has_retained_originals(&self) -> bool {
-        !self.members.is_empty() || self.failures.values().any(|f| f.retained_parent_scopes() != 0)
+        !self.members.is_empty() || !self.disposal_members.is_empty()
+            || self.failures.values().any(|f| f.retained_parent_scopes() != 0)
     }
     pub fn append_closed_prefix(&mut self, close: &mut UnixOriginalCloseAttempt) {
         for (_, witness) in std::mem::take(&mut self.closed) { close.append_result(Ok(witness)); }
@@ -122,6 +237,7 @@ impl OriginalUnixHistoryRetention<'_> {
 impl Drop for OriginalUnixHistoryRetention<'_> {
     fn drop(&mut self) {
         if !self.members.is_empty() { let _ = Box::leak(Box::new(std::mem::take(&mut self.members))); }
+        if !self.disposal_members.is_empty() { let _ = Box::leak(Box::new(std::mem::take(&mut self.disposal_members))); }
         for (_, failure) in std::mem::take(&mut self.failures) { failure.retain_until_process_exit(); }
     }
 }
@@ -157,6 +273,10 @@ struct Generation {
     retention_basis: Option<ContentId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retention_gc: Option<ContentId>,
+    #[serde(default,skip_serializing_if="zero")]
+    maintenance_revision:u32,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    maintenance_head:Option<ContentId>,
 }
 fn generation(bytes: &[u8]) -> Result<Generation> {
     const HEADER: &[u8] = b"SYNC-UNIX-GENERATION1\n";
@@ -182,6 +302,7 @@ fn generation(bytes: &[u8]) -> Result<Generation> {
     let first: Generation = serde_json::from_slice(payloads[0])?;
     let mut terminal: Generation = serde_json::from_slice(payloads[1])?;
     if terminal.version != 1 || terminal.generation >= 64 || terminal.turns > 128
+        || terminal.maintenance_revision>512 || (terminal.maintenance_revision==0)!=terminal.maintenance_head.is_none()
         || terminal.retention_revision > records::MAX_CONTROLS || terminal.objects.len() > 4096
         || first.sequence != 0 || first.phase != "close_intended" || first.runtime_closed_descriptors.is_some()
         || terminal.sequence != 1 || terminal.phase != "runtime_closed"
@@ -258,7 +379,12 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
             let bytes = generation_file.read_bounded()?;
             let generation = generation(&bytes)?;
             let generation_record = ContentId::hash(&bytes);
-            if generation.rows != local_commit::rows_digest_until(&self.expected)? {
+            let baseline = match &self.recovery {
+                Some(prefix) if prefix.mapping.generation_record == generation_record => prefix.mapping.before_rows.clone(),
+                Some(_) => return Err(invalid("interrupted retirement generation changed")),
+                None => local_commit::rows_digest_until(&self.expected)?,
+            };
+            if generation.rows != baseline {
                 return Err(invalid("original retention generation rows differ"));
             }
             loan.verify_retention_member(data, generation_file,
@@ -307,7 +433,7 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
             }
             let device = crate::JournalReadView { connection, dav_read_charge_cache: None }.state("device_id")?
                 .ok_or(invalid("retention device absent"))?.parse()?;
-            let mapping = Mapping {
+            let mut mapping = Mapping {
                 tag: "sync-extend.unix-recovered-retention.v1".into(), retention_id: EntryId::random()?,
                 archive: generation.archive, source, source_image: image.parse()?, source_catalog: catalog.parse()?,
                 source_rows: source_rows.parse()?, space: self.space.clone(), device,
@@ -315,15 +441,24 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
                 worktree: worktree.path().to_str().ok_or(invalid("retention worktree path encoding"))?.into(),
                 worktree_key: key(worktree.key()?), native_keys: keys.map(key), generation: generation.generation,
                 generation_record, root,
-                before_rows: local_commit::rows_digest(&self.expected), pins,
+                before_rows: baseline, pins, retirement_request: None, retirement_clock: None,
             };
+            if let Some(prefix) = &self.recovery {
+                mapping.retention_id = prefix.mapping.retention_id.clone();
+                mapping.tag = prefix.mapping.tag.clone();
+                mapping.retirement_request = prefix.mapping.retirement_request.clone();
+                mapping.retirement_clock = prefix.mapping.retirement_clock.clone();
+                if mapping != prefix.mapping || member_keys != prefix.members {
+                    return Err(invalid("interrupted retirement original native members differ"));
+                }
+            }
             mapping.validate()?;
             let binding = self.io.as_ref().expect("actual retention IO").session_loan()?.binding()?;
             budget.check()?;
             Ok(OriginalUnixHistoryRetention { binding, generation: mapping.generation,
                 generation_record: mapping.generation_record.clone(), mapping, member_keys,
                 members: std::mem::take(members), closed: BTreeMap::new(), failures: BTreeMap::new(),
-                active: false, released: false, release: None })
+                active: false, released: false, release: None, disposal_members: BTreeMap::new(), pending_transfer: None, transfer_cleanup_started: false })
         })
     }
 
@@ -336,8 +471,22 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
         let controls = controls(&rows)?;
         Ok(match controls.last() {
             None => OriginalUnixRetentionBoundary::default(),
-            Some(last) => OriginalUnixRetentionBoundary { revision: last.revision, head: Some(last.digest()?),
-                basis: Some(basis(&rows)?), gc: Some(gc_digest(&gc_set(&rows)?)?) },
+            Some(last) => {
+                // Maintenance has its own complete-row proof and must not
+                // rewrite the preceding control's noncontrol basis. Use that
+                // basis only when the audited actual complete endpoint is
+                // exactly this same-generation maintenance endpoint.
+                let connection=&self.journal.as_ref().ok_or(invalid("actual maintenance boundary Journal absent"))?.connection;
+                let endpoint=crate::native_history_retirement::boundary(connection)?;
+                let maintenance_basis=if endpoint.revision!=0{
+                    let steps=crate::native_history_retirement::steps(connection,endpoint.revision-1,endpoint.revision)?;
+                    let step=&steps[0];
+                    step.generation==last.generation&&step.generation_record==last.generation_record
+                        &&step.after_rows()?==local_commit::rows_digest(&self.expected)
+                }else{false};
+                OriginalUnixRetentionBoundary { revision:last.revision,head:Some(last.digest()?),
+                    basis:Some(if maintenance_basis{last.basis.clone()}else{basis(&rows)?}),gc:Some(gc_digest(&gc_set(&rows)?)?) }
+            },
         })
     }
 
@@ -353,6 +502,7 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
         &mut self, token: &mut OriginalUnixHistoryRetention<'n>, id: &EntryId, digest: &ContentId,
         pending: &mut BTreeMap<ContentId, OriginalUnixRetainedMember<'n>>,
     ) -> Result<()> {
+        if self.recovery.is_some() { return Err(invalid("dedicated retirement completion required")); }
         self.verify_retention_binding(token)?;
         if token.active || token.released || !pending.is_empty() { return Err(invalid("fresh release custody required")); }
         let connection = &self.journal.as_ref().ok_or(invalid("retention Journal absent"))?.connection;
@@ -523,7 +673,27 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
         result.map(|_| ())
     }
 
+    pub fn retain_original_history_for_retirement(&mut self, token: &mut OriginalUnixHistoryRetention<'_>, request: crate::UnixRetirementRequest) -> Result<()> {
+        self.verify_retention_binding(token)?;
+        if let Some(prefix) = &self.recovery {
+            if token.mapping != prefix.mapping || token.mapping.retirement_request.as_ref() != Some(&request) {
+                return Err(invalid("interrupted retirement request or native mapping differs"));
+            }
+            token.active = true;
+            return Ok(());
+        }
+        if token.active || token.released || token.mapping.retirement_request.is_some() {
+            return Err(invalid("unused original retirement mapping required"));
+        }
+        token.mapping.tag = records::RETIREMENT_REQUEST_TAG.into();
+        token.mapping.retirement_clock = self.expected.iter().find(|row| row.table() == "deletion_retention_clock"
+            && row.primary_key() == [self.space.to_string()]).map(|row| row.columns().to_vec());
+        token.mapping.retirement_request = Some(request);
+        self.retain_original_history(token)
+    }
+
     pub fn retain_original_history(&mut self, token: &mut OriginalUnixHistoryRetention<'_>) -> Result<()> {
+        if self.recovery.is_some() { return Err(invalid("dedicated retirement completion required")); }
         let budget = self.original_retention_control_budget()?;
         budget.with_scope(|| -> Result<()> {
             if token.active || token.released || !token.closed.is_empty() || !token.failures.is_empty() {
@@ -544,6 +714,7 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
     /// Admission happens before native close. SQL refusal retains all successful
     /// closed permits, the still live Journal and its parent for an exact retry.
     pub fn release_original_history(&mut self, token: &mut OriginalUnixHistoryRetention<'_>) -> Result<()> {
+        if self.recovery.is_some() { return Err(invalid("dedicated retirement completion required")); }
         let budget = self.original_retention_control_budget()?;
         budget.with_scope(|| -> Result<()> {
             self.verify_retention_binding(token)?;
@@ -576,9 +747,132 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
     }
 
     /// A chain endpoint is a comparison target, never a native restart permit.
+    pub fn begin_original_history_transfer(&mut self, token: &mut OriginalUnixHistoryRetention<'n>) -> Result<()> {
+        if token.transfer_cleanup_started { return Err(invalid("failed transfer native cleanup already started")); }
+        if token.pending_transfer.is_some() { return Ok(()); }
+        if self.poisoned { return Err(invalid("unrelated failed Journal cannot begin original transfer")); }
+        if token.released || !token.active || !token.closed.is_empty() || !token.failures.is_empty()
+            || token.release.as_ref().is_some_and(|release| !release.custody_transferred) {
+            return Err(invalid("unused active original transfer-release token required"));
+        }
+        token.pending_transfer = Some(PendingOriginalHistoryTransfer {
+            budget: Some(self.original_retention_control_budget()?),
+            before: self.expected.clone(), effect: None, committed: false,
+            first_error: None, later_errors: Vec::new(),
+        });
+        Ok(())
+    }
+
+    /// Explicit v3 transfer release. Move the actual member owners into the
+    /// same token; no FD is duplicated, closed, or reopened. Existing v2
+    /// close-release semantics and its successful Closed permits are unchanged.
+    pub fn release_original_history_for_retirement(
+        &mut self, token: &mut OriginalUnixHistoryRetention<'n>, data: &OriginalUnixNativeRoot<'_>,
+    ) -> Result<()> {
+        self.begin_original_history_transfer(token)?;
+        let mut pending = token.pending_transfer.take().expect("same pending original transfer");
+        let budget = pending.budget.take().expect("same original transfer budget");
+        let was_poisoned = self.poisoned;
+        let result = budget.with_scope(|| -> Result<()> {
+            self.verify_retention_binding(token)?;
+            let expected = if pending.committed {
+                pending.effect.as_ref().ok_or(invalid("committed transfer effect absent"))?.3.clone()
+            } else { row_map(&pending.before) };
+            if row_map(&self.expected) != expected {
+                return Err(invalid("pending transfer complete baseline or after rows differ"));
+            }
+            if pending.committed {
+                if token.active || !token.released || !token.has_transferred_disposal_custody() {
+                    return Err(invalid("pending committed transfer custody differs"));
+                }
+                let loan = self.io.as_ref().ok_or(invalid("pending transfer IO absent"))?.session_loan()?;
+                token.verify_snapshot_pruning_custody(&loan)?;
+                return budget.check();
+            }
+            if token.released || !token.active || !token.closed.is_empty() || !token.failures.is_empty() {
+                return Err(invalid("pending transfer actual member disposition differs"));
+            }
+            if token.disposal_members.is_empty() {
+                if token.members.keys().ne(token.mapping.pins.keys()) {
+                    return Err(invalid("original transfer-release member coverage differs"));
+                }
+                let loan = self.io.as_ref().ok_or(invalid("original transfer-release IO absent"))?.session_loan()?;
+                let mut prepared = BTreeMap::new();
+                for (id, member) in &token.members {
+                    budget.check()?;
+                    let path = format!("cas/objects/{}/{}", &id.as_str()[..2], id);
+                    let (bytes, original, parent) = member.inspect(&loan, data, &path)?;
+                    if ContentId::hash(&bytes) != *id
+                        || token.mapping.pins.get(id).copied().map(u64::from) != Some(bytes.len() as u64)
+                        || token.member_keys.get(id) != Some(&(original, parent))
+                    { return Err(invalid("actual transfer-release member differs")); }
+                    let mut digest = [0u8; 32];
+                    for (index, pair) in id.as_str().as_bytes().chunks_exact(2).enumerate() {
+                        digest[index] = u8::from_str_radix(std::str::from_utf8(pair)
+                            .map_err(|_| invalid("original transfer digest encoding"))?, 16)
+                            .map_err(|_| invalid("original transfer digest encoding"))?;
+                    }
+                    prepared.insert(id.clone(), (loan.binding()?, digest));
+                }
+                // All fallible inspections and bindings precede the unique
+                // move. Every moved FD remains inside this same retained token.
+                for (id, member) in std::mem::take(&mut token.members) {
+                    let (binding, digest) = prepared.remove(&id).expect("complete original transfer preparation");
+                    let member = match member {
+                        OriginalUnixRetainedMember::Observed(member) => OriginalUnixCasDisposalMember::retain_observed(member, binding, digest),
+                        OriginalUnixRetainedMember::Created(member) => OriginalUnixCasDisposalMember::retain_created(member, binding, digest),
+                    };
+                    token.disposal_members.insert(id, member);
+                }
+            }
+            let loan = self.io.as_ref().ok_or(invalid("original transfer-release IO absent"))?.session_loan()?;
+            if !token.members.is_empty() || token.disposal_members.keys().ne(token.mapping.pins.keys()) {
+                return Err(invalid("actual transferred member coverage differs"));
+            }
+            for member in token.disposal_members.values() { budget.check()?; member.verify_named(&loan)?; }
+            if let Some(release) = self.recovery.as_ref().and_then(|prefix| prefix.release.clone()) {
+                if self.recovery.as_ref().is_none_or(|prefix| prefix.mapping != token.mapping) { return Err(invalid("reacquired retirement mapping differs")); }
+                token.release = Some(release);
+                token.active = false;
+                token.released = true;
+                return token.verify_snapshot_pruning_custody(&loan);
+            }
+            if token.release.is_none() {
+                let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|_| JournalError::RetentionClockUncertain("transfer-release system clock unknown"))?;
+                let released_at_ms = u64::try_from(now.as_millis()).map_err(|_| invalid("transfer-release clock overflow"))?;
+                token.release = Some(Release { tag: "sync-extend.unix-recovered-retention-release.v3".into(),
+                    retention_id: token.mapping.retention_id.clone(), mapping: token.mapping.digest()?, pins: token.mapping.pins_digest()?,
+                    generation: token.mapping.generation, generation_record: token.mapping.generation_record.clone(),
+                    before_rows: local_commit::rows_digest(&self.expected), native_keys: token.mapping.native_keys,
+                    released_at_ms, custody_transferred: true });
+            }
+            if pending.effect.is_none() {
+                pending.effect = Some(self.retention_effect(token, true)?);
+            }
+            let effect = pending.effect.as_ref().expect("same complete transfer effect");
+            if self.retention_effect(token, true)? != *effect {
+                return Err(invalid("pending transfer exact predicted rows changed"));
+            }
+            self.admit_retention_effect(effect)?;
+            budget.check()?;
+            let result = self.write_retention_effect(effect.clone(), &mut pending.committed);
+            if pending.committed { token.active = false; token.released = true; }
+            result
+        });
+        pending.budget = Some(budget);
+        let result = pending.finish_attempt(result);
+        // An earlier mutation failure remains authoritative even if this
+        // continuation later commits. Only the typed failure can own retries.
+        self.poisoned |= was_poisoned || result.is_err();
+        if result.is_err() || was_poisoned { token.pending_transfer = Some(pending); }
+        result
+    }
+
+    /// A chain endpoint is a comparison target, never a native restart permit.
     pub fn verify_original_retention_lineage(
         &mut self, previous: &OriginalUnixRetentionBoundary, current: &OriginalUnixRetentionBoundary,
-        previous_rows: &ContentId, owner_generation: u32, owner_record: &ContentId,
+        previous_rows: &ContentId, current_rows: &ContentId, owner_generation: u32, owner_record: &ContentId,
         unchanged_local_turn: bool,
     ) -> Result<()> {
         self.check_execution()?;
@@ -588,9 +882,78 @@ impl<'n> OriginalUnixRestoredJournal<'n> {
         }
         let interval = &controls[previous.revision as usize..current.revision as usize];
         let first = &interval[0]; let last = interval.last().expect("nonempty control interval");
+        let rows = row_map(&self.expected);
+        let mut endpoint = previous_rows.clone();
+        let witnessed = interval.iter().all(|c| c.control_position.is_some());
+        if witnessed && unchanged_local_turn {
+        for control in interval {
+            if control.before_rows != endpoint {
+                return Err(invalid("retention row witness does not begin at the exact predecessor rows"));
+            }
+            let mapping_key = ("local_state".into(), vec![format!("{}{}", records::RETAIN, control.retention_id)]);
+            let columns = rows.get(&mapping_key).ok_or(invalid("retention witness actual mapping absent"))?;
+            let Some(Value::Text(mapping)) = columns.iter().find(|c| c.name == "value").map(|c| &c.value) else {
+                return Err(invalid("retention witness mapping value type"));
+            };
+            let mapping: Mapping = serde_json::from_str(mapping)?;
+            let release_key = ("local_state".into(), vec![format!("{}{}", records::RELEASE, control.retention_id)]);
+            let release: Option<Release> = rows.get(&release_key).map(|columns| -> Result<_> {
+                let Some(Value::Text(value)) = columns.iter().find(|c| c.name == "value").map(|c| &c.value) else {
+                    return Err(invalid("retention witness release value type"));
+                };
+                Ok(serde_json::from_str(value)?)
+            }).transpose()?;
+            let before: BTreeSet<_> = control.before_fingerprints.iter().cloned().collect();
+            let actual_before_gc: BTreeSet<_> = rows.iter().filter(|((table, _), _)| table == "gc_invalidations")
+                .map(|(key, columns)| -> Result<_> {
+                    Ok((key.1[0].parse::<EntryId>()?, records::row_fingerprint(key, columns)?))
+                }).collect::<Result<Vec<_>>>()?.into_iter().filter_map(|(id, fingerprint)|
+                    before.contains(&fingerprint).then_some(id)).collect();
+            let mut actual_new_gc = BTreeSet::new();
+            if control.action == "retain" {
+                for row in self.expected.iter().filter(|row| row.table() == "gc_marks") {
+                    let key = (row.table().into(), row.primary_key().to_vec());
+                    if !before.contains(&records::row_fingerprint(&key, row.columns())?) { continue; }
+                    let id = row.columns().iter().find(|c| c.name == "content_id").map(|c| &c.value);
+                    if matches!(id, Some(Value::Text(id)) if mapping.pins.keys().any(|pin| pin.as_str() == id)) {
+                        let mark: EntryId = row.primary_key()[0].parse()?;
+                        if !actual_before_gc.contains(&mark) { actual_new_gc.insert(mark); }
+                    }
+                }
+            }
+            if control.before_gc != actual_before_gc || control.new_gc != actual_new_gc {
+                return Err(invalid("retention witness GC additions differ from actual typed mark rows"));
+            }
+            endpoint = control.after_rows(&mapping, release.as_ref())?;
+        }
+        if &endpoint != current_rows {
+            return Err(invalid("retention exact row witness does not end at the closed generation rows"));
+        }
+        }
+        // A preceding maintenance generation preserves its last control's
+        // historical basis. The next generation's first control includes those
+        // append-only maintenance rows in its new basis. Accept that change
+        // only at the exact audited previous complete-row endpoint.
+        let mut maintenance_basis_change=false;
+        if previous.basis.as_ref()!=Some(&first.basis) && previous.revision!=0 {
+            let old=&controls[previous.revision as usize-1];
+            if old.digest().map(Some)?==previous.head && previous.basis.as_ref()==Some(&old.basis)
+                && previous.gc.as_ref()==Some(&gc_digest(&old.after_gc)?) {
+                let connection=&self.journal.as_ref().ok_or(invalid("retention basis actual Journal absent"))?.connection;
+                let maintenance=crate::native_history_retirement::boundary(connection)?;
+                if maintenance.revision!=0 {
+                    for step in crate::native_history_retirement::steps(connection,0,maintenance.revision)? {
+                        if step.generation==old.generation && step.generation_record==old.generation_record
+                            && step.generation<owner_generation && step.after_rows()?==*previous_rows {
+                            maintenance_basis_change=true;
+                        }
+                    }
+                }
+            }
+        }
         if first.previous != previous.head || unchanged_local_turn && first.before_rows != *previous_rows
             || last.digest().map(Some)? != current.head
-            || unchanged_local_turn && previous.basis.as_ref().is_some_and(|basis| basis != &first.basis)
+            || unchanged_local_turn && !maintenance_basis_change && previous.basis.as_ref().is_some_and(|basis| basis != &first.basis)
             || current.basis.as_ref() != Some(&first.basis)
             || unchanged_local_turn && previous.gc.as_ref().is_some_and(|gc| gc_digest(&first.before_gc).ok().as_ref() != Some(gc))
             || current.gc.as_ref() != Some(&gc_digest(&last.after_gc)?)

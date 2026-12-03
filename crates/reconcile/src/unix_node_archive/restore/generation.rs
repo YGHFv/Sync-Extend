@@ -136,6 +136,7 @@ impl OriginalUnixRestoredNode<'_, '_> {
             retention_head: None,
             retention_basis: None,
             retention_gc: None,
+            maintenance_revision: 0, maintenance_head: None,
         };
         self.plan.check_execution()?;
         Ok(record)

@@ -1827,6 +1827,8 @@ fn create_private_directory(path: &Path) -> Result<()> {
 mod node_archive;
 #[cfg(target_os = "linux")]
 mod unix_node_archive;
+#[cfg(target_os = "linux")]
+pub use unix_node_archive::{ClosedOriginalUnixNodeSnapshotPruning, PrunedOriginalUnixNode, UnixNodeSnapshotPruningFailure, UnixNodeHistoryTransferFailure, PreparedOriginalUnixSourceRetirementNode, UnixNodeSourceRetirementFailure,RetiredOriginalUnixNode,CollectedOriginalUnixNode,UnixNodeCasCollectionFailure};
 #[cfg(windows)]
 pub use node_archive::{
     ArchiveBounds, ArchiveRole, CapturedNodeArchive, CreatedNodeCurrentFile, CreatedNodeDataLocks,

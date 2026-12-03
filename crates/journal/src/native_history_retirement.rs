@@ -119,7 +119,8 @@ impl RetirementRecord {
     pub(crate) fn digest(&self)->Result<ContentId>{ crate::storage_inventory::reader::hash(&("sync-extend.native-history-retirement.v1",self)) }
     pub(crate) fn verify(&self, connection:&Connection)->Result<()> {
         check()?; self.mapping.validate()?; self.release.validate()?; self.pruning_transition.verify()?;
-        if self.version!=1 || self.source!=self.mapping.source || self.source_image!=self.mapping.source_image
+        if self.mapping.retirement_request.as_ref().is_some_and(|request| request.snapshot != self.pruning.snapshot_id)
+            || self.version!=1 || self.source!=self.mapping.source || self.source_image!=self.mapping.source_image
             || self.source_catalog!=self.mapping.source_catalog || self.source_rows!=self.mapping.source_rows
             || self.release.mapping!=self.mapping.digest()? || self.release.retention_id!=self.mapping.retention_id
             || !self.release.custody_transferred || self.pruning.space_id!=self.mapping.space

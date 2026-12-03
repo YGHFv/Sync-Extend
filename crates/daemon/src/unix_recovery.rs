@@ -72,6 +72,17 @@ pub(super) enum Action {
         #[arg(long)]
         mapping_digest: ContentId,
     },
+    /// Retire an eligible archived snapshot's exact source hold and collect its unprotected objects.
+    RetireSnapshotStopped {
+        #[arg(long)]
+        request: PathBuf,
+        #[command(flatten)]
+        previous: restore::PreviousGeneration,
+        #[arg(long)]
+        snapshot: sync_extend_core_model::SnapshotId,
+        #[arg(long)]
+        minimum_days: u32,
+    },
     /// Capture an ordinary, clean stopped node without modifying source state.
     CaptureStopped {
         #[arg(long)]
@@ -407,6 +418,7 @@ pub(super) fn run(action: &Action) -> Result<()> {
         }
         Action::RetainStopped { request, previous } => super::print(&restore::run(request, Some(previous), Some(restore::Retention::Retain))?),
         Action::ReleaseStopped { request, previous, retention_id, mapping_digest } => super::print(&restore::run(request, Some(previous), Some(restore::Retention::Release(retention_id, mapping_digest)))?),
+        Action::RetireSnapshotStopped { request, previous, snapshot, minimum_days } => super::print(&restore::run(request, Some(previous), Some(restore::Retention::Retire(snapshot, *minimum_days)))?),
         Action::CaptureStopped { request, output } => super::print(&capture::run(request, output)?),
         Action::MapConfigPreview { request } => {
             super::print(&prepare_mapping(request, None)?.summary)
