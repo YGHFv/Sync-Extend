@@ -2927,6 +2927,19 @@ pub fn execute_fresh_planned_history(
     execute_fresh_metadata(connection, statements, queries, before, after, budget, None)
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(usize)]
+pub enum FreshMetadataMode {
+    Retention = 0,
+    GcMark = 1,
+    GcAuthorization = 2,
+}
+impl From<bool> for FreshMetadataMode {
+    fn from(gc_mark: bool) -> Self {
+        if gc_mark { Self::GcMark } else { Self::Retention }
+    }
+}
+
 pub fn execute_fresh_retention_metadata(
     connection: &rusqlite::Connection,
     statements: &[OriginalSqliteStatement],
@@ -2934,7 +2947,7 @@ pub fn execute_fresh_retention_metadata(
     before: &[OriginalSqliteRows],
     after: &[OriginalSqliteRows],
     budget: OriginalSqliteReadBudget,
-    gc_mark: bool,
+    mode: impl Into<FreshMetadataMode>,
 ) -> io::Result<()> {
     execute_fresh_metadata(
         connection,
@@ -2943,7 +2956,7 @@ pub fn execute_fresh_retention_metadata(
         before,
         after,
         budget,
-        Some(gc_mark),
+        Some(mode.into()),
     )
 }
 
@@ -2965,12 +2978,11 @@ unsafe extern "C" fn retention_dml(
         }
         // SAFETY: SQLite owns this terminated table identifier during authorization.
         let table = unsafe { CStr::from_ptr(first) }.to_bytes();
-        let gc_mark = !data.is_null();
-        let allowed = if gc_mark {
-            (action == ffi::SQLITE_INSERT && matches!(table, b"gc_marks" | b"gc_clock"))
-                || (action == ffi::SQLITE_UPDATE && table == b"gc_clock")
-        } else {
-            action == ffi::SQLITE_INSERT && table == b"local_state"
+        let allowed = match data.addr() {
+            0 => action == ffi::SQLITE_INSERT && table == b"local_state",
+            mode @ (1 | 2) => (table == b"gc_clock" && matches!(action, ffi::SQLITE_INSERT | ffi::SQLITE_UPDATE))
+                || (action == ffi::SQLITE_INSERT && matches!((mode, table), (1, b"gc_marks") | (2, b"gc_authorizations"))),
+            _ => false,
         };
         if !allowed {
             return ffi::SQLITE_DENY;
@@ -2980,13 +2992,9 @@ unsafe extern "C" fn retention_dml(
     unsafe { authorize_dml(ptr::null_mut(), action, first, second, database, origin) }
 }
 impl<'a> RetentionDmlAuthorization<'a> {
-    fn install(connection: &'a rusqlite::Connection, gc_mark: bool) -> io::Result<Self> {
-        let mode = if gc_mark {
-            std::ptr::dangling_mut::<std::ffi::c_void>()
-        } else {
-            ptr::null_mut()
-        };
-        // SAFETY: callback uses data only as a mode bit and never dereferences it.
+    fn install(connection: &'a rusqlite::Connection, mode: FreshMetadataMode) -> io::Result<Self> {
+        let mode = std::ptr::without_provenance_mut(mode as usize);
+        // SAFETY: callback uses data only as a mode selector and never dereferences it.
         let result =
             unsafe { ffi::sqlite3_set_authorizer(connection.handle(), Some(retention_dml), mode) };
         if result != ffi::SQLITE_OK {
@@ -3011,7 +3019,7 @@ fn execute_fresh_metadata(
     before: &[OriginalSqliteRows],
     after: &[OriginalSqliteRows],
     budget: OriginalSqliteReadBudget,
-    metadata_mode: Option<bool>,
+    metadata_mode: Option<FreshMetadataMode>,
 ) -> io::Result<()> {
     if statements.is_empty()
         || statements.len() > 1024

@@ -117,6 +117,24 @@ impl Journal {
     where
         E: From<JournalError>,
     {
+        self.with_gc_authorization_id(space, id, ttl_secs, max_entries, now, inspect, || {
+            EntryId::random().map_err(JournalError::from)
+        })
+    }
+
+    pub(crate) fn with_gc_authorization_id<T, E>(
+        &self,
+        space: &SpaceId,
+        id: &EntryId,
+        ttl_secs: u64,
+        max_entries: usize,
+        now: impl Fn() -> std::result::Result<u64, E>,
+        inspect: impl FnOnce(&GcMark) -> std::result::Result<(T, GcBoundary), E>,
+        issue_id: impl FnOnce() -> Result<EntryId>,
+    ) -> std::result::Result<(T, GcAuthorizationAudit), E>
+    where
+        E: From<JournalError>,
+    {
         gc_authorization_expiry(0, ttl_secs)?;
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
             .map_err(JournalError::from)?;
@@ -135,7 +153,7 @@ impl Journal {
         }
         let intent = GcAuthorization {
             format_version: FORMAT_VERSION,
-            authorization_id: EntryId::random().map_err(JournalError::from)?,
+            authorization_id: issue_id()?,
             mark_hash: ContentId::hash(
                 serde_json::to_string(&mark)
                     .map_err(JournalError::from)?

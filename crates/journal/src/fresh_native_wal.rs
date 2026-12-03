@@ -507,7 +507,7 @@ impl FreshNativeWalConnection {
         before: &[sync_extend_platform_fs::OriginalSqliteRows],
         after: &[sync_extend_platform_fs::OriginalSqliteRows],
         budget: sync_extend_platform_fs::OriginalSqliteReadBudget,
-        gc_mark: bool,
+        mode: impl Into<sync_extend_platform_fs::FreshMetadataMode>,
     ) -> io::Result<()> {
         self.verify_retention_lease(lease)?;
         if statements.len() > 1024
@@ -541,7 +541,7 @@ impl FreshNativeWalConnection {
             .as_ref()
             .ok_or_else(|| io::Error::other("retention connection closed"))?;
         let result = sync_extend_platform_fs::execute_fresh_retention_metadata(
-            connection, statements, queries, before, after, budget, gc_mark,
+            connection, statements, queries, before, after, budget, mode,
         );
         if result.is_err() {
             self.io_ref().poison();

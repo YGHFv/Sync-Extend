@@ -124,6 +124,15 @@ pub enum Action {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4194304))]
         max_object_bytes: u32,
     },
+    /// Authorize a live recovered GC mark on the original fixed local CAS.
+    AuthorizeGcMark {
+        #[arg(long)]
+        mark: sync_extend_core_model::EntryId,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4194304))]
+        max_object_bytes: u32,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=3600))]
+        ttl_secs: u64,
+    },
     /// Map an explicitly captured config to new absolute roots; no install.
     MapConfig {
         #[arg(long)]
@@ -1115,6 +1124,21 @@ pub fn run(descriptor_path: &Path, action: Action) -> Result<(), Box<dyn std::er
                 "gc_mark": inspected, "max_object_bytes": max_object_bytes,
                 "closed_history_chain": closed_history_chain, "next_descriptor": next,
                 "deletion_authorized": false, "physical_disposal_executed": false,
+            }))?;
+        }
+        Action::AuthorizeGcMark { mark, max_object_bytes, ttl_secs } => {
+            let mut local = archive.open_recovered_history_operation(
+                &descriptor.worktree, &descriptor.data, &descriptor.original_frames,
+                &descriptor.restore_ledger, &descriptor.history_chain, descriptor.inspection(),
+                descriptor.ledger(), RecoveredHistoryOperation::AuthorizeGcMark { mark: &mark, max_object_bytes, ttl_secs },
+            )?;
+            let authorization = local.authorize_history_gc(&mark, max_object_bytes, ttl_secs)?;
+            let closed_history_chain = local.close()?;
+            let next = descriptor.next(closed_history_chain.clone())?;
+            print(&serde_json::json!({
+                "gc_authorization": authorization, "max_object_bytes": max_object_bytes,
+                "closed_history_chain": closed_history_chain, "next_descriptor": next,
+                "physical_disposal_executed": false,
             }))?;
         }
         Action::ObservePins {

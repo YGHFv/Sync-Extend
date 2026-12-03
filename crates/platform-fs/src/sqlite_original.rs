@@ -18,4 +18,4 @@ pub use scoped_vfs::{
 };
 
 pub use scoped_vfs::execute_fresh_planned_history;
-pub use scoped_vfs::execute_fresh_retention_metadata;
+pub use scoped_vfs::{execute_fresh_retention_metadata, FreshMetadataMode};

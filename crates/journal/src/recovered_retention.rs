@@ -434,6 +434,16 @@ impl JournalBackupImage {
         })
     }
 
+    pub fn preflight_recovered_gc_authorization(&self, space: &SpaceId, mark: &EntryId, bounds: NodeInspectionBounds) -> Result<()> {
+        self.with_audited_readonly(space, bounds, |connection| {
+            let view = crate::JournalReadView { connection, dav_read_charge_cache: None };
+            if view.gc_authorizations(space, &view.gc_marks(space)?)?.iter().any(|auth| auth.intent.mark.mark_id == *mark) {
+                return Err(JournalError::Invariant("GC mark already has an authorization"));
+            }
+            Ok(())
+        })
+    }
+
     pub fn inspect_recovered_gc_mark(
         &self,
         space: &SpaceId,

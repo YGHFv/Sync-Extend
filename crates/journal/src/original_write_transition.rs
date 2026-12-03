@@ -870,6 +870,14 @@ fn original_history_diff(
     after: &[crate::JournalStoredRow],
     allow_unchanged: bool,
 ) -> Result<Vec<sync_extend_platform_fs::OriginalSqliteStatement>> {
+    metadata_history_diff(before, after, allow_unchanged, false)
+}
+fn metadata_history_diff(
+    before: &[crate::JournalStoredRow],
+    after: &[crate::JournalStoredRow],
+    allow_unchanged: bool,
+    gc_authorization: bool,
+) -> Result<Vec<sync_extend_platform_fs::OriginalSqliteStatement>> {
     use crate::JournalStorageColumnValue as Value;
     use std::collections::BTreeMap;
     fn key(row: &crate::JournalStoredRow) -> (String, Vec<String>) {
@@ -975,7 +983,9 @@ fn original_history_diff(
         "local_state",
         "gc_clock",
         "gc_marks",
+        "gc_authorizations",
     ] {
+        if table == "gc_authorizations" && !gc_authorization { continue; }
         for (key, row) in new.iter().filter(|(k, _)| k.0 == table) {
             if old.get(key).is_some_and(|old| *old == *row) {
                 continue;
@@ -1063,7 +1073,7 @@ fn original_history_diff(
         }
     }
     for (key, row) in &new {
-        if !allowed(&key.0) && old.get(key) != Some(row) {
+        if !allowed(&key.0) && !(gc_authorization && key.0 == "gc_authorizations") && old.get(key) != Some(row) {
             return Err(JournalError::Invariant(
                 "original history changes another owner family",
             ));
@@ -1427,11 +1437,12 @@ fn recovered_gc_rows(
     space: &SpaceId,
     bounds: NodeInspectionBounds,
 ) -> Result<(OriginalSqliteRows, Vec<OriginalSqliteRows>)> {
-    const TABLES: [&str; 4] = [
+    const TABLES: [&str; 5] = [
         "gc_clock",
         "gc_marks",
         "gc_cancellations",
         "gc_invalidations",
+        "gc_authorizations",
     ];
     image.with_audited_readonly(space, bounds, |connection| {
         let mut aggregate = ExpectedAggregate { rows: 0, bytes: 0 };
@@ -1439,7 +1450,7 @@ fn recovered_gc_rows(
             &mut connection.prepare(
                 "SELECT type,name,tbl_name,sql FROM main.sqlite_schema
                  WHERE type='table' AND name IN
-                 ('gc_clock','gc_marks','gc_cancellations','gc_invalidations')
+                 ('gc_clock','gc_marks','gc_cancellations','gc_invalidations','gc_authorizations')
                  ORDER BY type,name",
             )?,
             bounds,
@@ -1479,6 +1490,7 @@ fn recovered_gc_rows(
 pub enum RecoveredMetadataOutcome {
     Retention(crate::RecoveredRetentionAudit),
     GcMark(crate::GcMarkAudit),
+    GcAuthorization(crate::GcAuthorization),
 }
 
 /// An actual held WAL owner is mandatory. An immutable image, row, digest or
@@ -1491,7 +1503,7 @@ pub struct RecoveredRetentionPlan {
     after: Vec<OriginalSqliteRows>,
     budget: OriginalSqliteReadBudget,
     before_image: ContentId,
-    gc_mark: bool,
+    mode: sync_extend_platform_fs::FreshMetadataMode,
     outcome: RecoveredMetadataOutcome,
 }
 impl RecoveredRetentionPlan {
@@ -1512,7 +1524,7 @@ impl RecoveredRetentionPlan {
             &self.before,
             &self.after,
             self.budget,
-            self.gc_mark,
+            self.mode,
         )?;
         Ok(self.outcome)
     }
@@ -1593,6 +1605,16 @@ impl JournalBackupImage {
             RecoveredMetadataOutcome::GcMark(audit) => RecoveredMetadataOutcome::GcMark(
                 planner.mark_gc_object(&audit.intent, bounds.max_entries)?,
             ),
+            RecoveredMetadataOutcome::GcAuthorization(intent) => {
+                let ttl_ms = intent.expires_at_ms.checked_sub(intent.authorized_at_ms)
+                    .ok_or(JournalError::Invariant("recovered GC authorization TTL"))?;
+                let (_, audit) = planner.with_gc_authorization_id(
+                    space, &intent.mark.mark_id, ttl_ms / 1000, bounds.max_entries,
+                    || Ok::<_, JournalError>(intent.authorized_at_ms),
+                    |_| Ok(((), intent.boundary.clone())), || Ok(intent.authorization_id.clone()),
+                )?;
+                RecoveredMetadataOutcome::GcAuthorization(audit.intent)
+            }
         };
         if serde_json::to_vec(&planned)? != serde_json::to_vec(outcome)? {
             return Err(JournalError::Invariant(
@@ -1616,7 +1638,7 @@ impl JournalBackupImage {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
         lease: sync_extend_platform_fs::FreshNativeRetentionLease,
-        gc_mark: bool,
+        mode: impl Into<sync_extend_platform_fs::FreshMetadataMode>,
         change: impl FnOnce(&mut Journal) -> Result<RecoveredMetadataOutcome>,
     ) -> Result<RecoveredRetentionPlan> {
         let (queries, before) = recovered_complete_image_rows(self, space, bounds)?;
@@ -1639,7 +1661,9 @@ impl JournalBackupImage {
         let before_audit = audit(&planner)?;
         let outcome = change(&mut planner)?;
         let after_audit = audit(&planner)?;
-        let statements = original_history_diff(&before_audit.rows, &after_audit.rows, false)?;
+        let mode = mode.into();
+        let statements = metadata_history_diff(&before_audit.rows, &after_audit.rows, false,
+            mode == sync_extend_platform_fs::FreshMetadataMode::GcAuthorization)?;
         let mut aggregate = ExpectedAggregate { rows: 0, bytes: 0 };
         let after = queries
             .iter()
@@ -1670,7 +1694,7 @@ impl JournalBackupImage {
                 max_seconds: bounds.max_query_time.as_secs(),
             },
             before_image: ContentId::hash(self.bytes()),
-            gc_mark,
+            mode,
             outcome,
         })
     }
@@ -1732,6 +1756,20 @@ impl JournalBackupImage {
         })
     }
 
+    pub fn plan_recovered_gc_authorization(
+        &self, lease: sync_extend_platform_fs::FreshNativeRetentionLease, mark: &crate::GcMark,
+        boundary: crate::GcBoundary, ttl_secs: u64, now: u64, bounds: NodeInspectionBounds,
+    ) -> Result<RecoveredRetentionPlan> {
+        self.plan_recovered_metadata(&mark.space_id, bounds, lease, sync_extend_platform_fs::FreshMetadataMode::GcAuthorization, |planner| {
+            let (_, audit) = planner.with_gc_authorization(&mark.space_id, &mark.mark_id, ttl_secs,
+                bounds.max_entries, || Ok::<_, JournalError>(now), |current| {
+                    if current != mark { return Err(JournalError::Invariant("recovered GC authorization mark differs")); }
+                    Ok(((), boundary))
+                })?;
+            Ok(RecoveredMetadataOutcome::GcAuthorization(audit.intent))
+        })
+    }
+
     /// Admission uses the original Journal GC planner. Its actual CAS observation
     /// must already be held by the recovered session while this lease executes.
     pub fn plan_recovered_gc_mark(
@@ -1770,7 +1808,7 @@ impl JournalBackupImage {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
     ) -> Result<()> {
-        self.audit_recovered_history_extension_inner(baseline, space, bounds, false)
+        self.audit_recovered_history_extension_inner(baseline, space, bounds, false, false)
     }
 
     /// The same complete extension audit, except that a genuinely unchanged
@@ -1782,7 +1820,11 @@ impl JournalBackupImage {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
     ) -> Result<()> {
-        self.audit_recovered_history_extension_inner(baseline, space, bounds, true)
+        self.audit_recovered_history_extension_inner(baseline, space, bounds, true, false)
+    }
+
+    pub fn audit_recovered_metadata_extension(&self, baseline: &JournalBackupImage, space: &SpaceId, bounds: NodeInspectionBounds) -> Result<()> {
+        self.audit_recovered_history_extension_inner(baseline, space, bounds, false, true)
     }
 
     fn audit_recovered_history_extension_inner(
@@ -1791,6 +1833,7 @@ impl JournalBackupImage {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
         allow_unchanged: bool,
+        gc_authorization: bool,
     ) -> Result<()> {
         fn rows(
             image: &JournalBackupImage,
@@ -1878,7 +1921,7 @@ impl JournalBackupImage {
             snapshot.rollback()?;
             audit
         };
-        let _ = original_history_diff(&old_audit.rows, &new_audit.rows, allow_unchanged)?;
+        let _ = metadata_history_diff(&old_audit.rows, &new_audit.rows, allow_unchanged, gc_authorization)?;
         Ok(())
     }
 }

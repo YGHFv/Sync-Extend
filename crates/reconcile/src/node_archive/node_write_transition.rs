@@ -8402,6 +8402,8 @@ impl FreshRecoveredNodeWalV2Session {
                     "read-only continuation changed native rows without history",
                 ));
             }
+        } else if self.metadata_count != 0 {
+            final_image.audit_recovered_metadata_extension(&baseline, &self.space, self.bounds)?;
         } else {
             final_image.audit_recovered_history_extension_allow_unchanged(
                 &baseline,
@@ -9352,11 +9354,11 @@ impl super::VerifiedNodeStateArchive {
                 &older.record.session,
                 &newer.record.session,
             )?;
-            normalized.audit_recovered_history_extension_allow_unchanged(
-                &older.baseline,
-                self.space(),
-                bounds,
-            )?;
+            if older.metadata.is_some() {
+                normalized.audit_recovered_metadata_extension(&older.baseline, self.space(), bounds)?;
+            } else {
+                normalized.audit_recovered_history_extension_allow_unchanged(&older.baseline, self.space(), bounds)?;
+            }
             let epoch = newer
                 .record
                 .epoch
@@ -9555,7 +9557,11 @@ impl super::VerifiedNodeStateArchive {
             self.space(),
             bounds,
         )?;
-        image.audit_recovered_history_extension_allow_unchanged(baseline, self.space(), bounds)?;
+        if generations[0].metadata.is_some() {
+            image.audit_recovered_metadata_extension(baseline, self.space(), bounds)?;
+        } else {
+            image.audit_recovered_history_extension_allow_unchanged(baseline, self.space(), bounds)?;
+        }
         live_retention::verify_chain_metadata_sql(self, &generations, &image, &retained, bounds)?;
         read.external.extend(owner_evidence);
         read.locks.extend(owner_locks);

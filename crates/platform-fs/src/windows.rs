@@ -826,4 +826,4 @@ pub use sqlite_payload_allocation::{
     OriginalSqlitePayloadAllocationFailure,
 };
 
-pub use sqlite_original::{execute_fresh_planned_history, execute_fresh_retention_metadata};
+pub use sqlite_original::{execute_fresh_planned_history, execute_fresh_retention_metadata, FreshMetadataMode};
