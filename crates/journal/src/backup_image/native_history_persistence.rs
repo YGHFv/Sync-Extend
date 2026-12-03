@@ -272,7 +272,9 @@ pub(crate) fn bounded_digest<T: Serialize>(value: &T, max: u64) -> Result<(Conte
     let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, writer);
     let encoded = (|| -> Result<()> {
         serde_json::to_writer(&mut buffered, value)?;
-        buffered.flush()?;
+        // Preserve to_writer's Json wrapper for encoded-cap/inner-check IO
+        // failures even when the final buffered suffix is drained explicitly.
+        buffered.flush().map_err(serde_json::Error::io)?;
         super::inspection_deadline::check()?;
         Ok(())
     })();

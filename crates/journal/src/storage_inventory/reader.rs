@@ -77,7 +77,9 @@ pub(crate) fn hash<T: Serialize>(value: &T) -> Result<ContentId> {
     );
     let encoded = (|| -> Result<()> {
         serde_json::to_writer(&mut buffered, value)?;
-        std::io::Write::flush(&mut buffered)?;
+        // Writer failures remain serialization errors, as with to_writer's
+        // direct writes before buffering; the terminal check stays separate.
+        std::io::Write::flush(&mut buffered).map_err(serde_json::Error::io)?;
         crate::backup_image::inspection_deadline::check()?;
         Ok(())
     })();
