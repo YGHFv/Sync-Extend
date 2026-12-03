@@ -86,6 +86,10 @@ struct InstalledConfigRequest {
 
 #[derive(Serialize)]
 pub(super) struct RestoreResult {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    retention_id: Option<sync_extend_core_model::EntryId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mapping_digest: Option<ContentId>,
     format_version: u32,
     request_digest: ContentId,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -422,7 +426,11 @@ fn runtime_failure(
     }
 }
 
-pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>) -> Result<RestoreResult> {
+pub(super) enum Retention<'a> {
+    Retain,
+    Release(&'a sync_extend_core_model::EntryId, &'a ContentId),
+}
+pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>, retention: Option<Retention<'_>>) -> Result<RestoreResult> {
     normal_absolute(path)?;
     let started = Instant::now();
     let mut deadline = started + Duration::from_millis(60_000);
@@ -589,8 +597,9 @@ pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>) -> Result<
                 Ok(())
             })
         };
+        let mut retention_result = None;
         let closed = if let Some(prior) = previous {
-            let resumed = archive
+            let mut resumed = archive
                 .reacquire_unix_generation_until(
                     owner,
                     &request.new_data,
@@ -602,7 +611,15 @@ pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>) -> Result<
                     deadline,
                 )
                 .map_err(|failure| resume_failure(failure, None, &mut inputs))?;
-            if let Err(first) = check_inputs(&inputs) {
+            let operation = check_inputs(&inputs).and_then(|()| {
+                retention_result = match retention {
+                    None => return Ok(()),
+                    Some(Retention::Retain) => Some(resumed.retain_history_members()?),
+                    Some(Retention::Release(id, digest)) => Some(resumed.release_history_members(id, digest)?),
+                };
+                check_inputs(&inputs)
+            });
+            if let Err(first) = operation {
                 return match resumed.close_retaining() {
                     Ok(closed) => Err(Box::new(FinalFailure {
                         first,
@@ -650,6 +667,8 @@ pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>) -> Result<
                 .ok_or("actual closed generation record absent")?;
             remaining(deadline)?;
             Ok(RestoreResult {
+                retention_id: retention_result.as_ref().map(|(id, _)| id.clone()),
+                mapping_digest: retention_result.map(|(_, digest)| digest),
                 format_version: 1,
                 request_digest,
                 previous_generation_record_digest: previous

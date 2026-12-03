@@ -18,6 +18,8 @@ mod local_commit;
 mod physical;
 mod planner;
 mod planner_close;
+mod retention;
+pub use retention::{OriginalUnixHistoryRetention, OriginalUnixRetainedMember, OriginalUnixRetentionBoundary};
 pub use local_commit::PreparedOriginalUnixLocalCommit;
 pub use planner_close::OriginalUnixPlannerCloseFailure;
 

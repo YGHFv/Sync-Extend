@@ -118,6 +118,21 @@ impl<'n> AcquiredUnixChildDirectory<'n> {
     }
 }
 impl ObservedUnixNativeFile<'_> {
+    pub(super) fn retention_ancestry(
+        &self,
+        namespace: &super::namespace::NamespaceLoan<'_>,
+        root: &AnchoredParent,
+        relative: &str,
+    ) -> io::Result<()> {
+        self.verify()?;
+        if !self.namespace.same_original(namespace) {
+            return Err(refuse("retention member has a different original namespace"));
+        }
+        retention_ancestry(
+            self.parent.as_ref().ok_or_else(|| refuse("retention member parent closed"))?,
+            &self.component, root, relative,
+        )
+    }
     /// End an old polling observation after external edits. This proves only
     /// descriptor closure, never that its former path/content is unchanged.
     pub fn end_observation(
@@ -238,6 +253,66 @@ impl ObservedUnixNativeFile<'_> {
             }
         }
         close.finish()
+    }
+}
+
+// Both arguments are live retained ancestor chains, not reported keys. The
+// root itself is separately required to be the exact parent borrowed by VFS.
+pub(super) fn retention_ancestry(
+    parent: &AnchoredParent, name: &CString, root: &AnchoredParent, relative: &str,
+) -> io::Result<()> {
+    parent.verify()?;
+    root.verify()?;
+    let parts: Vec<_> = relative.split('/').collect();
+    if parts.is_empty() || parts.len() > 64 || parts.iter().any(|p| component(OsStr::new(p)).is_err())
+        || name.to_bytes() != parts.last().expect("nonempty member path").as_bytes()
+        || parent.directories.len() != root.directories.len() + parts.len() - 1
+    {
+        return Err(refuse("retention member relative ancestry differs"));
+    }
+    for (actual, original) in parent.directories.iter().zip(&root.directories) {
+        // fstat and mount observations are obtained from both still held FDs.
+        if observe_fd(actual.file.as_raw_fd())? != observe_fd(original.file.as_raw_fd())?
+            || mount_identity::mount_id(actual.file.as_raw_fd())?
+                != mount_identity::mount_id(original.file.as_raw_fd())?
+            || actual.component != original.component
+        {
+            return Err(refuse("retention member is outside the original held root"));
+        }
+    }
+    for (ancestor, part) in parent.directories[root.directories.len()..].iter().zip(&parts) {
+        if ancestor.component.as_ref().map(|n| n.to_bytes()) != Some(part.as_bytes()) {
+            return Err(refuse("retention member actual component differs"));
+        }
+    }
+    parent.verify()?;
+    root.verify()
+}
+
+impl super::SealedUnixNativeFile<'_> {
+    pub(super) fn retention_ancestry(
+        &self, namespace: &super::namespace::NamespaceLoan<'_>, root: &AnchoredParent, relative: &str,
+    ) -> io::Result<()> {
+        self.verify()?;
+        if !self.original.namespace.same_original(namespace) {
+            return Err(refuse("retention creator has a different original namespace"));
+        }
+        retention_ancestry(&self.original.original.parent, &self.original.original.component, root, relative)
+    }
+
+    /// Read the same sealed creator; this does not acquire another descriptor.
+    pub fn read_retention_member(&self) -> io::Result<Vec<u8>> {
+        self.verify()?;
+        let length = usize::try_from(self.bytes()?).map_err(|_| refuse("retention creator length"))?;
+        if length == 0 || length > 4 * 1024 * 1024 {
+            return Err(refuse("bounded nonempty retention creator required"));
+        }
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).map_err(|_| refuse("retention creator allocation"))?;
+        bytes.resize(length, 0);
+        self.original.original.file.read_exact_at(&mut bytes, 0)?;
+        self.verify()?;
+        Ok(bytes)
     }
 }
 

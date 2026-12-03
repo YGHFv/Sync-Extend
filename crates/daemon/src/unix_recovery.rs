@@ -54,6 +54,24 @@ pub(super) enum Action {
         #[command(flatten)]
         previous: restore::PreviousGeneration,
     },
+    /// Pin the stopped generation's original CAS members until an explicit successor release.
+    RetainStopped {
+        #[arg(long)]
+        request: PathBuf,
+        #[command(flatten)]
+        previous: restore::PreviousGeneration,
+    },
+    /// Release one exact mapping after verifying its original members in a later generation.
+    ReleaseStopped {
+        #[arg(long)]
+        request: PathBuf,
+        #[command(flatten)]
+        previous: restore::PreviousGeneration,
+        #[arg(long)]
+        retention_id: sync_extend_core_model::EntryId,
+        #[arg(long)]
+        mapping_digest: ContentId,
+    },
     /// Capture an ordinary, clean stopped node without modifying source state.
     CaptureStopped {
         #[arg(long)]
@@ -383,10 +401,12 @@ pub(super) fn run(action: &Action) -> Result<()> {
                 }
             }
         }
-        Action::RestoreStopped { request } => super::print(&restore::run(request, None)?),
+        Action::RestoreStopped { request } => super::print(&restore::run(request, None, None)?),
         Action::ResumeStopped { request, previous } => {
-            super::print(&restore::run(request, Some(previous))?)
+            super::print(&restore::run(request, Some(previous), None)?)
         }
+        Action::RetainStopped { request, previous } => super::print(&restore::run(request, Some(previous), Some(restore::Retention::Retain))?),
+        Action::ReleaseStopped { request, previous, retention_id, mapping_digest } => super::print(&restore::run(request, Some(previous), Some(restore::Retention::Release(retention_id, mapping_digest)))?),
         Action::CaptureStopped { request, output } => super::print(&capture::run(request, output)?),
         Action::MapConfigPreview { request } => {
             super::print(&prepare_mapping(request, None)?.summary)

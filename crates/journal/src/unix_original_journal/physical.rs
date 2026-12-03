@@ -157,7 +157,7 @@ fn effective_reserved_bytes(connection: &Connection) -> Result<u8> {
     u8::try_from(reserved).map_err(|_| JournalError::Invariant("original Unix physical effective reserved byte count overflow"))
 }
 
-fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mutation; 9]) -> Result<[u64; 4]> {
+fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mutation]) -> Result<[u64; 4]> {
     if crate::SCHEMA_VERSION != CATALOG_VERSION || crate::backup_image::validate(connection)? != CATALOG_VERSION {
         return Err(JournalError::Invariant("original Unix physical catalog version differs"));
     }
@@ -183,7 +183,7 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
          FROM main.sqlite_schema s LEFT JOIN dbstat('main') d ON d.name=s.name
          WHERE s.type IN ('table','index') AND s.rootpage>0 AND s.tbl_name IN
          ('operations','snapshots','snapshot_objects','current_manifests','receive_cursors','gc_invalidations',
-          'rename_observations','deletion_retention_clock','deletion_retention_observations')
+          'rename_observations','deletion_retention_clock','deletion_retention_observations','local_state')
          GROUP BY s.tbl_name,s.name ORDER BY s.tbl_name,s.name"
     )?;
     let mut rows = query.query([])?;
@@ -195,8 +195,9 @@ fn required(connection: &Connection, extents: [(u64, u64); 4], changes: &mut [Mu
         let ValueRef::Text(table) = row.get_ref(0)? else {
             return Err(JournalError::Invariant("actual physical tree table type"));
         };
-        let change = changes.iter_mut().find(|change| change.table.as_bytes() == table)
-            .ok_or(JournalError::Invariant("actual physical mutable tree absent"))?;
+        let Some(change) = changes.iter_mut().find(|change| change.table.as_bytes() == table) else {
+            continue;
+        };
         let old_pages = crate::sql_u64(row, 1)?;
         let depth = crate::sql_u64(row, 2)?;
         if old_pages == 0 || depth == 0 || depth > old_pages || crate::sql_u64(row, 3)? != 0 {
@@ -255,7 +256,15 @@ impl OriginalUnixRestoredJournal<'_> {
         self.require_physical_mutations(changes)
     }
 
-    fn require_physical_mutations(&mut self, mut changes: [Mutation; 9]) -> Result<()> {
+    pub(super) fn require_retention_physical(&mut self, bytes: u64, new_marks: &[String]) -> Result<()> {
+        let mut metadata = Mutation::new("local_state", 2, MutationKind::Insert);
+        metadata.record = add(bytes, 9 + 27 + 256 + 17)?;
+        let mut invalidations = Mutation::new("gc_invalidations", count(new_marks.len())?, MutationKind::Insert);
+        for mark in new_marks { invalidations.record = invalidations.record.max(add(35, count(mark.len())?)?); }
+        self.require_physical_mutations([metadata, invalidations])
+    }
+
+    fn require_physical_mutations<const N: usize>(&mut self, mut changes: [Mutation; N]) -> Result<()> {
         check()?;
         let loan = self.io.as_ref().ok_or(JournalError::Invariant("actual physical IO absent"))?.session_loan()?;
         let extents = loan.file_extents()?;

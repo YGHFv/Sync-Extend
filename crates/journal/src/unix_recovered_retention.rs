@@ -3,7 +3,8 @@
 //! Stored keys, generation digests and source rows never reconstruct a native
 //! owner, original descriptor, close receipt or permission to release an object.
 //! Actual original-generation/member verification belongs to the retained native
-//! producer. This module exposes no retain/release writer or ordered-tag API.
+//! producer. The Linux original-Journal child owns the native writer; this
+//! portable decoder never restores its session or member-close permissions.
 use crate::{JournalError, JournalStorageColumnValue, JournalStoredRow, Result};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
@@ -13,11 +14,37 @@ use sync_extend_core_model::{ContentId, DeviceId, EntryId, SnapshotId, SpaceId};
 pub(crate) const PREFIX: &str = "unix_recovered_history_";
 pub(crate) const RETAIN: &str = "unix_recovered_history_retain:v1:";
 pub(crate) const RELEASE: &str = "unix_recovered_history_release:v1:";
+pub(crate) const CONTROL: &str = "unix_recovered_history_control:v1:";
+pub(crate) const MAX_CONTROLS: u32 = 256;
 const MAX_RECORD_BYTES: usize = 65_536;
 const MAX_RECORDS: usize = 128;
 const MAX_PINS: usize = 512;
 const MAX_CHUNK_BYTES: u32 = 4 * 1024 * 1024;
-type NativeKey = (u64, u64, u32);
+pub(crate) type NativeKey = (u64, u64, u32);
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct UnixRecoveredRetentionControl {
+    pub(crate) revision: u32,
+    pub(crate) previous: Option<ContentId>,
+    pub(crate) action: String,
+    pub(crate) retention_id: EntryId,
+    pub(crate) mapping: ContentId,
+    pub(crate) generation: u32,
+    pub(crate) generation_record: ContentId,
+    pub(crate) before_rows: ContentId,
+    pub(crate) after_effect_rows: ContentId,
+    pub(crate) basis: ContentId,
+    pub(crate) before_gc: BTreeSet<EntryId>,
+    pub(crate) after_gc: BTreeSet<EntryId>,
+    pub(crate) new_gc: BTreeSet<EntryId>,
+    pub(crate) members: BTreeMap<ContentId, (NativeKey, NativeKey)>,
+}
+impl UnixRecoveredRetentionControl {
+    pub(crate) fn digest(&self) -> Result<ContentId> {
+        Ok(ContentId::hash(&serde_json::to_vec(self)?))
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -95,15 +122,15 @@ fn keys(value: &[NativeKey; 7]) -> Result<()> {
 }
 
 impl UnixRecoveredRetentionMapping {
-    fn digest(&self) -> Result<ContentId> {
+    pub(crate) fn digest(&self) -> Result<ContentId> {
         Ok(ContentId::hash(&serde_json::to_vec(self)?))
     }
 
-    fn pins_digest(&self) -> Result<ContentId> {
+    pub(crate) fn pins_digest(&self) -> Result<ContentId> {
         Ok(ContentId::hash(&serde_json::to_vec(&self.pins)?))
     }
 
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         keys(&self.native_keys)?;
         if self.tag != "sync-extend.unix-recovered-retention.v1"
             || self.generation >= 64
@@ -128,10 +155,10 @@ impl UnixRecoveredRetentionMapping {
 }
 
 impl UnixRecoveredRetentionRelease {
-    fn validate(&self) -> Result<()> {
+    pub(crate) fn validate(&self) -> Result<()> {
         keys(&self.native_keys)?;
         crate::sql_integer(self.released_at_ms)?;
-        if self.tag != "sync-extend.unix-recovered-retention-release.v1"
+        if !matches!(self.tag.as_str(), "sync-extend.unix-recovered-retention-release.v1" | "sync-extend.unix-recovered-retention-release.v2" | "sync-extend.unix-recovered-retention-release.successor.v1")
             || self.generation >= 64
             || serde_json::to_vec(self)?.len() > MAX_RECORD_BYTES
         {
@@ -145,13 +172,14 @@ impl UnixRecoveredRetentionRelease {
 struct Records {
     mappings: BTreeMap<EntryId, UnixRecoveredRetentionMapping>,
     releases: BTreeMap<EntryId, UnixRecoveredRetentionRelease>,
+    controls: BTreeMap<u32, UnixRecoveredRetentionControl>,
     count: usize,
 }
 
 impl Records {
     fn insert(&mut self, key: &str, value: &str) -> Result<()> {
         self.count += 1;
-        if self.count > MAX_RECORDS * 2 || key.len() > 256
+        if self.count > MAX_RECORDS * 2 + MAX_CONTROLS as usize || key.len() > 256
             || value.is_empty() || value.len() > MAX_RECORD_BYTES
         {
             return Err(invalid());
@@ -174,6 +202,22 @@ impl Records {
             {
                 return Err(invalid());
             }
+        } else if let Some(revision) = key.strip_prefix(CONTROL) {
+            let control: UnixRecoveredRetentionControl = serde_json::from_str(value)?;
+            if revision != format!("{:04}", control.revision)
+                || !(1..=MAX_CONTROLS).contains(&control.revision)
+                || control.generation >= 64
+                || !matches!(control.action.as_str(), "retain" | "release")
+                || control.members.is_empty() || control.members.len() > MAX_PINS
+                || control.members.values().any(|(member, parent)| !valid_key(member) || !valid_key(parent))
+                || control.before_gc.len() > sync_extend_core_model::limits::MAX_ENTRIES
+                || control.after_gc.len() > sync_extend_core_model::limits::MAX_ENTRIES
+                || control.new_gc.len() > sync_extend_core_model::limits::MAX_ENTRIES
+                || control.after_gc != control.before_gc.union(&control.new_gc).cloned().collect::<BTreeSet<_>>()
+                || !control.before_gc.is_disjoint(&control.new_gc)
+                || serde_json::to_string(&control)? != value
+                || self.controls.insert(control.revision, control).is_some()
+            { return Err(invalid()); }
         } else {
             return Err(invalid());
         }
@@ -184,6 +228,29 @@ impl Records {
     }
 
     fn finish(mut self) -> Result<Vec<UnixRecoveredRetentionAudit>> {
+        let mut previous = None;
+        let mut revision = 0;
+        let mut retained = BTreeMap::new();
+        let mut released = BTreeSet::new();
+        for control in self.controls.values() {
+            revision += 1;
+            let mapping = self.mappings.get(&control.retention_id).ok_or_else(invalid)?;
+            if control.revision != revision || control.previous != previous
+                || control.mapping != mapping.digest()?
+                || control.members.keys().ne(mapping.pins.keys())
+            { return Err(invalid()); }
+            if control.action == "retain" {
+                if control.generation != mapping.generation || control.generation_record != mapping.generation_record
+                    || control.before_rows != mapping.before_rows
+                    || retained.insert(control.retention_id.clone(), control).is_some()
+                { return Err(invalid()); }
+            } else if retained.get(&control.retention_id).is_none_or(|retained| retained.members != control.members)
+                || !released.insert(control.retention_id.clone())
+                || self.releases.get(&control.retention_id).is_none_or(|r| r.generation != control.generation || r.generation_record != control.generation_record || r.before_rows != control.before_rows)
+                || !control.new_gc.is_empty()
+            { return Err(invalid()); }
+            previous = Some(control.digest()?);
+        }
         let mut result = Vec::new();
         let mut lengths = BTreeMap::new();
         let mut active = BTreeSet::new();
@@ -191,9 +258,14 @@ impl Records {
             let release = self.releases.remove(&id);
             if let Some(release) = &release {
                 if release.mapping != mapping.digest()?
+                    || release.tag.ends_with(".successor.v1") && !released.contains(&id)
                     || release.pins != mapping.pins_digest()?
-                    || release.generation <= mapping.generation
-                    || release.generation_record == mapping.generation_record
+                    || if release.tag.ends_with(".v2") {
+                        release.generation != mapping.generation
+                            || release.generation_record != mapping.generation_record
+                            || !released.contains(&id)
+                    } else { release.generation <= mapping.generation
+                        || release.generation_record == mapping.generation_record }
                     || release.before_rows == mapping.before_rows
                     || release.native_keys != mapping.native_keys
                 {
@@ -230,7 +302,7 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<UnixRecoveredRetentio
     let mut query = connection.prepare(
         "SELECT CASE WHEN length(CAST(key AS BLOB))<=256 THEN key ELSE '' END,
          CASE WHEN length(CAST(value AS BLOB))<=65536 THEN value ELSE '' END
-         FROM main.local_state WHERE instr(key,?1)=1 ORDER BY key LIMIT 257",
+         FROM main.local_state WHERE instr(key,?1)=1 ORDER BY key LIMIT 513",
     )?;
     let mut records = Records::default();
     for row in query.query_map([PREFIX], |row| {

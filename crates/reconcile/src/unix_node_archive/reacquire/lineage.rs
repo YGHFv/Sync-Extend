@@ -35,6 +35,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 || previous.worktree != current.worktree
                 || previous.database != current.database
                 || previous.turns > current.turns
+                || previous.retention_revision > current.retention_revision
             {
                 return Err(ReconcileError::Invariant(
                     "Unix predecessor original generation binding differs",
@@ -58,8 +59,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                     ));
                 }
             }
+            // A pin control cannot change the manifest. Complete control-family
+            // differences are checked after the same original Journal is open,
+            // before returning any writable generation owner to the caller.
             if previous.turns == current.turns
-                && (previous.rows != current.rows || previous.root != current.root)
+                && (previous.root != current.root
+                    || previous.retention_revision == current.retention_revision && previous.rows != current.rows)
             {
                 return Err(ReconcileError::Invariant(
                     "Unix generation changed without committed local turn",

@@ -133,6 +133,49 @@ pub struct OriginalUnixSqliteSessionLoan<'owner, 'namespace> {
 }
 
 impl OriginalUnixSqliteSessionLoan<'_, '_> {
+    fn verify_retention_root(&self, root: &super::OriginalUnixNativeRoot<'_>) -> io::Result<()> {
+        self.verify()?;
+        root.verify()?;
+        let state = &self.original.registration.as_ref().expect("original session").state;
+        let first = &state.files[0];
+        if !first.namespace().same_original(&root.namespace)
+            || !std::ptr::eq(first.parent(), root.original.original.as_ref())
+        {
+            return Err(refuse("retention requires the actual VFS original data parent loan"));
+        }
+        Ok(())
+    }
+
+    pub fn verify_retention_worktree(&self, root: &super::OriginalUnixNativeRoot<'_>) -> io::Result<()> {
+        self.verify()?;
+        root.verify()?;
+        let state = &self.original.registration.as_ref().expect("original session").state;
+        if !state.files[0].namespace().same_original(&root.namespace) {
+            return Err(refuse("retention worktree requires the actual original namespace loan"));
+        }
+        Ok(())
+    }
+
+    pub fn verify_retention_member(
+        &self, root: &super::OriginalUnixNativeRoot<'_>,
+        member: &super::ObservedUnixNativeFile<'_>, relative: &str,
+    ) -> io::Result<()> {
+        self.verify_retention_root(root)?;
+        let first = &self.original.registration.as_ref().expect("original session").state.files[0];
+        member.retention_ancestry(first.namespace(), first.parent(), relative)?;
+        self.verify()
+    }
+
+    pub fn verify_retention_creator(
+        &self, root: &super::OriginalUnixNativeRoot<'_>,
+        member: &super::SealedUnixNativeFile<'_>, relative: &str,
+    ) -> io::Result<()> {
+        self.verify_retention_root(root)?;
+        let first = &self.original.registration.as_ref().expect("original session").state.files[0];
+        member.retention_ancestry(first.namespace(), first.parent(), relative)?;
+        self.verify()
+    }
+
     pub fn verify(&self) -> io::Result<()> {
         self.original.verify_connection_opened()
     }

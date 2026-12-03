@@ -131,6 +131,10 @@ impl OriginalUnixRestoredNode<'_, '_> {
             database: std::array::from_fn(|index| budget::Key::observed(observed.keys[index + 2])),
             objects,
             runtime_closed_descriptors: None,
+            retention_revision: 0,
+            retention_head: None,
+            retention_basis: None,
+            retention_gc: None,
         };
         self.plan.check_execution()?;
         Ok(record)

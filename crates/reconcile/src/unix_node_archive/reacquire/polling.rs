@@ -147,6 +147,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         }
         self.root(true).verify()?;
         self.root(false).verify()?;
+        self.verify_history_members()?;
         self.journal
             .as_mut()
             .ok_or(ReconcileError::Invariant("original polling Journal absent"))?
@@ -459,6 +460,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             for f in self.observed.values() {
                 f.verify()?;
             }
+            self.verify_history_members()?;
             self.verify_listings(&listings)?;
             self.journal
                 .as_mut()

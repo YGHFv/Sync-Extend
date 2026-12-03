@@ -13,6 +13,7 @@ use sync_extend_journal::{
 use sync_extend_platform_fs::*;
 mod close;
 mod lineage;
+mod retention;
 mod polling;
 mod writes;
 mod create_request;
@@ -46,6 +47,8 @@ pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     directory_failures: Vec<AcquiredUnixChildDirectoryFailure<'namespace>>,
     frame: Option<OriginalUnixCloseFrames<'namespace>>,
     poisoned: bool,
+    history: Option<sync_extend_journal::OriginalUnixHistoryRetention<'namespace>>,
+    history_pending: BTreeMap<ContentId, sync_extend_journal::OriginalUnixRetainedMember<'namespace>>,
     execution_deadline: Option<std::time::Instant>,
 }
 pub struct UnixGenerationReacquireFailure<'archive, 'namespace> {
@@ -72,6 +75,9 @@ impl<'archive, 'namespace> UnixGenerationReacquireFailure<'archive, 'namespace> 
     }
     pub fn io_failures(&self) -> &[FreshUnixNativeSqliteIoFailure<'namespace>] {
         self.original.as_ref().map_or(&[], |node| node.io_failures.as_slice())
+    }
+    pub fn retained_history(&self) -> Option<&sync_extend_journal::OriginalUnixHistoryRetention<'namespace>> {
+        self.original.as_ref().and_then(|node| node.history.as_ref())
     }
     pub fn has_retained_originals(&self) -> bool {
         self.original.as_ref().is_some_and(ReacquiredOriginalUnixNode::has_retained_originals)
@@ -317,6 +323,8 @@ impl VerifiedNodeStateArchive {
             directory_failures: Vec::new(),
             frame: None,
             poisoned: false,
+            history: None,
+            history_pending: BTreeMap::new(),
             execution_deadline,
         };
         let checked = (|| -> Result<()> {
@@ -537,6 +545,7 @@ impl VerifiedNodeStateArchive {
                 .expect("actual reacquired Journal")
                 .current_original_manifest()?;
             node.verify_manifest_membership()?;
+            node.verify_retention_generations()?;
             node.verify()?;
             node.check_execution()
         })();
@@ -654,6 +663,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             self.check_execution()?;
             f.verify()?;
         }
+        self.verify_history_members()?;
         for l in &self.locks {
             self.check_execution()?;
             l.verify()?;
@@ -679,6 +689,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         self.data.is_some() || self.worktree.is_some() || self.journal.is_some() || self.record_file.is_some() || self.frame.is_some()
             || !self.directories.is_empty() || !self.observed.is_empty() || !self.locks.is_empty() || !self.pending.is_empty()
             || !self.created.is_empty() || !self.creations.is_empty()
+            || !self.history_pending.is_empty() || self.history.as_ref().is_some_and(|h| h.has_retained_originals())
             || self.journal_failures.iter().any(OriginalUnixRestoredJournalFailure::has_retained_originals)
             || self.io_failures.iter().any(FreshUnixNativeSqliteIoFailure::has_retained_originals)
             || self.close_failures.iter().any(|c| c.retained_parent_scopes() != 0)
@@ -695,9 +706,20 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 .closed_observations
                 .as_ref()
                 .map_or(0, ClosedUnixOriginalResources::actual_closed_descriptors)
+            + self.history.as_ref().map_or(0, sync_extend_journal::OriginalUnixHistoryRetention::actual_closed_descriptors)
     }
 
     fn close_resources(&mut self, close: &mut UnixOriginalCloseAttempt) {
+        // Resource closure ends this generation's descriptors. The durable
+        // mapping remains pinned until an explicit verified release.
+        if let Err(error) = self.close_history_members() {
+            close.note_error(std::io::Error::other(error));
+            return;
+        }
+        if let Some(mut history) = self.history.take() { history.append_closed_prefix(close); }
+        for (_, member) in std::mem::take(&mut self.history_pending) {
+            close.append_result(member.close_retaining());
+        }
         if let Some(closed) = self.closed_observations.take() {
             close.append_result(Ok(closed));
         }
@@ -834,6 +856,7 @@ impl Drop for ReacquiredOriginalUnixNode<'_, '_> {
         keep!(worktree);
         keep!(record_file);
         keep!(frame);
+        keep!(history);
         all!(directories);
         all!(observed);
         all!(locks);
@@ -845,6 +868,7 @@ impl Drop for ReacquiredOriginalUnixNode<'_, '_> {
         all!(creations);
         all!(create_failures);
         all!(directory_failures);
+        all!(history_pending);
         // closed_observations holds only a completed witness. Dropping it owns
         // no live descriptor and never replays an observation close.
     }

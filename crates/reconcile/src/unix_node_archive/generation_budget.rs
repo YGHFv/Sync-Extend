@@ -78,6 +78,25 @@ pub(super) struct Record {
     #[serde(deserialize_with = "objects")]
     pub(super) objects: Vec<Object>,
     pub(super) runtime_closed_descriptors: Option<u64>,
+    #[serde(default, skip_serializing_if = "retention_zero")]
+    pub(super) retention_revision: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retention_head: Option<ContentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retention_basis: Option<ContentId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) retention_gc: Option<ContentId>,
+}
+fn retention_zero(value: &u32) -> bool { *value == 0 }
+impl Record {
+    pub(super) fn retention_boundary(&self) -> sync_extend_journal::OriginalUnixRetentionBoundary {
+        sync_extend_journal::OriginalUnixRetentionBoundary { revision: self.retention_revision,
+            head: self.retention_head.clone(), basis: self.retention_basis.clone(), gc: self.retention_gc.clone() }
+    }
+    pub(super) fn set_retention_boundary(&mut self, boundary: sync_extend_journal::OriginalUnixRetentionBoundary) {
+        self.retention_revision = boundary.revision; self.retention_head = boundary.head;
+        self.retention_basis = boundary.basis; self.retention_gc = boundary.gc;
+    }
 }
 
 fn objects<'de, D: serde::Deserializer<'de>>(
@@ -125,6 +144,11 @@ pub(super) fn encode(record: &Record) -> Result<Vec<u8>> {
         || record.generation >= MAX_GENERATIONS
         || (record.generation == 0) != record.predecessor.is_none()
         || record.turns > MAX_TURNS
+        || record.retention_revision > 256
+        || (record.retention_revision == 0) != (record.retention_head.is_none()
+            && record.retention_basis.is_none() && record.retention_gc.is_none())
+        || record.retention_revision != 0 && (record.retention_head.is_none()
+            || record.retention_basis.is_none() || record.retention_gc.is_none())
         || record.objects.len() > MAX_OBJECTS
     {
         return Err(ReconcileError::ResourceLimit(
@@ -211,6 +235,15 @@ pub(super) fn require_future_close(
         ));
     }
     let mut future = record.clone();
+    if future.retention_revision != 0 {
+        // Explicit control admission reserves the complete optional endpoint;
+        // a generation which never requests retention preserves its old bound.
+        future.retention_revision = 256;
+        let widest = ContentId::hash(&[]);
+        future.retention_head = Some(widest.clone());
+        future.retention_basis = Some(widest.clone());
+        future.retention_gc = Some(widest);
+    }
     future.turns = future
         .turns
         .checked_add(future_turns)
