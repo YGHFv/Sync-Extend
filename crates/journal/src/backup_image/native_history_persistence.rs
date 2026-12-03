@@ -262,13 +262,25 @@ impl Write for BoundedHashWriter {
 
 pub(crate) fn bounded_digest<T: Serialize>(value: &T, max: u64) -> Result<(ContentId, u64)> {
     super::inspection_deadline::check()?;
-    let mut writer = BoundedHashWriter {
+    let writer = BoundedHashWriter {
         hasher: blake3::Hasher::new(),
         bytes: 0,
         max,
     };
-    serde_json::to_writer(&mut writer, value)?;
-    super::inspection_deadline::check()?;
+    // Preserve the exact serializer byte stream and encoded-byte cap while
+    // coalescing numeric byte-array writes into finite hash/check chunks.
+    let mut buffered = std::io::BufWriter::with_capacity(64 * 1024, writer);
+    let encoded = (|| -> Result<()> {
+        serde_json::to_writer(&mut buffered, value)?;
+        buffered.flush()?;
+        super::inspection_deadline::check()?;
+        Ok(())
+    })();
+    // Discard pending bytes on every failure; no implicit Drop-time flush may
+    // hide a second error. Only the successful explicit flush/terminal check
+    // above permits the complete inner byte count and digest to be returned.
+    let (writer, _) = buffered.into_parts();
+    encoded?;
     Ok((ContentId::from_hasher(&writer.hasher), writer.bytes))
 }
 

@@ -68,9 +68,23 @@ pub(crate) fn hash<T: Serialize>(value: &T) -> Result<ContentId> {
         }
     }
     crate::backup_image::inspection_deadline::check()?;
-    let mut writer = HashWriter(blake3::Hasher::new());
-    serde_json::to_writer(&mut writer, value)?;
-    crate::backup_image::inspection_deadline::check()?;
+    // Bytes(Vec<u8>) preserves its exact JSON numeric sequence. Coalesce its
+    // tiny comma/integer writes before the existing bounded hash/check loop;
+    // no complete encoded value is allocated and no audit is skipped.
+    let mut buffered = std::io::BufWriter::with_capacity(
+        64 * 1024,
+        HashWriter(blake3::Hasher::new()),
+    );
+    let encoded = (|| -> Result<()> {
+        serde_json::to_writer(&mut buffered, value)?;
+        std::io::Write::flush(&mut buffered)?;
+        crate::backup_image::inspection_deadline::check()?;
+        Ok(())
+    })();
+    // into_parts never flushes: a serialization/flush/deadline error discards
+    // any pending bytes instead of attempting an unchecked Drop-time flush.
+    let (writer, _) = buffered.into_parts();
+    encoded?;
     Ok(ContentId::from_hasher(&writer.0))
 }
 
