@@ -140,6 +140,10 @@ pub enum Action {
         #[arg(long, value_parser = clap::value_parser!(u32).range(1..=4194304))]
         max_object_bytes: u32,
     },
+    /// Record the original identity and exclusive ownership of a quarantine slot.
+    PrepareGcQuarantine(GcCustodyRequest),
+    /// Move the exact original CAS payload into its recorded NTFS quarantine slot.
+    QuarantineGcExecution(GcCustodyRequest),
     /// Map an explicitly captured config to new absolute roots; no install.
     MapConfig {
         #[arg(long)]
@@ -235,6 +239,13 @@ pub struct Descriptor {
     pub max_content_hash_bytes: u64,
     pub generation: u32,
     pub previous_descriptor_digest: Option<ContentId>,
+}
+
+#[derive(clap::Args)]
+pub struct GcCustodyRequest {
+    #[arg(long)] execution: sync_extend_core_model::EntryId,
+    #[arg(long)] content: ContentId,
+    #[arg(long,value_parser=clap::value_parser!(u32).range(1..=4194304))] max_object_bytes:u32,
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
@@ -671,6 +682,7 @@ pub fn run(descriptor_path: &Path, action: Action) -> Result<(), Box<dyn std::er
 fn run_on_archive(descriptor: Descriptor, framed: FramedNodeArchive, action: Action) -> Result<(), Box<dyn std::error::Error>> {
     let archive = verify_archive(framed, &descriptor)?;
     let replace_action = matches!(&action, Action::Replace { .. });
+    let quarantine_phase = if matches!(&action, Action::PrepareGcQuarantine(_)) { sync_extend_journal::RecoveredGcCustodyPhase::Prepare } else { sync_extend_journal::RecoveredGcCustodyPhase::Quarantine };
     match action {
         Action::Capture {
             source_data,
@@ -1168,6 +1180,14 @@ fn run_on_archive(descriptor: Descriptor, framed: FramedNodeArchive, action: Act
             let next = descriptor.next(closed_history_chain.clone())?;
             print(&serde_json::json!({"gc_execution": execution, "closed_history_chain": closed_history_chain,
                 "next_descriptor": next, "physical_disposal_executed": false}))?;
+        }
+        Action::PrepareGcQuarantine(request) | Action::QuarantineGcExecution(request) => {
+            let GcCustodyRequest{execution,content,max_object_bytes}=request;
+            let mut local=archive.open_recovered_history_operation(&descriptor.worktree,&descriptor.data,&descriptor.original_frames,&descriptor.restore_ledger,&descriptor.history_chain,descriptor.inspection(),descriptor.ledger(),RecoveredHistoryOperation::GcCustody{execution:&execution,content:&content,max_object_bytes,phase:quarantine_phase})?;
+            let step=local.transition_history_gc_custody(&execution,&content,max_object_bytes,quarantine_phase)?;
+            let closed=local.close()?;
+            let next=descriptor.next(closed.clone())?;
+            print(&serde_json::json!({"gc_custody":step,"closed_history_chain":closed,"next_descriptor":next,"physical_disposal_executed":false}))?;
         }
         Action::ObservePins {
             desired_worktree,

@@ -1806,6 +1806,8 @@ impl super::VerifiedNodeStateArchive {
                         RecoveredFileProtection::Sqlite(
                             held.reacquire_existing_sqlite_exclusive_file(&name)?,
                         )
+                    } else if fresh_evidence.and_then(|e|e.history_admission.as_ref()).and_then(|a|a.mutable_gc_slot.as_ref()).is_some_and(|slot| entry.path()==*slot) {
+                        RecoveredFileProtection::Mutation(held.reacquire_existing_node_mutation_file(&name)?)
                     } else if path.starts_with(worktree)
                         && !path.starts_with(worktree.join(".sync-extend"))
                         && fresh_evidence
@@ -2023,6 +2025,7 @@ impl super::VerifiedNodeStateArchive {
                 ["journal.sqlite-shm"] if fresh_evidence.is_some_and(|e| e.wal_shm.is_some()) => {}
                 ["cas", "objects", prefix, id]
                     if id.len() == 64 && *prefix == &id[..2] && file.digest.as_str() == *id => {}
+                ["cas", "tmp", name] if fresh_evidence.and_then(|e|e.history_admission.as_ref()).is_some_and(|a|a.gc_tmp.iter().any(|o| o.path == format!("cas/tmp/{name}") && o.bytes == file.bytes && o.digest.as_ref()==Some(&file.digest) && file.file.key().is_ok_and(|k|k.to_string()==o.key))) => {}
                 _ => return Err(ReconcileError::Invariant("recovery foreign data file")),
             }
         }
@@ -6268,6 +6271,8 @@ impl super::VerifiedNodeStateArchive {
 
 // This new admission is never deserialized from caller input or a classification.
 struct RecoveredHistoryAdmission {
+    gc_tmp: Vec<HistoryCurrentObject>,
+    mutable_gc_slot: Option<PathBuf>,
     exclusive_cas: bool,
     original_rows: ContentId,
     final_rows: ContentId,
@@ -6968,6 +6973,8 @@ impl super::VerifiedNodeStateArchive {
             wal_shm: Some((record.native_keys[3].clone(), record.shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
                 exclusive_cas: false,
+                gc_tmp: Vec::new(),
+                mutable_gc_slot: None,
                 original_rows,
                 final_rows: record.rows.clone(),
                 final_root: record.root.clone(),
@@ -9498,7 +9505,12 @@ impl super::VerifiedNodeStateArchive {
             main: record.main.clone(),
             wal_shm: Some((record.native_keys[3].clone(), record.shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
-                exclusive_cas: matches!(operation_preflight, Some(RecoveredHistoryOperation::AdmitGcExecution { .. })),
+                exclusive_cas: matches!(operation_preflight, Some(RecoveredHistoryOperation::AdmitGcExecution { .. } | RecoveredHistoryOperation::GcCustody { .. })),
+                gc_tmp: record.current_objects.iter().filter(|o|o.root=="data" && !o.directory && o.path.starts_with("cas/tmp/gc-")).cloned().collect(),
+                mutable_gc_slot: match &operation_preflight {
+                    Some(RecoveredHistoryOperation::GcCustody { content, phase: sync_extend_journal::RecoveredGcCustodyPhase::Quarantine, .. }) => Some(data.join("cas/objects").join(&content.as_str()[..2]).join(content.as_str())),
+                    _ => None,
+                },
                 original_rows,
                 final_rows: record.rows.clone(),
                 final_root: record.root.clone(),

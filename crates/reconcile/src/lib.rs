@@ -2241,6 +2241,11 @@ impl RecoveredLocalSpace {
         self.session.admit_gc_execution(authorization, max_bytes)
     }
 
+    pub fn transition_history_gc_custody(&mut self, execution:&EntryId, content:&ContentId, max_bytes:u32, phase:sync_extend_journal::RecoveredGcCustodyPhase)->Result<sync_extend_journal::RecoveredGcCustody> {
+        self.verify()?;
+        self.session.transition_gc_custody(execution,content,max_bytes,phase)
+    }
+
     pub fn authorize_history_gc(&mut self, mark: &EntryId, max_bytes: u32, ttl_secs: u64) -> Result<sync_extend_journal::GcAuthorization> {
         self.verify()?;
         self.session.authorize_gc_mark(mark, max_bytes, ttl_secs)

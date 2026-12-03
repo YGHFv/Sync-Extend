@@ -1,4 +1,6 @@
 //! Recovered history operations issued only inside an exact live native owner.
+#[path="recovered_gc_custody.rs"]
+mod custody;
 use super::{
     FreshRecoveredNodeWalV2Session, HistoryChain8Record, HistoryRestartObject,
     LoadedHistoryGeneration, ReacquiredClosedNodeLockedReadScope, ReacquiredFile, ReconcileError,
@@ -29,6 +31,7 @@ pub enum RecoveredHistoryOperation<'a> {
     },
     AuthorizeGcMark { mark: &'a EntryId, max_object_bytes: u32, ttl_secs: u64 },
     AdmitGcExecution { authorization: &'a EntryId, max_object_bytes: u32 },
+    GcCustody { execution: &'a EntryId, content: &'a ContentId, max_object_bytes: u32, phase: sync_extend_journal::RecoveredGcCustodyPhase },
 }
 
 #[derive(Clone, Copy, Eq, PartialEq, Serialize, Deserialize)]
@@ -39,6 +42,7 @@ enum MetadataOperation {
     GcMark,
     GcAuthorization,
     GcExecution,
+    GcCustody,
 }
 
 #[derive(Clone, Eq, PartialEq, Serialize, Deserialize)]
@@ -77,11 +81,13 @@ enum MetadataReceiptOutcome {
     GcMark(GcReceiptAudit),
     GcAuthorization(sync_extend_journal::GcAuthorization),
     GcExecution(sync_extend_journal::GcExecutionIntent),
+    GcCustody(sync_extend_journal::RecoveredGcCustody),
 }
 
 impl MetadataReceiptOutcome {
     fn production_outcome(&self) -> RecoveredMetadataOutcome {
         match self {
+            Self::GcCustody(step) => RecoveredMetadataOutcome::GcCustody(step.clone()),
             Self::GcExecution(intent) => RecoveredMetadataOutcome::GcExecution(intent.clone()),
             Self::GcAuthorization(intent) => RecoveredMetadataOutcome::GcAuthorization(intent.clone()),
             Self::Retention(audit) => {
@@ -214,6 +220,7 @@ fn metadata_pair(bytes: &[u8]) -> Result<MetadataReceiptPair> {
             ) | (MetadataOperation::GcMark, MetadataReceiptOutcome::GcMark(_))
               | (MetadataOperation::GcAuthorization, MetadataReceiptOutcome::GcAuthorization(_))
               | (MetadataOperation::GcExecution, MetadataReceiptOutcome::GcExecution(_))
+              | (MetadataOperation::GcCustody, MetadataReceiptOutcome::GcCustody(_))
         )
     {
         return Err(ReconcileError::Invariant(
@@ -323,6 +330,7 @@ fn verify_pair_scope(
         ));
     }
     match (operation, &pair.terminal.2) {
+        (MetadataOperation::GcCustody, MetadataReceiptOutcome::GcCustody(step)) if step.execution.execution_id==*id && step.quarantine.execution_id==*id && step.execution.authorization.mark.space_id==*scope.space => {}
         (MetadataOperation::GcExecution, MetadataReceiptOutcome::GcExecution(intent)) => {
             if intent.authorization.authorization_id != *id || intent.authorization.mark.space_id != *scope.space {
                 return Err(ReconcileError::Invariant("metadata GC execution authorization scope"));
@@ -482,6 +490,7 @@ fn verify_sql_transition(
     }
     let mut expected = retention_records(before, scope.space, bounds)?;
     match &pair.terminal.2 {
+        MetadataReceiptOutcome::GcCustody(step) => { before.recovered_gc_custody_objects(scope.space,&step.execution.execution_id,step.observed_at_ms,bounds)?; }
         MetadataReceiptOutcome::GcExecution(intent) => {
             before.recovered_gc_execution_authorization(scope.space, &intent.authorization.authorization_id, intent.admitted_at_ms, bounds)?;
         }
@@ -929,6 +938,7 @@ pub(super) fn preflight_operation(
     bounds: NodeInspectionBounds,
 ) -> Result<()> {
     match operation {
+        RecoveredHistoryOperation::GcCustody { execution, content, max_object_bytes, phase } => { custody::select(image,archive.space(),read,execution,content,max_object_bytes,phase,bounds)?; }
         RecoveredHistoryOperation::AdmitGcExecution { authorization, max_object_bytes } => {
             execution_authority(image, archive.space(), read, authorization, max_object_bytes, bounds)?;
         }
@@ -1124,6 +1134,7 @@ impl FreshRecoveredNodeWalV2Session {
         verify_pair_scope(&pair, &scope, &digest)?;
         verify_sql_transition(&baseline, &current, &pair, &scope, self.bounds)?;
         match &pair.terminal.2 {
+            MetadataReceiptOutcome::GcCustody(step) => custody::verify_terminal(&self.read,step)?,
             MetadataReceiptOutcome::GcExecution(intent) => {
                 require_exclusive_cas(&self.read)?;
                 let mark = &intent.authorization.mark;
@@ -1252,6 +1263,9 @@ impl FreshRecoveredNodeWalV2Session {
         receipt.writer().sync_all()?;
         crate::fault::checkpoint("recovered_retention_intended_before_sql");
         let outcome = plan.execute(&mut self.native)?;
+        if let RecoveredMetadataOutcome::GcCustody(step) = &outcome {
+            custody::apply(&mut self.read,step)?;
+        }
         crate::fault::checkpoint("recovered_retention_committed_before_receipt");
         let bytes = self.native.exact_main_bytes()?;
         let image = JournalBackupImage::from_current_node_image(

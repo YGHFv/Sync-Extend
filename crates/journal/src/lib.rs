@@ -10,6 +10,9 @@ const MAX_PENDING_OPS: u64 = 10_000;
 const SCHEMA_VERSION: u32 = 77;
 
 #[cfg(windows)]
+pub use original_write_transition::{RecoveredGcCustody, RecoveredGcCustodyPhase};
+
+#[cfg(windows)]
 thread_local! { static RECOVERED_SCHEMA: std::cell::Cell<u32> = const { std::cell::Cell::new(SCHEMA_VERSION) }; }
 
 pub(crate) fn recovery_schema() -> u32 {

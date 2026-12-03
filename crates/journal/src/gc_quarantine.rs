@@ -189,25 +189,53 @@ impl Journal {
         }
         coordination.try_exclusive()?;
         self.require_gc_execution_live(&e, now()?, max)?;
-        let json = serde_json::to_string(&intent).map_err(JournalError::from)?;
-        check_storage_metadata_limit(&tx, max, 1, json.len() as u64)?;
+        self.insert_gc_quarantine(&tx, &intent, max)?;
+        let q = self.gc_quarantines(space, max)?.into_iter().find(|q| q.intent.execution_id == *id)
+            .ok_or(JournalError::Invariant("quarantine disappeared"))?;
+        tx.commit().map_err(JournalError::from)?;
+        Ok((Some((coordination, guards)), q))
+    }
+
+    pub(crate) fn insert_gc_quarantine(&self, tx: &Transaction<'_>, intent: &GcQuarantineIntent, max: usize) -> Result<()> {
+        let json = serde_json::to_string(intent)?;
+        check_storage_metadata_limit(tx, max, 1, json.len() as u64)?;
         tx.execute(
             "INSERT INTO gc_quarantines VALUES (?1,?2,?3,?4,'prepared')",
             params![
-                id.as_str(),
+                intent.execution_id.as_str(),
                 intent.plan_id.as_str(),
                 json,
                 ContentId::hash(json.as_bytes()).as_str()
             ],
         )
         .map_err(JournalError::from)?;
-        let q = self
-            .gc_quarantines(space, max)?
-            .into_iter()
-            .find(|q| q.intent.execution_id == *id)
-            .ok_or(JournalError::Invariant("quarantine disappeared"))?;
-        tx.commit().map_err(JournalError::from)?;
-        Ok((Some((coordination, guards)), q))
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn plan_recovered_custody_step(&self, step: &crate::RecoveredGcCustody, max: usize) -> Result<()> {
+        let space = &step.execution.authorization.mark.space_id;
+        let id = &step.execution.execution_id;
+        let tx = self.connection.unchecked_transaction()?;
+        let before = self.selected_gc_execution(space, id, max)?;
+        if before.intent != step.execution || step.quarantine.execution_id != *id || step.quarantine.format_version != FORMAT_VERSION {
+            return Err(JournalError::Invariant("recovered custody execution binding"));
+        }
+        self.recheck_gc_execution_authority(space, id, max, || Ok::<_,JournalError>(step.observed_at_ms))?;
+        match step.phase {
+            crate::RecoveredGcCustodyPhase::Prepare => {
+                if step.quarantine.prepared_at_watermark_ms != step.observed_at_ms { return Err(JournalError::Invariant("recovered quarantine preparation clock")); }
+                self.insert_gc_quarantine(&tx, &step.quarantine, max)?;
+            }
+            crate::RecoveredGcCustodyPhase::Quarantine => {
+                let prior = self.gc_quarantines(space,max)?.into_iter().find(|row| row.intent.execution_id == *id).ok_or(JournalError::Invariant("recovered quarantine missing"))?;
+                if prior.intent != step.quarantine || prior.state != GcQuarantineState::Prepared { return Err(JournalError::Invariant("recovered quarantine original plan differs")); }
+                if tx.execute("UPDATE gc_quarantines SET state='quarantined' WHERE execution_id=?1 AND state='prepared'",[id.as_str()])? != 1 { return Err(JournalError::Invariant("recovered quarantine terminal count")); }
+            }
+        }
+        self.gc_quarantines(space,max)?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Inspect under shared admission, then apply one guarded step under exclusive
