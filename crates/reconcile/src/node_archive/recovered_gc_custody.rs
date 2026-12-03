@@ -120,8 +120,8 @@ pub(super) fn select(
         (Phase::Prepare, None) => original_at(read, &e, &source)?,
         (Phase::Quarantine, Some(q)) if q.state == GcQuarantineState::Prepared => {
             owner_at(read, &q.intent)?;
-            namespace(&read.read, &paths(&read.read.data, &q.intent).1)?;
-            original_at(read, &e, &source)?;
+            let target=paths(&read.read.data,&q.intent).1;
+            if source.try_exists()? {namespace(&read.read,&target)?;original_at(read,&e,&source)?;}else{namespace(&read.read,&source)?;original_at(read,&e,&target)?;}
         }
         (
             Phase::PrepareDisposal | Phase::Dispose | Phase::PrepareRestore | Phase::Restore,
@@ -143,8 +143,8 @@ pub(super) fn select(
             } =>
         {
             owner_at(read, &q.intent)?;
-            namespace(&read.read, &source)?;
-            original_at(read, &e, &paths(&read.read.data, &q.intent).1)?;
+            let target=paths(&read.read.data,&q.intent).1;
+            if phase==Phase::Restore && source.try_exists()? {namespace(&read.read,&target)?;original_at(read,&e,&source)?;}else{namespace(&read.read,&source)?;original_at(read,&e,&target)?;}
         }
         _ => {
             return Err(ReconcileError::Invariant(
@@ -182,7 +182,7 @@ pub(super) fn verify_terminal(
     }
 }
 
-pub(super) fn verify_inventory_transition(
+pub(in super::super) fn verify_inventory_transition(
     before: &[super::super::HistoryCurrentObject],
     after: &[super::super::HistoryCurrentObject],
     step: &RecoveredGcCustody,
@@ -331,7 +331,7 @@ pub(super) fn dispose_original(
     verify_terminal(read, step)
 }
 
-pub(super) fn apply(
+pub(in super::super) fn apply(
     read: &mut ReacquiredClosedNodeLockedReadScope,
     step: &RecoveredGcCustody,
 ) -> Result<()> {
@@ -353,6 +353,7 @@ pub(super) fn apply(
         } else {
             (source, target)
         };
+        if !source.try_exists()? {return verify_terminal(read,step);}
         namespace(&read.read, &target)?;
         original_at(read, &step.execution, &source)?;
         owner_at(read, &step.quarantine)?;

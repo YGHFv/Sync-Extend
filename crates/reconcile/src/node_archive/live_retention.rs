@@ -1,6 +1,6 @@
 //! Recovered history operations issued only inside an exact live native owner.
 #[path="recovered_gc_custody.rs"]
-mod custody;
+pub(super) mod custody;
 use super::{
     FreshRecoveredNodeWalV2Session, HistoryChain8Record, HistoryRestartObject,
     LoadedHistoryGeneration, ReacquiredClosedNodeLockedReadScope, ReacquiredFile, ReconcileError,
@@ -812,6 +812,67 @@ fn object_path(data: &Path, id: &ContentId) -> std::path::PathBuf {
         .join("objects")
         .join(&id.as_str()[..2])
         .join(id.as_str())
+}
+
+pub(super) struct CustodyRetry<'a> {
+    pub predecessor: &'a Path,
+    pub generation: u32,
+    pub phase: sync_extend_journal::RecoveredGcCustodyPhase,
+    pub execution: &'a EntryId,
+    pub content: &'a ContentId,
+    pub max_object_bytes:u32,
+}
+
+pub(super) fn verify_closed_custody_retry(generations:&[LoadedHistoryGeneration],retained:&BTreeMap<String,ReacquiredFile>,request:&CustodyRetry<'_>)->Result<()> {
+    let head=generations.first().ok_or(ReconcileError::Invariant("GC retry head absent"))?;
+    // The initial restoration descriptor precedes the first native history generation.
+    if generations.len()!=request.generation as usize || head.record.predecessor.as_ref().and_then(|p|retained.get(&p.name)).is_none_or(|p|p.path!=request.predecessor) {return Err(ReconcileError::Invariant("GC retry original predecessor or generation differs"));}
+    let evidence=head.metadata.as_ref().ok_or(ReconcileError::Invariant("GC retry head metadata absent"))?;
+    let receipt=retained.get(&evidence.receipt.0).ok_or(ReconcileError::Invariant("GC retry exact receipt missing"))?;
+    let pair=metadata_pair(&receipt.file.exact_bytes(receipt.bytes)?)?;
+    let MetadataReceiptOutcome::GcCustody(step)=pair.terminal.2 else {return Err(ReconcileError::Invariant("GC retry head is not custody"));};
+    if step.phase!=request.phase || step.execution.execution_id!=*request.execution || step.execution.authorization.mark.content_id!=*request.content || step.execution.authorization.mark.observation.length>request.max_object_bytes {return Err(ReconcileError::Invariant("GC retry exact operation or object byte bound differs"));}
+    Ok(())
+}
+
+pub(super) fn prepared_move(generation:&LoadedHistoryGeneration,retained:&BTreeMap<String,ReacquiredFile>,operation:Option<&RecoveredHistoryOperation<'_>>)->Result<Option<sync_extend_journal::RecoveredGcCustody>> {
+    use sync_extend_journal::RecoveredGcCustodyPhase as Phase;
+    let Some(RecoveredHistoryOperation::GcCustody{execution,content,max_object_bytes,phase:phase @ (Phase::Quarantine|Phase::Restore)})=operation else {return Ok(None)};
+    let Some(evidence)=&generation.metadata else {return Ok(None)};
+    let receipt=retained.get(&evidence.receipt.0).ok_or(ReconcileError::Invariant("GC move original predecessor receipt absent"))?;
+    let pair=metadata_pair(&receipt.file.exact_bytes(receipt.bytes)?)?;
+    let MetadataReceiptOutcome::GcCustody(mut step)=pair.terminal.2 else {return Ok(None)};
+    if !matches!((step.phase,*phase),(Phase::Prepare,Phase::Quarantine)|(Phase::PrepareRestore,Phase::Restore)) || step.execution.execution_id!=**execution || step.execution.authorization.mark.content_id!=**content || step.execution.authorization.mark.observation.length>*max_object_bytes {return Ok(None)}
+    step.phase=*phase;
+    Ok(Some(step))
+}
+
+impl VerifiedNodeStateArchive {
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_closed_gc_result(&self,worktree:&Path,data:&Path,original_frames:&Path,ledger:&Path,previous:&Path,generation:u32,bounds:NodeInspectionBounds,ledger_bounds:crate::node_archive::LedgerBounds,phase:sync_extend_journal::RecoveredGcCustodyPhase,execution:&EntryId,content:&ContentId,max_object_bytes:u32)->Result<PathBuf> {
+        let parent=original_frames.parent().ok_or(ReconcileError::Invariant("GC retry external parent absent"))?;
+        if previous.parent()!=Some(parent) || ledger.parent()!=Some(parent) || !(1..=4*1024*1024).contains(&max_object_bytes) {return Err(ReconcileError::Invariant("GC retry roots or bounds differ"));}
+        let dirs=super::super::external::hold_ancestors(parent)?;
+        let dir=&dirs.last().ok_or(ReconcileError::Invariant("GC retry held external parent absent"))?.1;
+        let prior=previous.file_name().and_then(|n|n.to_str()).ok_or(ReconcileError::Invariant("GC retry predecessor name"))?;
+        let mut candidate=None;
+        let mut aggregate=0u64;
+        for (i,item) in std::fs::read_dir(parent)?.enumerate() {
+            if i as u64 >=ledger_bounds.max_records {return Err(ReconcileError::ResourceLimit("GC retry external membership"));}
+            let item=item?; let name=item.file_name(); let Some(name)=name.to_str() else {return Err(ReconcileError::Invariant("GC retry external name"));};
+            if !name.starts_with("node-history-chain8-") || !name.ends_with(".frames") {continue;}
+            let held=dir.reacquire_existing_node_read_file(name)?; let bytes=held.exact_bytes(1024*1024)?;
+            aggregate=aggregate.checked_add(bytes.len() as u64).filter(|n|*n<=256*1024*1024).ok_or(ReconcileError::ResourceLimit("GC retry chain scan bytes"))?;
+            let record=super::history_chain8_records(&bytes)?;
+            if record.predecessor.as_ref().is_some_and(|p|p.name==prior) {
+                if candidate.replace(item.path()).is_some() {return Err(ReconcileError::Invariant("GC retry ambiguous closed successor"));}
+            }
+        }
+        let path=candidate.ok_or(ReconcileError::Invariant("GC retry closed successor absent"))?;
+        let retry=CustodyRetry{predecessor:previous,generation,phase,execution,content,max_object_bytes};
+        self.open_or_inspect_history_chain8(worktree,data,original_frames,ledger,&path,bounds,ledger_bounds,false,None,None,Some(&retry))?;
+        Ok(path)
+    }
 }
 fn held_content<'a>(
     read: &'a ReacquiredClosedNodeLockedReadScope,

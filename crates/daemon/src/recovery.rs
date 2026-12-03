@@ -152,6 +152,11 @@ pub enum Action {
     PrepareGcRestore(GcCustodyRequest),
     /// Restore the bound NTFS original and finish the execution fence.
     RestoreGcExecution(GcCustodyRequest),
+    /// Recover the result of a completed GC request after losing its CLI response.
+    RecoverGcResult {
+        #[arg(long,value_enum)] phase: GcRetryPhase,
+        #[command(flatten)] request: GcCustodyRequest,
+    },
     /// Map an explicitly captured config to new absolute roots; no install.
     MapConfig {
         #[arg(long)]
@@ -255,6 +260,9 @@ pub struct GcCustodyRequest {
     #[arg(long)] content: ContentId,
     #[arg(long,value_parser=clap::value_parser!(u32).range(1..=4194304))] max_object_bytes:u32,
 }
+
+#[derive(Clone,Copy,clap::ValueEnum)]
+pub enum GcRetryPhase { Prepare,Quarantine,PrepareDisposal,Dispose,PrepareRestore,Restore }
 
 #[derive(Clone, Copy, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -1197,6 +1205,11 @@ fn run_on_archive(descriptor: Descriptor, framed: FramedNodeArchive, action: Act
             let closed=local.close()?;
             let next=descriptor.next(closed.clone())?;
             print(&serde_json::json!({"gc_custody":step,"closed_history_chain":closed,"next_descriptor":next,"physical_disposal_executed":step.phase==Phase::Dispose}))?;
+        }
+        Action::RecoverGcResult{phase,request} => {
+            let phase=match phase {GcRetryPhase::Prepare=>Phase::Prepare,GcRetryPhase::Quarantine=>Phase::Quarantine,GcRetryPhase::PrepareDisposal=>Phase::PrepareDisposal,GcRetryPhase::Dispose=>Phase::Dispose,GcRetryPhase::PrepareRestore=>Phase::PrepareRestore,GcRetryPhase::Restore=>Phase::Restore};
+            let path=archive.recover_closed_gc_result(&descriptor.worktree,&descriptor.data,&descriptor.original_frames,&descriptor.restore_ledger,&descriptor.history_chain,descriptor.generation,descriptor.inspection(),descriptor.ledger(),phase,&request.execution,&request.content,request.max_object_bytes)?;
+            print(&serde_json::json!({"closed_history_chain":path,"next_descriptor":descriptor.next(path.clone())?,"recovered_phase":phase}))?;
         }
         Action::ObservePins {
             desired_worktree,

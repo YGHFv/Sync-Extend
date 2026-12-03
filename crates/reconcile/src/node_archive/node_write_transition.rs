@@ -9198,6 +9198,11 @@ impl super::VerifiedNodeStateArchive {
         operation_preflight: Option<RecoveredHistoryOperation<'_>>,
         separated_configs: Option<&crate::SeparatedDeploymentNodeConfigs>,
     ) -> Result<FreshRecoveredNodeWalV2Session> {
+        self.open_or_inspect_history_chain8(worktree,data,original_frames,restore_ledger,chain_frames,bounds,ledger_bounds,mutation_requested,operation_preflight,separated_configs,None)?.ok_or(ReconcileError::Invariant("history writer missing"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_or_inspect_history_chain8(&self,worktree:&std::path::Path,data:&std::path::Path,original_frames:&std::path::Path,restore_ledger:&std::path::Path,chain_frames:&std::path::Path,bounds:sync_extend_journal::NodeInspectionBounds, ledger_bounds:super::LedgerBounds,mutation_requested:bool,operation_preflight:Option<RecoveredHistoryOperation<'_>>,separated_configs:Option<&crate::SeparatedDeploymentNodeConfigs>,retry:Option<&live_retention::CustodyRetry<'_>>)->Result<Option<FreshRecoveredNodeWalV2Session>> {
         let parent = original_frames
             .parent()
             .ok_or(ReconcileError::Invariant("history chain external parent"))?;
@@ -9486,6 +9491,16 @@ impl super::VerifiedNodeStateArchive {
                 ));
             }
         }
+        let pending_move=live_retention::prepared_move(&generations[0],&retained,operation_preflight.as_ref())?;
+        let mut gc_tmp:Vec<_>=record.current_objects.iter().filter(|o|o.root=="data" && !o.directory && o.path.starts_with("cas/tmp/gc-")).cloned().collect();
+        if let Some(step)=pending_move.as_ref().filter(|s|s.phase==sync_extend_journal::RecoveredGcCustodyPhase::Quarantine) {
+            let mark=&step.execution.authorization.mark;
+            let source=format!("cas/objects/{}/{}",&mark.content_id.as_str()[..2],mark.content_id);
+            let mut moved=record.current_objects.iter().find(|o|o.root=="data" && o.path==source).ok_or(ReconcileError::Invariant("GC retry original CAS inventory absent"))?.clone();
+            moved.path=format!("cas/tmp/gc-{}.object",step.quarantine.plan_id);
+            moved.parent=record.current_objects.iter().find(|o|o.root=="data" && o.path=="cas/tmp" && o.directory).ok_or(ReconcileError::Invariant("GC retry original temporary directory absent"))?.key.clone();
+            gc_tmp.push(moved);
+        }
         let admission = FreshSessionRecord {
             version: 2,
             phase: "closed".into(),
@@ -9506,7 +9521,7 @@ impl super::VerifiedNodeStateArchive {
             wal_shm: Some((record.native_keys[3].clone(), record.shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
                 exclusive_cas: matches!(operation_preflight, Some(RecoveredHistoryOperation::AdmitGcExecution { .. } | RecoveredHistoryOperation::GcCustody { .. })),
-                gc_tmp: record.current_objects.iter().filter(|o|o.root=="data" && !o.directory && o.path.starts_with("cas/tmp/gc-")).cloned().collect(),
+                gc_tmp,
                 mutable_gc_slot: match &operation_preflight {
                     Some(RecoveredHistoryOperation::GcCustody { content, phase: sync_extend_journal::RecoveredGcCustodyPhase::Quarantine, .. }) => Some(data.join("cas/objects").join(&content.as_str()[..2]).join(content.as_str())),
                     Some(RecoveredHistoryOperation::GcCustody { content, phase: sync_extend_journal::RecoveredGcCustodyPhase::Dispose|sync_extend_journal::RecoveredGcCustodyPhase::Restore, .. }) => {
@@ -9561,9 +9576,10 @@ impl super::VerifiedNodeStateArchive {
             }
         }
         if serde_json::to_vec(&current_objects)? != serde_json::to_vec(&record.current_objects)? {
-            return Err(ReconcileError::Invariant(
-                "history8 complete current native objects key parent bytes changed",
-            ));
+            let step=pending_move.as_ref().ok_or(ReconcileError::Invariant("history8 complete current native objects key parent bytes changed"))?;
+            live_retention::custody::verify_inventory_transition(&record.current_objects,&current_objects,step)?;
+            let other=|objects:&[HistoryCurrentObject]|serde_json::to_vec(&objects.iter().filter(|o|o.root!="data" || !o.path.starts_with("cas/")).collect::<Vec<_>>());
+            if other(&record.current_objects)?!=other(&current_objects)? {return Err(ReconcileError::Invariant("GC retry changed unrelated inventory"));}
         }
         read.metadata_observations = record.current_objects.clone();
         let main = read
@@ -9602,6 +9618,10 @@ impl super::VerifiedNodeStateArchive {
                 bounds,
             )?;
         }
+        if let Some(retry)=retry {
+            live_retention::verify_closed_custody_retry(&generations,&retained,retry)?;
+            return Ok(None);
+        }
         let total = scope
             .max_main_bytes
             .checked_add(scope.max_wal_bytes)
@@ -9624,6 +9644,10 @@ impl super::VerifiedNodeStateArchive {
             return Err(ReconcileError::ResourceLimit(
                 "history chain fresh effects aggregate bound",
             ));
+        }
+        if let Some(step)=&pending_move {
+            live_retention::custody::apply(&mut read,step)?;
+            crate::fault::checkpoint("recovered_gc_original_moved_before_native_open");
         }
         let fresh = SpaceId::random()?;
         let name = format!("node-recovered-wal-{fresh}");
@@ -9783,7 +9807,7 @@ impl super::VerifiedNodeStateArchive {
         };
         result.record("intended", None)?;
         result.verify()?;
-        Ok(result)
+        Ok(Some(result))
     }
 }
 
