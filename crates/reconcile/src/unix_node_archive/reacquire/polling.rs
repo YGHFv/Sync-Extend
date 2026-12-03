@@ -135,6 +135,11 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
     /// Observe external changes through original directory descriptors, publish
     /// bounded chunks, and commit through the same original Journal session.
     pub fn poll_local_changes(&mut self) -> Result<crate::ScanResult> {
+        if self.execution_deadline.is_some() {
+            return Err(ReconcileError::Invariant(
+                "bounded Unix request scope excludes recursive polling",
+            ));
+        }
         if self.poisoned {
             return Err(ReconcileError::Invariant(
                 "original polling session poisoned",

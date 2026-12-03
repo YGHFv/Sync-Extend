@@ -178,6 +178,31 @@ impl ObservedUnixNativeFile<'_> {
         self.verify()?;
         Ok(bytes)
     }
+    /// Read the same observed original with one unchanged caller deadline.
+    /// Filesystem calls are cooperative and never replace actual typed close.
+    pub fn read_bounded_until(&self, deadline: std::time::Instant) -> io::Result<Vec<u8>> {
+        super::sealed::check_deadline(Some(deadline))?;
+        self.verify()?;
+        super::sealed::check_deadline(Some(deadline))?;
+        let length = usize::try_from(self.captured.bytes)
+            .map_err(|_| refuse("observed Unix file length"))?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length)
+            .map_err(|_| refuse("observed Unix file allocation"))?;
+        bytes.resize(length, 0);
+        let file = self.original.as_ref().expect("verified actual observation");
+        let mut offset = 0u64;
+        for part in bytes.chunks_mut(64 * 1024) {
+            let count = crate::unix_descriptor_io::read_until_eof_until(file, part, offset, deadline)?;
+            if count != part.len() {
+                return Err(refuse("observed Unix original ended early"));
+            }
+            offset += count as u64;
+        }
+        self.verify()?;
+        super::sealed::check_deadline(Some(deadline))?;
+        Ok(bytes)
+    }
     pub fn metadata(&self) -> io::Result<PortableMetadataCapture> {
         self.verify()?;
         Ok(self.metadata)

@@ -7,13 +7,35 @@ use sync_extend_journal::{JournalBackupImage, JournalError, NodeInspectionBounds
 
 impl VerifiedNodeStateArchive {
     pub(super) fn current_node_manifest(&self, bounds: NodeInspectionBounds) -> Result<Manifest> {
+        self.current_node_manifest_inner(bounds, None)
+    }
+
+    pub(super) fn current_node_manifest_until(
+        &self,
+        bounds: NodeInspectionBounds,
+        deadline: std::time::Instant,
+    ) -> Result<Manifest> {
+        JournalBackupImage::with_original_inspection_deadline(deadline, || {
+            self.current_node_manifest_inner(bounds, Some(deadline))
+        })
+    }
+
+    fn current_node_manifest_inner(
+        &self,
+        bounds: NodeInspectionBounds,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Manifest> {
+        super::layout::check_deadline(deadline)?;
         let bytes =
             self.archive
                 .section(&ArchiveRole::Journal)
                 .ok_or(ReconcileError::Invariant(
                     "node original Journal section absent",
                 ))?;
-        let digest = ContentId::hash(bytes);
+        let digest = match deadline {
+            Some(_) => super::layout::hash_until(bytes, deadline)?,
+            None => ContentId::hash(bytes),
+        };
         let (version, manifest) = JournalBackupImage::inspect_current_node_image(
             bytes,
             digest.as_str(),
@@ -71,6 +93,7 @@ impl VerifiedNodeStateArchive {
                 "current node original schema differs",
             ));
         }
+        super::layout::check_deadline(deadline)?;
         Ok(manifest)
     }
 }

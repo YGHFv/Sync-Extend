@@ -5,6 +5,7 @@ use sync_extend_core_model::{
 
 impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
     pub(super) fn create(&mut self, slot: &Slot, bytes: &[u8]) -> Result<()> {
+        self.check_execution()?;
         let parent = slot.parent();
         let result = if parent.parts.is_empty() {
             self.root(slot.data)
@@ -23,14 +24,18 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             error
         })?;
         self.creations.push(created);
-        self.creations
-            .last_mut()
-            .unwrap()
-            .write_ordered_and_sync(&[bytes])?;
+        self.check_execution()?;
+        let file = self.creations.last_mut().expect("actual original creator");
+        match self.execution_deadline {
+            Some(end) => file.write_ordered_and_sync_until(&[bytes], end)?,
+            None => file.write_ordered_and_sync(&[bytes])?,
+        }
+        self.check_execution()?;
         let created = self.creations.pop().unwrap();
-        let sealed = created
-            .seal_projected_metadata(&[bytes], None)
-            .map_err(|mut f| {
+        let sealed = match self.execution_deadline {
+            Some(end) => created.seal_projected_metadata_until(&[bytes], None, end),
+            None => created.seal_projected_metadata(&[bytes], None),
+        }.map_err(|mut f| {
                 let error = share_native_io(&mut f.error);
                 if let Some(file) = f.original.take() {
                     self.creations.push(file);
@@ -38,6 +43,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 error
             })?;
         self.created.insert(slot.clone(), sealed);
+        self.check_execution()?;
         Ok(())
     }
     pub(super) fn describe_created(&self, slot: &Slot, role: &str, bytes: &[u8]) -> Result<budget::Object> {
@@ -45,13 +51,14 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             .created
             .get(slot)
             .ok_or(ReconcileError::Invariant("actual sealed creation absent"))?;
+        self.check_execution()?;
         Ok(budget::Object {
             role: role.into(),
             path: slot.parts.join("/"),
             original: budget::Key::observed(file.key()?),
             parent: budget::Key::observed(file.parent_key()?),
             bytes: file.bytes()?,
-            digest: Some(ContentId::hash(bytes)),
+            digest: Some(super::super::plan::hash_until(bytes, self.execution_deadline)?),
             projected_metadata: if slot.data {
                 None
             } else {
@@ -74,18 +81,27 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             || [".sync-extend", ".git", ".sync-tmp"]
                 .iter()
                 .any(|n| name.eq_ignore_ascii_case(n))
-            || self.manifest.entries.values().any(|e| e.path == path)
         {
             return Err(ReconcileError::Invariant(
                 "new original Unix root file required",
             ));
+        }
+        for entry in self.manifest.entries.values() {
+            self.check_execution()?;
+            if entry.path == path {
+                return Err(ReconcileError::Invariant("new original Unix root file required"));
+            }
         }
         // Observe the actual data key again; the pure plan below cannot replace
         // this live original check or any later native/Journal admission.
         if budget::Key::observed(self.root(true).key()?) != self.record.data {
             return Err(ReconcileError::Invariant("original CREATE data root differs"));
         }
-        let directories = self.directories.keys().cloned().collect();
+        let mut directories = std::collections::BTreeSet::new();
+        for directory in self.directories.keys() {
+            self.check_execution()?;
+            directories.insert(directory.clone());
+        }
         let prior = self.original_record_description(self.record.generation)?;
         let create_admission::RootFilePlan {
             path,
@@ -100,7 +116,9 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             &directories,
             prior,
             &self.record_digest,
+            self.execution_deadline,
         )?;
+        self.check_execution()?;
         let entry_id = EntryId::random()?;
         let timestamp = crate::now_ms()?;
         self.poisoned = true;
@@ -111,7 +129,9 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 &self.manifest, &entry_id, &path, &content.manifest,
                 self.archive.device(), timestamp,
             )?;
+        self.check_execution()?;
         for prefix in prefixes {
+            self.check_execution()?;
             let slot = Slot::new(true, &["cas", "objects", &prefix]);
             let directory = self
                 .directories
@@ -138,6 +158,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             });
         }
         for (chunk, data) in &content.chunks {
+            self.check_execution()?;
             let slot = Slot::new(
                 true,
                 &[
@@ -147,11 +168,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                     chunk.content_id.as_str(),
                 ],
             );
-            if self
-                .record
-                .objects
-                .iter()
-                .any(|o| o.role == "data_file" && o.path == slot.parts.join("/"))
+            if find_object(&self.record.objects, self.execution_deadline,
+                |o| o.role == "data_file" && o.path == slot.parts.join("/"))?.is_some()
             {
                 continue;
             }
@@ -160,6 +178,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 .objects
                 .push(self.describe_created(&slot, "data_file", data)?);
         }
+        self.check_execution()?;
         let work = Slot::new(false, &[name]);
         self.create(&work, bytes)?;
         let described = self.describe_created(&work, "work_file", bytes)?;
@@ -219,7 +238,10 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         self.record.root = observed.root;
         self.record.rows = observed.rows;
         self.poisoned = false;
-        let result = self.verify().map(|()| root);
+        let result = self.verify().and_then(|()| {
+            self.check_execution()?;
+            Ok(root)
+        });
         if result.is_err() {
             self.poisoned = true;
         }

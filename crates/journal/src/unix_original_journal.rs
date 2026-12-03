@@ -363,6 +363,21 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         )
     }
 
+    /// Reopen actual original IO under the same end retained by its consumer.
+    /// Canonical inspection bounds and the closed row/root evidence stay exact.
+    pub fn reopen_original_until(
+        io: FreshUnixNativeSqliteIo<'namespace>,
+        expected_rows: &sync_extend_core_model::ContentId,
+        expected_root: &sync_extend_core_model::SnapshotId,
+        space: &SpaceId,
+        bounds: NodeInspectionBounds,
+        deadline: Instant,
+    ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
+        Self::open_original_binding(
+            io, None, Some((expected_rows, expected_root)), space, bounds, Some(deadline),
+        )
+    }
+
     fn open_original_binding(
         io: FreshUnixNativeSqliteIo<'namespace>,
         image: Option<&JournalBackupImage>,
@@ -494,7 +509,11 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             connection.authorizer(Some(restricted))?;
             if let Some((expected_rows, expected_root)) = closed {
                 let actual = original.audit_rows()?;
-                if local_commit::rows_digest(&actual) != *expected_rows {
+                let digest = match execution_deadline {
+                    Some(_) => local_commit::rows_digest_until(&actual)?,
+                    None => local_commit::rows_digest(&actual),
+                };
+                if digest != *expected_rows {
                     return Err(JournalError::Invariant(
                         "reacquired Unix complete rows differ from closed generation",
                     ));
@@ -506,7 +525,8 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                     ));
                 }
             }
-            original.verify()
+            original.verify()?;
+            original.check_execution()
         })();
         match checked {
             Ok(()) => Ok(original),

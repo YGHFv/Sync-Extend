@@ -46,6 +46,7 @@ pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     directory_failures: Vec<AcquiredUnixChildDirectoryFailure<'namespace>>,
     frame: Option<OriginalUnixCloseFrames<'namespace>>,
     poisoned: bool,
+    execution_deadline: Option<std::time::Instant>,
 }
 pub struct UnixGenerationReacquireFailure<'archive, 'namespace> {
     pub error: ReconcileError,
@@ -127,6 +128,31 @@ fn slot(object: &budget::Object) -> Result<Slot> {
         parts: object.path.split('/').map(str::to_owned).collect(),
     })
 }
+fn read_observed(file: &ObservedUnixNativeFile<'_>, deadline: Option<std::time::Instant>) -> Result<Vec<u8>> {
+    Ok(match deadline {
+        Some(end) => file.read_bounded_until(end)?,
+        None => file.read_bounded()?,
+    })
+}
+fn find_object(
+    objects: &[budget::Object],
+    deadline: Option<std::time::Instant>,
+    predicate: impl Fn(&budget::Object) -> bool,
+) -> Result<Option<&budget::Object>> {
+    for object in objects {
+        super::plan::check_execution(deadline)?;
+        if predicate(object) { return Ok(Some(object)); }
+    }
+    super::plan::check_execution(deadline)?;
+    Ok(None)
+}
+fn current_manifest(archive: &VerifiedNodeStateArchive, inspection: NodeInspectionBounds,
+    deadline: Option<std::time::Instant>) -> Result<Manifest> {
+    match deadline {
+        Some(end) => archive.current_node_manifest_until(inspection, end),
+        None => archive.current_node_manifest(inspection),
+    }
+}
 impl VerifiedNodeStateArchive {
     pub fn reacquire_unix_generation<'archive, 'namespace>(
         &'archive self,
@@ -142,7 +168,28 @@ impl VerifiedNodeStateArchive {
         UnixGenerationReacquireFailure<'archive, 'namespace>,
     > {
         self.reacquire_unix_generation_for_create(
-            namespace, data, worktree, generation, expected_record, inspection, bounds, None,
+            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None,
+        )
+    }
+
+    /// Reacquire actual originals under the caller's unchanged invocation end.
+    #[allow(clippy::too_many_arguments)]
+    pub fn reacquire_unix_generation_until<'archive, 'namespace>(
+        &'archive self,
+        namespace: &'namespace OriginalUnixNamespace,
+        data: &Path,
+        worktree: &Path,
+        generation: u32,
+        expected_record: &ContentId,
+        inspection: NodeInspectionBounds,
+        bounds: UnixNodeRestoreBounds,
+        deadline: std::time::Instant,
+    ) -> std::result::Result<
+        ReacquiredOriginalUnixNode<'archive, 'namespace>,
+        UnixGenerationReacquireFailure<'archive, 'namespace>,
+    > {
+        self.reacquire_unix_generation_for_create(
+            namespace, data, worktree, generation, expected_record, inspection, bounds, None, Some(deadline),
         )
     }
 
@@ -156,6 +203,7 @@ impl VerifiedNodeStateArchive {
         inspection: NodeInspectionBounds,
         bounds: UnixNodeRestoreBounds,
         request: Option<&OriginalUnixRootFileRequest<'_>>,
+        execution_deadline: Option<std::time::Instant>,
     ) -> std::result::Result<
         ReacquiredOriginalUnixNode<'archive, 'namespace>,
         UnixGenerationReacquireFailure<'archive, 'namespace>,
@@ -164,6 +212,7 @@ impl VerifiedNodeStateArchive {
         let mut early_data = None;
         let mut early_record = None;
         let prepare = (|| -> Result<_> {
+            super::plan::check_execution(execution_deadline)?;
             bounds.validate()?;
             inspection.validate()?;
             if generation >= budget::MAX_GENERATIONS
@@ -175,8 +224,10 @@ impl VerifiedNodeStateArchive {
                     "independent bounded Unix generation roots",
                 ));
             }
+            super::plan::check_execution(execution_deadline)?;
             early_data = Some(OriginalUnixNativeRoot::acquire_private(namespace, data)?);
             let data = early_data.as_ref().expect("retained early data root");
+            super::plan::check_execution(execution_deadline)?;
             early_record = Some(data.observe_file(
                 &format!("unix-generation-{generation:04}.frames"),
                 completion_frames::MAX_FRAME_BYTES,
@@ -184,8 +235,8 @@ impl VerifiedNodeStateArchive {
             )?);
             let record_file = early_record.as_ref().expect("retained original record");
             (|| -> Result<_> {
-                let bytes = record_file.read_bounded()?;
-                if ContentId::hash(&bytes) != *expected_record {
+                let bytes = read_observed(record_file, execution_deadline)?;
+                if super::plan::hash_until(&bytes, execution_deadline)? != *expected_record {
                     return Err(ReconcileError::Invariant(
                         "exact original Unix generation digest",
                     ));
@@ -211,12 +262,13 @@ impl VerifiedNodeStateArchive {
                     );
                     request.verify_closed_record(self, &record, expected_record, prior)?;
                 }
-                let manifest = self.current_node_manifest(inspection)?;
+                let manifest = current_manifest(self, inspection, execution_deadline)?;
                 if record.generation == 0 && record.root != manifest.root()? {
                     return Err(ReconcileError::Invariant(
                         "initial Unix generation manifest differs",
                     ));
                 }
+                super::plan::check_execution(execution_deadline)?;
                 Ok((record, manifest))
             })()
         })();
@@ -265,8 +317,10 @@ impl VerifiedNodeStateArchive {
             directory_failures: Vec::new(),
             frame: None,
             poisoned: false,
+            execution_deadline,
         };
         let checked = (|| -> Result<()> {
+            node.check_execution()?;
             node.worktree = Some(OriginalUnixNativeRoot::acquire_private(
                 namespace, worktree,
             )?);
@@ -285,6 +339,7 @@ impl VerifiedNodeStateArchive {
                 .collect();
             directories.sort_by_key(|o| o.path.matches('/').count());
             for object in directories {
+                node.check_execution()?;
                 let slot = slot(&object)?;
                 let parent = slot.parent();
                 let created = if parent.parts.is_empty() {
@@ -323,6 +378,7 @@ impl VerifiedNodeStateArchive {
                 .into_iter()
                 .filter(|o| o.role.ends_with("_lock"))
             {
+                node.check_execution()?;
                 let slot = slot(&object)?;
                 let acquired = node.acquire_writable(&slot, object.original.described(), 4096)?;
                 let locked = acquired.lock_exclusive().map_err(|mut f| {
@@ -339,16 +395,10 @@ impl VerifiedNodeStateArchive {
                     "both recorded Unix writer locks required",
                 ));
             }
-            if !node
-                .record
-                .objects
-                .iter()
-                .any(|o| o.role == "data_lock" && o.path == "writer.lock")
-                || !node
-                    .record
-                    .objects
-                    .iter()
-                    .any(|o| o.role == "work_lock" && o.path == ".sync-extend/writer.lock")
+            if find_object(&node.record.objects, node.execution_deadline,
+                |o| o.role == "data_lock" && o.path == "writer.lock")?.is_none()
+                || find_object(&node.record.objects, node.execution_deadline,
+                    |o| o.role == "work_lock" && o.path == ".sync-extend/writer.lock")?.is_none()
             {
                 return Err(ReconcileError::Invariant(
                     "exact original data and worktree lock slots",
@@ -361,6 +411,7 @@ impl VerifiedNodeStateArchive {
                 .into_iter()
                 .filter(|o| !o.role.ends_with("_lock") && !o.role.ends_with("_directory"))
             {
+                node.check_execution()?;
                 let slot = slot(&object)?;
                 let parent = slot.parent();
                 let maximum = usize::try_from(object.bytes)
@@ -382,14 +433,15 @@ impl VerifiedNodeStateArchive {
                 let same = observed.key()? == object.original.described()
                     && observed.parent_key()? == object.parent.described()
                     && observed.bytes()? == object.bytes;
-                let content = observed.read_bounded()?;
+                let content = read_observed(observed, node.execution_deadline)?;
                 let metadata =
                     crate::filesystem::portable_metadata_from_capture(observed.metadata()?)?;
+                let digest = super::plan::hash_until(&content, node.execution_deadline)?;
                 if !same
                     || object
                         .digest
                         .as_ref()
-                        .is_none_or(|digest| *digest != ContentId::hash(&content))
+                        .is_none_or(|expected| *expected != digest)
                     || object
                         .projected_metadata
                         .as_ref()
@@ -424,6 +476,7 @@ impl VerifiedNodeStateArchive {
             .iter()
             .enumerate()
             {
+                node.check_execution()?;
                 let maximum = if index == 0 {
                     bounds.maximum_journal_bytes as u64
                 } else {
@@ -453,13 +506,14 @@ impl VerifiedNodeStateArchive {
                 node.io_failures.push(f);
                 ReconcileError::Io(error)
             })?;
-            let journal = OriginalUnixRestoredJournal::reopen_original(
-                native_io,
-                &node.record.rows,
-                &node.record.root,
-                self.space(),
-                inspection,
-            )
+            let journal = match node.execution_deadline {
+                Some(end) => OriginalUnixRestoredJournal::reopen_original_until(
+                    native_io, &node.record.rows, &node.record.root, self.space(), inspection, end,
+                ),
+                None => OriginalUnixRestoredJournal::reopen_original(
+                    native_io, &node.record.rows, &node.record.root, self.space(), inspection,
+                ),
+            }
             .map_err(|f| {
                 let (error, f) = f.into_error_pair();
                 node.journal_failures.push(f);
@@ -467,7 +521,7 @@ impl VerifiedNodeStateArchive {
             })?;
             node.journal = Some(journal);
             if let Some(source) = &node.record.source {
-                let image = ContentId::hash(node.archive.journal_bytes()?);
+                let image = super::plan::hash_until(node.archive.journal_bytes()?, node.execution_deadline)?;
                 node.journal
                     .as_mut()
                     .expect("original reacquired Journal")
@@ -483,7 +537,8 @@ impl VerifiedNodeStateArchive {
                 .expect("actual reacquired Journal")
                 .current_original_manifest()?;
             node.verify_manifest_membership()?;
-            node.verify()
+            node.verify()?;
+            node.check_execution()
         })();
         match checked {
             Ok(()) => Ok(node),
@@ -496,18 +551,21 @@ impl VerifiedNodeStateArchive {
     }
 }
 impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
+    fn check_execution(&self) -> Result<()> {
+        super::plan::check_execution(self.execution_deadline)
+    }
+
     fn verify_manifest_membership(&self) -> Result<()> {
+        self.check_execution()?;
         for entry in self.manifest.entries.values() {
+            self.check_execution()?;
             let role = if entry.kind == sync_extend_core_model::EntryKind::Directory {
                 "work_directory"
             } else {
                 "work_file"
             };
-            let object = self
-                .record
-                .objects
-                .iter()
-                .find(|o| o.role == role && o.path == entry.path.as_str())
+            let object = find_object(&self.record.objects, self.execution_deadline,
+                |o| o.role == role && o.path == entry.path.as_str())?
                 .ok_or(ReconcileError::Invariant(
                     "Unix current entry lacks actual original member",
                 ))?;
@@ -520,17 +578,17 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                     ));
                 }
                 for chunk in &content.chunks {
+                    self.check_execution()?;
                     let path = format!(
                         "cas/objects/{}/{}",
                         &chunk.content_id.as_str()[..2],
                         chunk.content_id
                     );
-                    if !self.record.objects.iter().any(|o| {
-                        o.role == "data_file"
-                            && o.path == path
+                    if find_object(&self.record.objects, self.execution_deadline, |o| {
+                        o.role == "data_file" && o.path == path
                             && o.bytes == u64::from(chunk.length)
                             && o.digest.as_ref() == Some(&chunk.content_id)
-                    }) {
+                    })?.is_none() {
                         return Err(ReconcileError::Invariant(
                             "Unix current CAS chunk has no held original member",
                         ));
@@ -554,6 +612,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         key: UnixProtectedArtifactKey,
         maximum: u64,
     ) -> Result<ReacquiredUnixSqliteFile<'n>> {
+        self.check_execution()?;
         let parent = slot.parent();
         let result = if parent.parts.is_empty() {
             self.root(slot.data)
@@ -575,6 +634,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         })
     }
     pub fn verify(&mut self) -> Result<()> {
+        self.check_execution()?;
         if self.poisoned {
             return Err(ReconcileError::Invariant(
                 "Unix generation session poisoned",
@@ -583,21 +643,25 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         self.root(true).verify()?;
         self.root(false).verify()?;
         for d in self.directories.values() {
+            self.check_execution()?;
             d.verify()?;
         }
         for f in self.observed.values() {
+            self.check_execution()?;
             f.verify()?;
         }
         for f in self.created.values() {
+            self.check_execution()?;
             f.verify()?;
         }
         for l in &self.locks {
+            self.check_execution()?;
             l.verify()?;
         }
         let record = self.record_file.as_ref().ok_or(ReconcileError::Invariant(
             "original generation record absent",
         ))?;
-        if ContentId::hash(&record.read_bounded()?) != self.record_digest {
+        if super::plan::hash_until(&read_observed(record, self.execution_deadline)?, self.execution_deadline)? != self.record_digest {
             return Err(ReconcileError::Invariant(
                 "original generation record changed",
             ));
@@ -608,6 +672,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 "original reacquired Journal absent",
             ))?
             .verify()?;
+        self.check_execution()?;
         Ok(())
     }
     fn has_retained_originals(&self) -> bool {
@@ -725,9 +790,12 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         mut self,
     ) -> std::result::Result<ClosedUnixOriginalResources, UnixGenerationReacquireFailure<'a, 'n>>
     {
-        let first = self.verify().err();
+        let mut first = self.verify().err();
         let mut close = UnixOriginalCloseAttempt::new();
         self.close_resources(&mut close);
+        if let Err(error) = self.check_execution() {
+            first = Some(match first { Some(first) => append_terminal(first, error), None => error });
+        }
         match close.finish() {
             Ok(resources) => match first {
                 None => Ok(resources),

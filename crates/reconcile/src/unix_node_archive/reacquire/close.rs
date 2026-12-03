@@ -28,6 +28,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         additional: &[budget::Object],
         turns: u32,
     ) -> Result<()> {
+        self.check_execution()?;
         let prior = self.original_record_description(current.generation)?;
         create_admission::require_next_close_budget(
             current,
@@ -36,9 +37,11 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             self.bounds,
             &self.record_digest,
             prior,
+            self.execution_deadline,
         )
     }
     pub(super) fn original_record_description(&self, generation: u32) -> Result<budget::Object> {
+        self.check_execution()?;
         let prior = self.record_file.as_ref().ok_or(ReconcileError::Invariant(
             "future generation original record absent",
         ))?;
@@ -88,6 +91,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             record.runtime_closed_descriptors = Some(u64::MAX);
             let maximum = completion_frames::terminal(&intended, &budget::encode(&record)?)?.len();
             let name = format!("unix-generation-{generation:04}.frames");
+            self.check_execution()?;
             let file = self
                 .root(true)
                 .create_file(&name, completion_frames::MAX_FRAME_BYTES as u64)
@@ -97,7 +101,10 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                     e
                 })?;
             self.frame = Some(
-                OriginalUnixCloseFrames::begin(file, &first, maximum).map_err(|mut f| {
+                match self.execution_deadline {
+                    Some(end) => OriginalUnixCloseFrames::begin_until(file, &first, maximum, end),
+                    None => OriginalUnixCloseFrames::begin(file, &first, maximum),
+                }.map_err(|mut f| {
                     let e = share_native_io(&mut f.error);
                     if let Some(v) = f.original.take() {
                         self.creations.push(v);
@@ -105,6 +112,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                     e
                 })?,
             );
+            self.check_execution()?;
             Ok((record, intended, first, self.root(true).path().join(name)))
         })();
         let (mut record, intended, first, path) = match prepared {
@@ -138,6 +146,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         let mut terminal_close = UnixOriginalCloseAttempt::new();
         terminal_close.append_result(Ok(closed));
         let appended = (|| -> Result<_> {
+            self.check_execution()?;
             let terminal = completion_frames::terminal(&intended, &budget::encode(&record)?)?;
             let mut bytes = first;
             bytes.extend_from_slice(&terminal);
@@ -146,10 +155,16 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 .as_mut()
                 .expect("actual same frame creator")
                 .append_terminal_and_sync(&terminal)?;
-            Ok(ContentId::hash(&bytes))
+            super::super::plan::hash_until(&bytes, self.execution_deadline)
         })();
         self.close_resources(&mut terminal_close);
         let finished = terminal_close.finish();
+        let appended = match (appended, self.check_execution()) {
+            (Ok(digest), Ok(())) => Ok(digest),
+            (Err(first), Ok(())) => Err(first),
+            (Ok(_), Err(error)) => Err(error),
+            (Err(first), Err(later)) => Err(append_terminal(first, later)),
+        };
         match (appended, finished) {
             (Ok(digest), Ok(resources)) => Ok(ClosedReacquiredUnixGeneration {
                 resources,

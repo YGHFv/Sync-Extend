@@ -13,6 +13,7 @@ pub struct OriginalUnixRootFileRequest<'request> {
     bytes: &'request [u8],
     inspection: NodeInspectionBounds,
     bounds: UnixNodeRestoreBounds,
+    execution_deadline: Option<std::time::Instant>,
 }
 
 /// Returned only after the real CREATE and the same owner's next-generation close.
@@ -33,6 +34,36 @@ impl<'request> OriginalUnixRootFileRequest<'request> {
         inspection: NodeInspectionBounds,
         bounds: UnixNodeRestoreBounds,
     ) -> Result<Self> {
+        Self::prepare_inner(archive, generation, record, name, bytes, inspection, bounds, None)
+    }
+
+    /// Preserve one caller end through actual record acquisition, CREATE and close.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_until(
+        archive: &'request VerifiedNodeStateArchive,
+        generation: u32,
+        record: &ContentId,
+        name: &'request str,
+        bytes: &'request [u8],
+        inspection: NodeInspectionBounds,
+        bounds: UnixNodeRestoreBounds,
+        deadline: std::time::Instant,
+    ) -> Result<Self> {
+        Self::prepare_inner(archive, generation, record, name, bytes, inspection, bounds, Some(deadline))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_inner(
+        archive: &'request VerifiedNodeStateArchive,
+        generation: u32,
+        record: &ContentId,
+        name: &'request str,
+        bytes: &'request [u8],
+        inspection: NodeInspectionBounds,
+        bounds: UnixNodeRestoreBounds,
+        execution_deadline: Option<std::time::Instant>,
+    ) -> Result<Self> {
+        super::super::plan::check_execution(execution_deadline)?;
         inspection.validate()?;
         bounds.validate()?;
         let path = PortablePath::new(name)?;
@@ -55,6 +86,7 @@ impl<'request> OriginalUnixRootFileRequest<'request> {
                 "prepared original Unix root file bounds",
             ));
         }
+        super::super::plan::check_execution(execution_deadline)?;
         Ok(Self {
             archive,
             generation,
@@ -63,6 +95,7 @@ impl<'request> OriginalUnixRootFileRequest<'request> {
             bytes,
             inspection,
             bounds,
+            execution_deadline,
         })
     }
 
@@ -75,6 +108,7 @@ impl<'request> OriginalUnixRootFileRequest<'request> {
         digest: &ContentId,
         prior: budget::Object,
     ) -> Result<()> {
+        super::super::plan::check_execution(self.execution_deadline)?;
         if !std::ptr::eq(self.archive, archive)
             || self.record != *digest
             || self.generation != record.generation
@@ -84,23 +118,21 @@ impl<'request> OriginalUnixRootFileRequest<'request> {
                 "prepared original Unix root file record scope",
             ));
         }
-        if record
-            .objects
-            .iter()
-            .any(|object| object.role.starts_with("work_") && object.path == self.name)
-        {
-            return Err(ReconcileError::Invariant(
-                "prepared original Unix root file destination collision",
-            ));
+        for object in &record.objects {
+            super::super::plan::check_execution(self.execution_deadline)?;
+            if object.role.starts_with("work_") && object.path == self.name {
+                return Err(ReconcileError::Invariant(
+                    "prepared original Unix root file destination collision",
+                ));
+            }
         }
         // Complete record membership supplies directory presence, not live
         // creators. Missing ancestry is refused by the shared pure planner.
-        let directories = record
-            .objects
-            .iter()
-            .filter(|object| object.role == "data_directory")
-            .map(slot)
-            .collect::<Result<std::collections::BTreeSet<_>>>()?;
+        let mut directories = std::collections::BTreeSet::new();
+        for object in &record.objects {
+            super::super::plan::check_execution(self.execution_deadline)?;
+            if object.role == "data_directory" { directories.insert(slot(object)?); }
+        }
         create_admission::plan_root_file(
             record,
             self.name,
@@ -109,6 +141,7 @@ impl<'request> OriginalUnixRootFileRequest<'request> {
             &directories,
             prior,
             digest,
+            self.execution_deadline,
         )?;
         Ok(())
     }
@@ -135,6 +168,7 @@ impl<'request> OriginalUnixRootFileRequest<'request> {
             self.inspection,
             self.bounds,
             Some(&self),
+            self.execution_deadline,
         )?;
         let snapshot = match node.create_root_file(self.name, self.bytes) {
             Ok(snapshot) => snapshot,

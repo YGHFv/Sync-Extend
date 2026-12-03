@@ -467,6 +467,44 @@ pub fn plan_bounded_content(
     max_bytes: u64,
     max_chunks: usize,
 ) -> Result<BoundedContentPlan> {
+    plan_bounded_content_inner(bytes, max_bytes, max_chunks, None)
+}
+
+/// Immutable content planning under the caller's unchanged absolute end.
+/// Finite CDC work is cooperative; hashes check at every 64-KiB piece.
+pub fn plan_bounded_content_until(
+    bytes: &[u8],
+    max_bytes: u64,
+    max_chunks: usize,
+    deadline: std::time::Instant,
+) -> Result<BoundedContentPlan> {
+    plan_bounded_content_inner(bytes, max_bytes, max_chunks, Some(deadline))
+}
+
+fn content_deadline(deadline: Option<std::time::Instant>) -> Result<()> {
+    if deadline.is_some_and(|end| std::time::Instant::now() >= end) {
+        return Err(CasError::ResourceLimit("original content absolute deadline"));
+    }
+    Ok(())
+}
+
+fn content_hash(bytes: &[u8], deadline: Option<std::time::Instant>) -> Result<ContentId> {
+    let mut hash = blake3::Hasher::new();
+    for part in bytes.chunks(64 * 1024) {
+        content_deadline(deadline)?;
+        hash.update(part);
+    }
+    content_deadline(deadline)?;
+    Ok(ContentId::from_hasher(&hash))
+}
+
+fn plan_bounded_content_inner(
+    bytes: &[u8],
+    max_bytes: u64,
+    max_chunks: usize,
+    deadline: Option<std::time::Instant>,
+) -> Result<BoundedContentPlan> {
+    content_deadline(deadline)?;
     if max_bytes == 0 || max_chunks == 0 || bytes.len() as u64 > max_bytes {
         return Err(CasError::ResourceLimit(
             "bounded original content bytes/chunks",
@@ -474,20 +512,24 @@ pub fn plan_bounded_content(
     }
     let max_chunks = max_chunks.min(MAX_CHUNKS);
     let mut chunks = Vec::new();
-    for chunk in StreamCDC::with_level_and_seed(
+    let mut source = StreamCDC::with_level_and_seed(
         std::io::Cursor::new(bytes),
         MIN_CHUNK,
         AVG_CHUNK,
         MAX_CHUNK,
         Normalization::Level1,
         0,
-    ) {
+    );
+    loop {
+        content_deadline(deadline)?;
+        let Some(chunk) = source.next() else { break; };
+        content_deadline(deadline)?;
         let chunk = chunk.map_err(|error| CasError::Chunking(error.to_string()))?;
         if chunks.len() >= max_chunks {
             return Err(CasError::ResourceLimit("bounded original content chunks"));
         }
         let reference = ChunkRef {
-            content_id: ContentId::hash(&chunk.data),
+            content_id: content_hash(&chunk.data, deadline)?,
             length: chunk.length as u32,
         };
         chunks.push((reference, chunk.data));
@@ -497,7 +539,7 @@ pub fn plan_bounded_content(
         chunking: "fastcdc-2020-v1".into(),
         hash_algorithm: "blake3".into(),
         compression: "none".into(),
-        content_id: ContentId::hash(bytes),
+        content_id: content_hash(bytes, deadline)?,
         length: bytes.len() as u64,
         chunks: chunks
             .iter()
@@ -505,5 +547,6 @@ pub fn plan_bounded_content(
             .collect(),
     };
     manifest.validate()?;
+    content_deadline(deadline)?;
     Ok(BoundedContentPlan { manifest, chunks })
 }

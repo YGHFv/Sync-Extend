@@ -38,7 +38,9 @@ pub(super) fn require_next_close_budget(
     bounds: UnixNodeRestoreBounds,
     record_digest: &ContentId,
     prior: budget::Object,
+    deadline: Option<std::time::Instant>,
 ) -> Result<()> {
+    super::super::plan::check_execution(deadline)?;
     bounds.validate()?;
     if prior.role != "generation_record"
         || prior.path != format!("unix-generation-{:04}.frames", current.generation)
@@ -76,6 +78,7 @@ pub(super) fn require_next_close_budget(
         .iter()
         .chain(additional)
         .try_fold(database, |sum, object| {
+            super::super::plan::check_execution(deadline)?;
             sum.checked_add(object.bytes)
                 .filter(|bytes| *bytes <= bounds.maximum_total_bytes.min(budget::MAX_HELD_BYTES))
                 .ok_or(ReconcileError::ResourceLimit(
@@ -102,7 +105,8 @@ pub(super) fn require_next_close_budget(
         ));
     }
     // Preserve the independent object/turn/encoded-record/frame ceilings.
-    budget::require_future_close(&next, additional, turns)
+    budget::require_future_close(&next, additional, turns)?;
+    super::super::plan::check_execution(deadline)
 }
 
 pub(super) fn plan_root_file(
@@ -113,7 +117,9 @@ pub(super) fn plan_root_file(
     directories: &BTreeSet<Slot>,
     prior: budget::Object,
     record_digest: &ContentId,
+    deadline: Option<std::time::Instant>,
 ) -> Result<RootFilePlan> {
+    super::super::plan::check_execution(deadline)?;
     bounds.validate()?;
     let path = PortablePath::new(name)?;
     if path.as_str().contains('/')
@@ -137,7 +143,10 @@ pub(super) fn plan_root_file(
             "original CAS objects parent absent",
         ));
     }
-    let content = sync_extend_cas::plan_bounded_content(bytes, file_limit, 4096)?;
+    let content = match deadline {
+        Some(end) => sync_extend_cas::plan_bounded_content_until(bytes, file_limit, 4096, end)?,
+        None => sync_extend_cas::plan_bounded_content(bytes, file_limit, 4096)?,
+    };
     let future = current.data.clone();
     let mut additional = vec![budget::Object {
         role: "work_file".into(),
@@ -149,15 +158,14 @@ pub(super) fn plan_root_file(
         projected_metadata: Some(budget::future_metadata()),
     }];
     for (chunk, data) in &content.chunks {
+        super::super::plan::check_execution(deadline)?;
         let path = format!(
             "cas/objects/{}/{}",
             &chunk.content_id.as_str()[..2],
             chunk.content_id
         );
-        if !current
-            .objects
-            .iter()
-            .any(|object| object.role == "data_file" && object.path == path)
+        if find_object(&current.objects, deadline,
+            |object| object.role == "data_file" && object.path == path)?.is_none()
         {
             additional.push(budget::Object {
                 role: "data_file".into(),
@@ -186,12 +194,14 @@ pub(super) fn plan_root_file(
     });
     let mut prefixes = BTreeSet::new();
     for (chunk, _) in &content.chunks {
+        super::super::plan::check_execution(deadline)?;
         let prefix = &chunk.content_id.as_str()[..2];
         if !directories.contains(&Slot::new(true, &["cas", "objects", prefix])) {
             prefixes.insert(prefix.to_owned());
         }
     }
     for prefix in &prefixes {
+        super::super::plan::check_execution(deadline)?;
         additional.push(budget::Object {
             role: "data_directory".into(),
             path: format!("cas/objects/{prefix}"),
@@ -202,7 +212,8 @@ pub(super) fn plan_root_file(
             projected_metadata: None,
         });
     }
-    require_next_close_budget(current, &additional, 1, bounds, record_digest, prior)?;
+    require_next_close_budget(current, &additional, 1, bounds, record_digest, prior, deadline)?;
+    super::super::plan::check_execution(deadline)?;
     Ok(RootFilePlan {
         path,
         content,
