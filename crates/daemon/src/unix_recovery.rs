@@ -1,0 +1,263 @@
+//! Bounded original-FD config preview. No target, namespace or writer is acquired.
+use clap::Subcommand;
+use serde::{Deserialize, Serialize};
+use std::{
+    error::Error,
+    fmt, io,
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use sync_extend_core_model::{ContentId, DeviceId, SpaceId};
+use sync_extend_journal::{
+    JournalCapacityLimits, NodeInspectionBounds, TreeRestoreInventoryLimits,
+};
+use sync_extend_platform_fs::{UnixOriginalCloseAttempt, UnixProtectedArtifactSource};
+use sync_extend_reconcile::{ArchiveBounds, FramedNodeArchive};
+
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+const MAX_REQUEST: usize = 256 * 1024;
+const MAX_ARCHIVE: usize = 64 * 1024 * 1024;
+const MAX_HASH: u64 = 64 * 1024 * 1024;
+
+#[derive(Subcommand)]
+pub(super) enum Action {
+    /// Verify an archive and summarize a pure explicit config mapping.
+    MapConfigPreview {
+        #[arg(long)]
+        request: PathBuf,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InspectionRequest {
+    max_entries: usize,
+    inventory_max_rows: usize,
+    inventory_max_logical_bytes: u64,
+    max_rows: u64,
+    max_logical_bytes: u64,
+    max_vm_instructions: u64,
+    max_query_ms: u64,
+}
+
+impl InspectionRequest {
+    fn bounds(&self, remaining: Duration) -> Result<NodeInspectionBounds> {
+        let bounds = NodeInspectionBounds {
+            max_entries: self.max_entries,
+            capacity: JournalCapacityLimits {
+                inventory: TreeRestoreInventoryLimits {
+                    max_rows: self.inventory_max_rows,
+                    max_logical_bytes: self.inventory_max_logical_bytes,
+                },
+                max_rows: self.max_rows,
+                max_logical_bytes: self.max_logical_bytes,
+            },
+            max_vm_instructions: self.max_vm_instructions,
+            max_query_time: Duration::from_millis(self.max_query_ms).min(remaining),
+        };
+        bounds.validate()?;
+        Ok(bounds)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Request {
+    format_version: u32,
+    archive: PathBuf,
+    archive_digest: ContentId,
+    archive_bounds: ArchiveBounds,
+    space: SpaceId,
+    device: DeviceId,
+    inspection: InspectionRequest,
+    max_content_hash_bytes: u64,
+    config_name: String,
+    original_data: PathBuf,
+    new_data: PathBuf,
+    new_worktree: PathBuf,
+    /// Original plus mapped payload bytes; not a total parsing-memory budget.
+    max_combined_bytes: usize,
+    timeout_ms: u64,
+}
+
+#[derive(Serialize)]
+struct Preview {
+    format_version: u32,
+    archive_digest: ContentId,
+    original_config_digest: ContentId,
+    mapped_config_digest: ContentId,
+    archive_bytes: usize,
+    original_config_bytes: usize,
+    mapped_config_bytes: usize,
+    target_created: bool,
+    install_authority: bool,
+    namespace_verified: bool,
+}
+
+/// Preserve the work error and the complete first/later native close chain.
+#[derive(Debug)]
+struct PreviewAndCloseFailure {
+    first: Box<dyn Error>,
+    close: io::Error,
+}
+
+impl fmt::Display for PreviewAndCloseFailure {
+    fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(out, "{}; original input close: {}", self.first, self.close)
+    }
+}
+
+impl Error for PreviewAndCloseFailure {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        Some(self.first.as_ref())
+    }
+}
+
+fn normal_absolute(path: &Path) -> Result<()> {
+    let spelling = path.to_str().ok_or("UTF8 original input/root required")?;
+    if !path.is_absolute()
+        || spelling.len() > 32_768
+        || spelling.contains(['\\', '\0'])
+        || spelling
+            .split('/')
+            .skip(1)
+            .any(|part| part.is_empty() || matches!(part, "." | ".."))
+    {
+        return Err("normalized absolute original input/root required".into());
+    }
+    Ok(())
+}
+
+fn remaining(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|remaining| !remaining.is_zero())
+        .ok_or_else(|| "Unix config preview deadline expired".into())
+}
+
+fn reread(source: &UnixProtectedArtifactSource, bytes: &[u8], deadline: Instant) -> Result<()> {
+    remaining(deadline)?;
+    if source.read_bounded()? != bytes {
+        return Err("original preview input bytes changed".into());
+    }
+    remaining(deadline)?;
+    Ok(())
+}
+
+fn preview(request_path: &Path) -> Result<Preview> {
+    normal_absolute(request_path)?;
+    // This single origin is established before either original input is read.
+    // The descriptor's requested budget narrows this initial 60-second bound.
+    let started = Instant::now();
+    let initial_deadline = started + Duration::from_millis(60_000);
+    let mut invocation_deadline = initial_deadline;
+    let descriptor = UnixProtectedArtifactSource::open_original(request_path, MAX_REQUEST, true)?;
+    let mut archive_source = None;
+    let work = (|| -> Result<Preview> {
+        remaining(initial_deadline)?;
+        let descriptor_bytes = descriptor.read_bounded()?;
+        remaining(initial_deadline)?;
+        let request: Request = serde_json::from_slice(&descriptor_bytes)
+            .map_err(|_| "invalid explicit config preview request encoding")?;
+        if request.format_version != 1
+            || !(1..=60_000).contains(&request.timeout_ms)
+            || request.archive_bounds.archive_bytes > MAX_ARCHIVE as u64
+            || request.max_content_hash_bytes == 0
+            || request.max_content_hash_bytes > MAX_HASH
+        {
+            return Err(
+                "explicit preview version, client byte bounds and deadline required".into(),
+            );
+        }
+        let deadline = started + Duration::from_millis(request.timeout_ms);
+        invocation_deadline = deadline;
+        remaining(deadline)?;
+        request.archive_bounds.validate()?;
+        normal_absolute(&request.archive)?;
+        normal_absolute(&request.original_data)?;
+        normal_absolute(&request.new_data)?;
+        normal_absolute(&request.new_worktree)?;
+        for input in [request_path, request.archive.as_path()] {
+            for target in [&request.new_data, &request.new_worktree] {
+                if input.starts_with(target) || target.starts_with(input) {
+                    return Err("preview inputs and target roots must be independent".into());
+                }
+            }
+        }
+        reread(&descriptor, &descriptor_bytes, deadline)?;
+        archive_source = Some(UnixProtectedArtifactSource::open_original(
+            &request.archive,
+            usize::try_from(request.archive_bounds.archive_bytes)?,
+            true,
+        )?);
+        let source = archive_source.as_ref().expect("opened original archive");
+        if source.key() == descriptor.key() {
+            return Err("preview request and archive must be distinct original inputs".into());
+        }
+        remaining(deadline)?;
+        let archive_bytes = source.read_bounded()?;
+        reread(source, &archive_bytes, deadline)?;
+        let framing = FramedNodeArchive::verify_framing(
+            archive_bytes.clone(),
+            &request.archive_digest,
+            request.archive_bounds,
+        )?;
+        let inspection = request.inspection.bounds(remaining(deadline)?)?;
+        let verified = framing.verify_node_state(
+            request.archive_bounds,
+            inspection,
+            request.max_content_hash_bytes,
+        )?;
+        remaining(deadline)?;
+        if verified.space() != &request.space || verified.device() != &request.device {
+            return Err("preview archive space/device mismatch".into());
+        }
+        let mapping = verified.map_explicit_original_config(
+            &request.config_name,
+            &request.original_data,
+            &request.new_data,
+            &request.new_worktree,
+            request.max_combined_bytes,
+        )?;
+        let result = Preview {
+            format_version: 1,
+            archive_digest: mapping.archive_digest().clone(),
+            original_config_digest: mapping.original_digest().clone(),
+            mapped_config_digest: mapping.mapped_digest().clone(),
+            archive_bytes: archive_bytes.len(),
+            original_config_bytes: mapping.original_bytes().len(),
+            mapped_config_bytes: mapping.mapped_bytes().len(),
+            target_created: false,
+            install_authority: false,
+            namespace_verified: false,
+        };
+        reread(&descriptor, &descriptor_bytes, deadline)?;
+        reread(source, &archive_bytes, deadline)?;
+        remaining(deadline)?;
+        Ok(result)
+    })();
+    // No `?` may bypass the typed close of either successfully acquired input.
+    let mut close = UnixOriginalCloseAttempt::new();
+    if let Some(source) = archive_source {
+        close.append_result(source.close_retaining());
+    }
+    close.append_result(descriptor.close_retaining());
+    let terminal = close
+        .finish()
+        .map_err(|failure| failure.close_remaining().retain_and_report());
+    match (work, terminal) {
+        (Ok(value), Ok(_closed)) => {
+            remaining(invocation_deadline)?;
+            Ok(value)
+        }
+        (Err(error), Ok(_closed)) => Err(error),
+        (Ok(_), Err(error)) => Err(Box::new(error)),
+        (Err(first), Err(close)) => Err(Box::new(PreviewAndCloseFailure { first, close })),
+    }
+}
+
+pub(super) fn run(action: &Action) -> Result<()> {
+    match action {
+        Action::MapConfigPreview { request } => super::print(&preview(request)?),
+    }
+}

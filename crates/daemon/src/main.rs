@@ -19,6 +19,8 @@ mod native_history_audit;
 mod protected_deployment;
 #[cfg(windows)]
 mod recovery;
+#[cfg(target_os = "linux")]
+mod unix_recovery;
 mod restore_preview_cli;
 mod shutdown;
 mod storage;
@@ -923,6 +925,12 @@ enum Command {
         #[arg(long)]
         data_dir: PathBuf,
     },
+    /// Preview explicit original config bytes without acquiring a target owner.
+    #[cfg(target_os = "linux")]
+    RecoveredUnix {
+        #[command(subcommand)]
+        action: unix_recovery::Action,
+    },
     /// Verify an explicit recovered node archive, or perform one bounded
     /// recovered-local mutation and emit an immutable next descriptor.
     #[cfg(windows)]
@@ -1448,6 +1456,25 @@ fn main() -> ExitCode {
 #[inline(never)]
 fn run() -> ExitCode {
     let parsed = Cli::parse();
+    #[cfg(target_os = "linux")]
+    if let Command::RecoveredUnix { action } = &parsed.command {
+        if parsed.limits.is_some()
+            || parsed.transport_attempt_policy.is_some()
+            || parsed.transport_attempt_budget_dir.is_some()
+            || parsed.control_directory.is_some()
+            || parsed.linux_namespace_config.is_some()
+        {
+            eprintln!("syncd: Unix config preview accepts only its explicit request");
+            return ExitCode::FAILURE;
+        }
+        return match unix_recovery::run(action) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                eprintln!("syncd: Unix config preview refused: {error}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     if let Err(error) = tree_restore_selection_cli::precheck(&parsed) {
         eprintln!("syncd: {error}");
         return ExitCode::FAILURE;
@@ -3130,6 +3157,10 @@ async fn execute(
         }
         Command::Diagnostics { data_dir } => {
             print(&open(&data_dir)?.diagnostics()?)?;
+        }
+        #[cfg(target_os = "linux")]
+        Command::RecoveredUnix { .. } => {
+            return Err("Unix config preview must run before owner preparation".into());
         }
         #[cfg(windows)]
         Command::RecoveredLocal { descriptor, action } => {
