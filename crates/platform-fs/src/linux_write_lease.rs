@@ -6,9 +6,10 @@ use std::{
     os::fd::{AsRawFd, IntoRawFd},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread::JoinHandle,
+    time::{Duration, Instant},
 };
 
 const F_SETOWN_EX: libc::c_int = 15;
@@ -22,34 +23,148 @@ struct Owner {
     pid: libc::pid_t,
 }
 
+/// Immutable absolute parent limit for original-resource terminal work.
+/// Tightening a nested/retried close can never grant it a later deadline.
+#[derive(Clone, Copy, Debug)]
+pub struct LinuxStorageCloseBudget {
+    deadline: Instant,
+    terminal_reserve: Duration,
+}
+impl LinuxStorageCloseBudget {
+    pub fn from_deadline(deadline: Instant, terminal_reserve: Duration) -> Self {
+        Self {
+            deadline,
+            terminal_reserve,
+        }
+    }
+    pub fn deadline(&self) -> Instant {
+        self.deadline
+    }
+    pub fn terminal_reserve(&self) -> Duration {
+        self.terminal_reserve
+    }
+    pub fn remaining(&self) -> Duration {
+        self.deadline
+            .saturating_duration_since(Instant::now())
+            .saturating_sub(self.terminal_reserve)
+    }
+    pub fn tighten(self, parent: Self) -> Self {
+        Self {
+            deadline: self.deadline.min(parent.deadline),
+            terminal_reserve: self.terminal_reserve.max(parent.terminal_reserve),
+        }
+    }
+    /// Legacy entry points without an actor budget use one finite initial
+    /// bound. An owned Storage graph must pass its existing parent budget to
+    /// `*_with_budget`; retries tighten that same value instead of calling this.
+    pub fn compatibility() -> Self {
+        Self::from_deadline(
+            Instant::now() + Duration::from_secs(2),
+            Duration::from_millis(40),
+        )
+    }
+}
+
 pub(crate) struct OriginalWriteLease {
     file: Option<File>,
     broken: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     watcher: Option<JoinHandle<io::Result<()>>>,
+    // The thread takes this only after spawn succeeds. A rejected spawn
+    // therefore returns the exact watched FD in the typed prefix.
+    watcher_file: Arc<Mutex<Option<File>>>,
+    setup_confirmed: bool,
 }
 
 impl OriginalWriteLease {
     pub(crate) fn acquire(original: &File) -> io::Result<Self> {
-        let timeout = std::fs::read_to_string("/proc/sys/fs/lease-break-time")?
-            .trim()
-            .parse::<u64>()
-            .map_err(|_| io::Error::other("kernel lease break timeout is invalid"))?;
-        if timeout < 10 {
-            return Err(io::Error::other(
-                "kernel lease break timeout is below the native deadline",
+        Self::acquire_retaining(original, LinuxStorageCloseBudget::compatibility())
+            .map_err(OriginalWriteLeaseAcquireFailure::retain_and_report)
+    }
+
+    /// Retain every acquired descriptor and the actual watcher task on refusal.
+    /// Startup and terminal work share the caller's absolute deadline.
+    pub(crate) fn acquire_retaining(
+        original: &File,
+        budget: LinuxStorageCloseBudget,
+    ) -> Result<Self, OriginalWriteLeaseAcquireFailure> {
+        use OriginalWriteLeaseAcquireStage as Stage;
+        let before =
+            |stage, error| OriginalWriteLeaseAcquireFailure::new(stage, error, None, budget);
+        if budget.remaining().is_zero() {
+            return Err(before(
+                Stage::KernelPolicy,
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "original lease acquisition parent budget exhausted",
+                ),
             ));
         }
-        let file = original.try_clone()?;
-        let watched = file.try_clone()?;
-        let broken = Arc::new(AtomicBool::new(false));
-        let stop = Arc::new(AtomicBool::new(false));
-        let watcher_broken = broken.clone();
-        let watcher_stop = stop.clone();
+        let timeout = std::fs::read_to_string("/proc/sys/fs/lease-break-time")
+            .map_err(|error| before(Stage::KernelPolicy, error))?
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| {
+                before(
+                    Stage::KernelPolicy,
+                    io::Error::other("kernel lease break timeout is invalid"),
+                )
+            })?;
+        if timeout < 10 {
+            return Err(before(
+                Stage::KernelPolicy,
+                io::Error::other("kernel lease break timeout is below the native deadline"),
+            ));
+        }
+        let file = original
+            .try_clone()
+            .map_err(|error| before(Stage::CloneOriginal, error))?;
+        let mut lease = Self {
+            file: Some(file),
+            broken: Arc::new(AtomicBool::new(false)),
+            stop: Arc::new(AtomicBool::new(false)),
+            watcher: None,
+            watcher_file: Arc::new(Mutex::new(None)),
+            setup_confirmed: false,
+        };
+        let watched = match lease.file.as_ref().expect("retained original").try_clone() {
+            Ok(file) => file,
+            Err(error) => {
+                return Err(OriginalWriteLeaseAcquireFailure::new(
+                    Stage::CloneWatcher,
+                    error,
+                    Some(lease),
+                    budget,
+                ))
+            }
+        };
+        *lease
+            .watcher_file
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner()) = Some(watched);
+        if budget.remaining().is_zero() {
+            return Err(OriginalWriteLeaseAcquireFailure::new(
+                Stage::SpawnWatcher,
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "original lease watcher spawn parent budget",
+                ),
+                Some(lease),
+                budget,
+            ));
+        }
+        let watcher_broken = Arc::clone(&lease.broken);
+        let watcher_stop = Arc::clone(&lease.stop);
+        let watcher_file = Arc::clone(&lease.watcher_file);
         let (ready, startup) = mpsc::sync_channel(1);
         let watcher = std::thread::Builder::new()
             .name("sync-original-write-lease".into())
             .spawn(move || {
+                let watched = watcher_file
+                    .lock()
+                    .unwrap_or_else(|poison| poison.into_inner())
+                    .take()
+                    .ok_or_else(|| io::Error::other("original lease watcher handoff absent"))?;
                 let mut signals = std::mem::MaybeUninit::<libc::sigset_t>::uninit();
                 // SAFETY: valid output storage and one fixed valid signal number.
                 unsafe {
@@ -60,7 +175,12 @@ impl OriginalWriteLease {
                 let mask = unsafe {
                     libc::pthread_sigmask(libc::SIG_BLOCK, signals.as_ptr(), std::ptr::null_mut())
                 };
-                let setup = if mask != 0 {
+                let setup = if watcher_stop.load(Ordering::Acquire) {
+                    Err(io::Error::new(
+                        io::ErrorKind::Interrupted,
+                        "original lease startup cancelled",
+                    ))
+                } else if mask != 0 {
                     Err(io::Error::from_raw_os_error(mask))
                 } else {
                     // SAFETY: gettid has no pointer arguments.
@@ -88,57 +208,87 @@ impl OriginalWriteLease {
                         })
                 };
                 let active = setup.is_ok();
-                if ready.send(setup).is_err() || !active {
-                    if active {
-                        // SAFETY: startup failed after acquiring this original
-                        // description; release before its owner thread exits.
-                        unsafe { libc::fcntl(watched.as_raw_fd(), F_SETLEASE, libc::F_UNLCK) };
-                    }
-                    return close_original(watched);
-                }
-                // SAFETY: the set was completely initialized before mask/setup above.
-                let signals = unsafe { signals.assume_init() };
-                while !watcher_stop.load(Ordering::Acquire) {
-                    let wait = libc::timespec {
-                        tv_sec: 0,
-                        tv_nsec: 20_000_000,
-                    };
-                    // SAFETY: initialized set and bounded wait, optional signal output is null.
-                    let signal =
-                        unsafe { libc::sigtimedwait(&signals, std::ptr::null_mut(), &wait) };
-                    if signal == libc::SIGIO {
-                        watcher_broken.store(true, Ordering::Release);
-                    } else if signal == -1 {
-                        let error = io::Error::last_os_error();
-                        if !matches!(error.raw_os_error(), Some(libc::EAGAIN) | Some(libc::EINTR)) {
+                if ready.send(setup).is_ok() && active {
+                    // SAFETY: the signal set was completely initialized above.
+                    let signals = unsafe { signals.assume_init() };
+                    while !watcher_stop.load(Ordering::Acquire) {
+                        let wait = libc::timespec {
+                            tv_sec: 0,
+                            tv_nsec: 20_000_000,
+                        };
+                        // SAFETY: initialized set and bounded wait; output is optional.
+                        let signal =
+                            unsafe { libc::sigtimedwait(&signals, std::ptr::null_mut(), &wait) };
+                        if signal == libc::SIGIO {
+                            watcher_broken.store(true, Ordering::Release);
+                        } else if signal == -1 {
+                            let error = io::Error::last_os_error();
+                            if !matches!(
+                                error.raw_os_error(),
+                                Some(libc::EAGAIN) | Some(libc::EINTR)
+                            ) {
+                                watcher_broken.store(true, Ordering::Release);
+                                break;
+                            }
+                        } else {
                             watcher_broken.store(true, Ordering::Release);
                             break;
                         }
-                    } else {
-                        watcher_broken.store(true, Ordering::Release);
-                        break;
                     }
                 }
+                // The parent joins this task before unlocking the shared open
+                // description, including a startup timeout racing F_SETLEASE.
                 close_original(watched)
-            })?;
-        match startup.recv() {
-            Ok(Ok(())) => {}
-            result => {
-                stop.store(true, Ordering::Release);
-                let _ = watcher.join();
-                return Err(match result {
-                    Ok(Err(error)) => error,
-                    _ => io::Error::other("original write lease watcher did not become ready"),
-                });
+            });
+        match watcher {
+            Ok(watcher) => lease.watcher = Some(watcher),
+            Err(error) => {
+                return Err(OriginalWriteLeaseAcquireFailure::new(
+                    Stage::SpawnWatcher,
+                    error,
+                    Some(lease),
+                    budget,
+                ))
             }
         }
-        let lease = Self {
-            file: Some(file),
-            broken,
-            stop,
-            watcher: Some(watcher),
-        };
-        lease.verify()?;
+        match startup.recv_timeout(budget.remaining()) {
+            Ok(Ok(())) => lease.setup_confirmed = true,
+            result => {
+                let first = match result {
+                    Ok(Err(error)) => error,
+                    Err(mpsc::RecvTimeoutError::Timeout) => io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "original write lease watcher startup deadline",
+                    ),
+                    _ => io::Error::other("original write lease watcher did not become ready"),
+                };
+                return Err(OriginalWriteLeaseAcquireFailure::new(
+                    Stage::Startup,
+                    first,
+                    Some(lease),
+                    budget,
+                ));
+            }
+        }
+        if let Err(error) = lease.verify() {
+            return Err(OriginalWriteLeaseAcquireFailure::new(
+                Stage::Verify,
+                error,
+                Some(lease),
+                budget,
+            ));
+        }
+        if budget.remaining().is_zero() {
+            return Err(OriginalWriteLeaseAcquireFailure::new(
+                Stage::Verify,
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "original lease acquisition parent budget exhausted after readiness",
+                ),
+                Some(lease),
+                budget,
+            ));
+        }
         Ok(lease)
     }
 
@@ -161,63 +311,333 @@ impl OriginalWriteLease {
 
     /// Release only this original lease, join its actual owner task, and close
     /// both retained duplicates. A broken lease is never renewed or forgiven.
-    pub(crate) fn close(mut self) -> io::Result<()> {
-        let mut failure = self.verify().err();
-        if let Err(error) = self.close_resources() {
-            failure.get_or_insert(error);
-        }
-        failure.map_or(Ok(()), Err)
+    pub(crate) fn close(self) -> io::Result<()> {
+        self.close_retaining()
+            .map(|_| ())
+            .map_err(OriginalWriteLeaseCloseFailure::retain_and_report)
     }
 
-    fn close_resources(&mut self) -> io::Result<()> {
-        let mut failure = None;
-        if let Some(file) = &self.file {
-            // SAFETY: release this exact original open description before
-            // stopping its specifically directed SIGIO watcher.
-            if unsafe { libc::fcntl(file.as_raw_fd(), F_SETLEASE, libc::F_UNLCK) } < 0 {
-                failure.get_or_insert_with(io::Error::last_os_error);
-            }
-            // SAFETY: actual kernel lease state through the same live FD.
-            let state = unsafe { libc::fcntl(file.as_raw_fd(), F_GETLEASE) };
-            if state != libc::F_UNLCK {
-                failure.get_or_insert_with(|| {
-                    if state < 0 {
-                        io::Error::last_os_error()
-                    } else {
-                        io::Error::other("original mandatory kernel lease did not release")
-                    }
-                });
-            }
+    pub(crate) fn close_retaining(self) -> Result<usize, OriginalWriteLeaseCloseFailure> {
+        self.close_retaining_with_budget(LinuxStorageCloseBudget::compatibility())
+    }
+
+    pub(crate) fn close_retaining_with_budget(
+        self,
+        budget: LinuxStorageCloseBudget,
+    ) -> Result<usize, OriginalWriteLeaseCloseFailure> {
+        let mut terminal = OriginalWriteLeaseCloseFailure {
+            first: None,
+            later: Vec::new(),
+            original: Some(self),
+            released: false,
+            uncertain: false,
+            budget,
+            actual_closed_descriptors: 0,
+        };
+        terminal.advance();
+        if terminal.first.is_none() {
+            Ok(terminal.actual_closed_descriptors)
+        } else {
+            Err(terminal)
         }
-        self.stop.store(true, Ordering::Release);
-        if let Some(watcher) = self.watcher.take() {
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum OriginalWriteLeaseAcquireStage {
+    KernelPolicy,
+    CloneOriginal,
+    CloneWatcher,
+    SpawnWatcher,
+    Startup,
+    Verify,
+}
+
+/// A partial creator prefix, including spawn handoff and startup-timeout task.
+/// This is never a complete lease and cannot authorize parent release until
+/// its actual close graph has become closed.
+#[must_use]
+pub(crate) struct OriginalWriteLeaseAcquireFailure {
+    stage: OriginalWriteLeaseAcquireStage,
+    terminal: OriginalWriteLeaseCloseFailure,
+}
+impl OriginalWriteLeaseAcquireFailure {
+    fn new(
+        stage: OriginalWriteLeaseAcquireStage,
+        error: io::Error,
+        original: Option<OriginalWriteLease>,
+        budget: LinuxStorageCloseBudget,
+    ) -> Self {
+        Self {
+            stage,
+            terminal: OriginalWriteLeaseCloseFailure {
+                first: Some(error),
+                later: Vec::new(),
+                original,
+                released: false,
+                uncertain: false,
+                budget,
+                actual_closed_descriptors: 0,
+            },
+        }
+    }
+    pub(crate) fn actual_closed(&self) -> bool {
+        self.terminal.actual_closed()
+    }
+    pub(crate) fn close_remaining_with_budget(mut self, parent: LinuxStorageCloseBudget) -> Self {
+        self.terminal = self.terminal.close_remaining_with_budget(parent);
+        self
+    }
+    pub(crate) fn into_error_pair(mut self) -> (io::Error, Self) {
+        let (error, terminal) = self.terminal.into_error_pair();
+        self.terminal = terminal;
+        (error, self)
+    }
+    pub(crate) fn retain_and_report(self) -> io::Error {
+        let (error, retained) = self.into_error_pair();
+        if !retained.actual_closed() {
+            let _ = Box::leak(Box::new(retained));
+        }
+        error
+    }
+}
+impl std::fmt::Debug for OriginalWriteLeaseAcquireFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("OriginalWriteLeaseAcquireFailure")
+            .field("stage", &self.stage)
+            .field("terminal", &self.terminal)
+            .finish()
+    }
+}
+
+/// Same lease and watcher custody. A failed numeric close is never retried.
+pub(crate) struct OriginalWriteLeaseCloseFailure {
+    first: Option<io::Error>,
+    later: Vec<io::Error>,
+    original: Option<OriginalWriteLease>,
+    released: bool,
+    uncertain: bool,
+    budget: LinuxStorageCloseBudget,
+    actual_closed_descriptors: usize,
+}
+impl std::fmt::Debug for OriginalWriteLeaseCloseFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        out.debug_struct("OriginalWriteLeaseCloseFailure")
+            .field("first", &self.first)
+            .field("later", &self.later)
+            .field("released", &self.released)
+            .field("uncertain", &self.uncertain)
+            .field("retained", &self.original.is_some())
+            .finish()
+    }
+}
+impl OriginalWriteLeaseCloseFailure {
+    fn note(&mut self, error: io::Error) {
+        if self.first.is_none() {
+            self.first = Some(error);
+        } else {
+            self.later.push(error);
+        }
+    }
+    fn advance(&mut self) {
+        if self.uncertain {
+            return;
+        }
+        if self.budget.remaining().is_zero() {
+            self.note(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "original lease close parent budget",
+            ));
+            return;
+        }
+        let Some(mut original) = self.original.take() else {
+            return;
+        };
+        macro_rules! retain_on_deadline {
+            () => {
+                if self.budget.remaining().is_zero() {
+                    self.note(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        "original lease close parent budget exhausted; exact graph retained",
+                    ));
+                    self.original = Some(original);
+                    return;
+                }
+            };
+        }
+        original.stop.store(true, Ordering::Release);
+        // The watcher polls at 20 ms. Wait for its observable finished state
+        // only within this finite budget; an unfinished task stays owned.
+        while original
+            .watcher
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            if self.budget.remaining().is_zero() {
+                self.note(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "original lease watcher join budget",
+                ));
+                self.original = Some(original);
+                return;
+            }
+            std::thread::sleep(self.budget.remaining().min(Duration::from_millis(20)));
+        }
+        retain_on_deadline!();
+        if let Some(watcher) = original.watcher.take() {
             match watcher.join() {
-                Ok(Ok(())) => {}
+                Ok(Ok(())) => {
+                    self.actual_closed_descriptors += 1;
+                }
                 Ok(Err(error)) => {
-                    failure.get_or_insert(error);
+                    self.note(error);
+                    self.uncertain = true;
                 }
                 Err(_) => {
-                    failure.get_or_insert_with(|| {
-                        io::Error::other(
-                            "original lease watcher task panicked before confirmed close",
-                        )
-                    });
+                    self.note(io::Error::other(
+                        "original lease watcher panicked without close proof",
+                    ));
+                    self.uncertain = true;
                 }
             }
         }
-        if let Some(file) = self.file.take() {
-            if let Err(error) = close_original(file) {
-                failure.get_or_insert(error);
+        if self.uncertain {
+            self.original = Some(original);
+            return;
+        }
+        retain_on_deadline!();
+        let pending = original
+            .watcher_file
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .take();
+        if let Some(file) = pending {
+            match close_original(file) {
+                Ok(()) => self.actual_closed_descriptors += 1,
+                Err(error) => {
+                    self.note(error);
+                    self.uncertain = true;
+                }
             }
         }
-        failure.map_or(Ok(()), Err)
+        if self.uncertain {
+            self.original = Some(original);
+            return;
+        }
+        retain_on_deadline!();
+        if !self.released {
+            if original.setup_confirmed {
+                if let Err(error) = original.verify() {
+                    self.note(error);
+                }
+            }
+            retain_on_deadline!();
+            if let Some(file) = &original.file {
+                // SAFETY: the same live description; this releases no parent.
+                if unsafe { libc::fcntl(file.as_raw_fd(), F_SETLEASE, libc::F_UNLCK) } < 0 {
+                    self.note(io::Error::last_os_error());
+                    self.original = Some(original);
+                    return;
+                }
+                retain_on_deadline!();
+                // SAFETY: query the same live description before closing it.
+                let state = unsafe { libc::fcntl(file.as_raw_fd(), F_GETLEASE) };
+                if state != libc::F_UNLCK {
+                    self.note(if state < 0 {
+                        io::Error::last_os_error()
+                    } else {
+                        io::Error::other("original kernel lease still active")
+                    });
+                    self.original = Some(original);
+                    return;
+                }
+            }
+            self.released = true;
+        }
+        retain_on_deadline!();
+        if let Some(file) = original.file.take() {
+            match close_original(file) {
+                Ok(()) => self.actual_closed_descriptors += 1,
+                Err(error) => {
+                    self.note(error);
+                    self.uncertain = true;
+                }
+            }
+        }
+        if self.uncertain {
+            self.original = Some(original);
+        }
+    }
+    pub(crate) fn actual_closed_descriptors(&self) -> usize {
+        self.actual_closed_descriptors
+    }
+    pub(crate) fn actual_closed(&self) -> bool {
+        self.original.is_none() && !self.uncertain
+    }
+    pub(crate) fn close_remaining(mut self) -> Self {
+        self.advance();
+        self
+    }
+    pub(crate) fn close_remaining_with_budget(mut self, parent: LinuxStorageCloseBudget) -> Self {
+        self.budget = self.budget.tighten(parent);
+        self.close_remaining()
+    }
+    pub(crate) fn into_error_pair(mut self) -> (io::Error, Self) {
+        let first = self.first.take().expect("lease close first error");
+        let later = std::mem::take(&mut self.later);
+        let error = io::Error::new(
+            first.kind(),
+            crate::protected_artifact_unix::UnixIoErrorChain {
+                first,
+                later,
+                actual_closed_descriptors: self.actual_closed_descriptors,
+                uncertain_close_attempts: usize::from(self.uncertain),
+                retained_parent_scopes: usize::from(self.original.is_some()),
+            },
+        );
+        let (reported, retained) = crate::protected_artifact_unix::share_io_error(error);
+        self.first = Some(retained);
+        (reported, self)
+    }
+    pub(crate) fn retain_and_report(self) -> io::Error {
+        let (error, retained) = self.into_error_pair();
+        let _ = Box::leak(Box::new(retained));
+        error
+    }
+}
+impl Drop for OriginalWriteLeaseCloseFailure {
+    fn drop(&mut self) {
+        if let Some(original) = self.original.take() {
+            let _ = Box::leak(Box::new(original));
+        }
     }
 }
 
 impl Drop for OriginalWriteLease {
     fn drop(&mut self) {
-        // Best-effort abandonment never supplies a successful close receipt.
-        let _ = self.close_resources();
+        // Abandonment attempts only a finite compatibility close and never
+        // supplies a Closed. Same-parent callers use the explicit budget API.
+        if self.file.is_none()
+            && self.watcher.is_none()
+            && self
+                .watcher_file
+                .lock()
+                .unwrap_or_else(|poison| poison.into_inner())
+                .is_none()
+        {
+            return;
+        }
+        let original = Self {
+            file: self.file.take(),
+            broken: Arc::clone(&self.broken),
+            stop: Arc::clone(&self.stop),
+            watcher: self.watcher.take(),
+            watcher_file: Arc::clone(&self.watcher_file),
+            setup_confirmed: self.setup_confirmed,
+        };
+        if let Err(failure) = original.close_retaining() {
+            let _ = Box::leak(Box::new(failure));
+        }
     }
 }
 

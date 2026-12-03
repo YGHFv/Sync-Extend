@@ -81,6 +81,8 @@ pub use publication_epoch::{
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
 mod linux_write_lease;
+#[cfg(target_os = "linux")]
+pub use linux_write_lease::LinuxStorageCloseBudget;
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
 #[allow(unsafe_code)]
