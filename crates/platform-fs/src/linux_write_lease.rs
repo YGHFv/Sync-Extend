@@ -537,23 +537,38 @@ impl OriginalWriteLeaseCloseFailure {
             }
             retain_on_deadline!();
             if let Some(file) = &original.file {
-                // SAFETY: the same live description; this releases no parent.
-                if unsafe { libc::fcntl(file.as_raw_fd(), F_SETLEASE, libc::F_UNLCK) } < 0 {
+                // The actual watcher and pending handoff have already ended
+                // above. Startup refusal can leave this description without a
+                // lease: F_SETLEASE(F_UNLCK) would then fail EAGAIN on Linux.
+                // Observe the same retained description before deciding whether
+                // an unlock is needed; never infer this from startup history.
+                // SAFETY: pointer-free query of this exact live original.
+                let state = unsafe { libc::fcntl(file.as_raw_fd(), F_GETLEASE) };
+                if state < 0 {
                     self.note(io::Error::last_os_error());
                     self.original = Some(original);
                     return;
                 }
-                retain_on_deadline!();
-                // SAFETY: query the same live description before closing it.
-                let state = unsafe { libc::fcntl(file.as_raw_fd(), F_GETLEASE) };
                 if state != libc::F_UNLCK {
-                    self.note(if state < 0 {
-                        io::Error::last_os_error()
-                    } else {
-                        io::Error::other("original kernel lease still active")
-                    });
-                    self.original = Some(original);
-                    return;
+                    retain_on_deadline!();
+                    // SAFETY: same live description; this releases no parent.
+                    if unsafe { libc::fcntl(file.as_raw_fd(), F_SETLEASE, libc::F_UNLCK) } < 0 {
+                        self.note(io::Error::last_os_error());
+                        self.original = Some(original);
+                        return;
+                    }
+                    retain_on_deadline!();
+                    // SAFETY: recheck the same description after actual unlock.
+                    let state = unsafe { libc::fcntl(file.as_raw_fd(), F_GETLEASE) };
+                    if state != libc::F_UNLCK {
+                        self.note(if state < 0 {
+                            io::Error::last_os_error()
+                        } else {
+                            io::Error::other("original kernel lease still active")
+                        });
+                        self.original = Some(original);
+                        return;
+                    }
                 }
             }
             self.released = true;
