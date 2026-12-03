@@ -143,8 +143,16 @@ pub(super) fn select(
             } =>
         {
             owner_at(read, &q.intent)?;
-            let target=paths(&read.read.data,&q.intent).1;
-            if phase==Phase::Restore && source.try_exists()? {namespace(&read.read,&target)?;original_at(read,&e,&source)?;}else{namespace(&read.read,&source)?;original_at(read,&e,&target)?;}
+            let target = paths(&read.read.data, &q.intent).1;
+            if phase == Phase::Restore && source.try_exists()? {
+                namespace(&read.read, &target)?;
+                original_at(read, &e, &source)?;
+            } else {
+                namespace(&read.read, &source)?;
+                if phase != Phase::Dispose || target.try_exists()? {
+                    original_at(read, &e, &target)?;
+                }
+            }
         }
         _ => {
             return Err(ReconcileError::Invariant(
@@ -155,7 +163,7 @@ pub(super) fn select(
     Ok((e, prior.map(|q| q.intent), disposal.map(|d| d.intent)))
 }
 
-pub(super) fn verify_terminal(
+pub(in super::super) fn verify_terminal(
     read: &ReacquiredClosedNodeLockedReadScope,
     step: &RecoveredGcCustody,
 ) -> Result<()> {
@@ -290,9 +298,10 @@ pub(in super::super) fn verify_inventory_transition(
     Ok(())
 }
 
-pub(super) fn dispose_original(
+pub(in super::super) fn dispose_attested(
     read: &mut ReacquiredClosedNodeLockedReadScope,
     step: &RecoveredGcCustody,
+    accepted: impl FnOnce() -> std::io::Result<()>,
 ) -> Result<()> {
     require_exclusive_cas(read)?;
     owner_at(read, &step.quarantine)?;
@@ -316,7 +325,7 @@ pub(super) fn dispose_original(
             "GC disposition original mutation handle absent",
         ));
     };
-    original.dispose_original_and_close()?;
+    original.dispose_original_with_receipt(accepted)?;
     let parent = target.parent().ok_or(ReconcileError::Invariant(
         "GC disposition original parent absent",
     ))?;

@@ -3924,6 +3924,10 @@ pub struct FreshRecoveredNodeWalV2Session {
     native_keys: [String; 4],
     history_count: u32,
     metadata_count: u32,
+    confirmed_disposition: Option<(
+        sync_extend_core_model::EntryId,
+        sync_extend_core_model::EntryId,
+    )>,
     retained_metadata_receipts: Vec<live_retention::RecoveredMetadataReceiptProof>,
     new_content_bytes: u64,
     new_file_bytes: u64,
@@ -4437,6 +4441,7 @@ impl super::VerifiedNodeStateArchive {
             native_keys,
             history_count: 0,
             metadata_count: 0,
+            confirmed_disposition: None,
             retained_metadata_receipts: Vec::new(),
             new_content_bytes: 0,
             new_file_bytes: 0,
@@ -4822,6 +4827,7 @@ impl super::VerifiedNodeStateArchive {
             native_keys,
             history_count: 0,
             metadata_count: 0,
+            confirmed_disposition: None,
             retained_metadata_receipts: Vec::new(),
             new_content_bytes: 0,
             new_file_bytes: 0,
@@ -7176,6 +7182,7 @@ impl super::VerifiedNodeStateArchive {
             native_keys,
             history_count: 0,
             metadata_count: 0,
+            confirmed_disposition: None,
             retained_metadata_receipts: Vec::new(),
             new_content_bytes: 0,
             new_cas_buckets: std::collections::BTreeMap::new(),
@@ -9473,32 +9480,129 @@ impl super::VerifiedNodeStateArchive {
                 .and_then(|n| n.to_str())
                 .map(str::to_owned)
         }));
+        let mut unknown = std::collections::BTreeSet::new();
+        let mut witness_bytes = 0u64;
+        let mut external_count = 0u64;
         for (count, item) in std::fs::read_dir(parent)?.enumerate() {
             if count as u64 >= ledger_bounds.max_records {
                 return Err(ReconcileError::ResourceLimit(
                     "history chain exact external membership bound",
                 ));
             }
-            let name = item?
+            let item = item?;
+            external_count = count as u64 + 1;
+            let name = item
                 .file_name()
                 .into_string()
                 .map_err(|_| ReconcileError::Invariant("history chain name encoding"))?;
+            if name.starts_with("gc-opened-")
+                || name.starts_with("gc-interrupted-")
+                || name.starts_with("gc-disposition-")
+            {
+                let metadata = std::fs::symlink_metadata(item.path())?;
+                let maximum = if name.ends_with(".shm") {
+                    1024 * 1024
+                } else {
+                    64 * 1024
+                };
+                if !metadata.is_file()
+                    || sync_extend_cas::is_reparse(&metadata)
+                    || metadata.len() > maximum
+                {
+                    return Err(ReconcileError::ResourceLimit(
+                        "GC retry evidence file bound",
+                    ));
+                }
+                witness_bytes = witness_bytes
+                    .checked_add(metadata.len())
+                    .ok_or(ReconcileError::ResourceLimit("GC retry evidence aggregate"))?;
+            }
             if (name.starts_with("node-recovered-") || name.starts_with("node-history-"))
                 && !names.contains(&name)
             {
-                return Err(ReconcileError::Invariant(
-                    "history chain unresolved or foreign attempt",
-                ));
+                unknown.insert(name);
             }
         }
-        let pending_move=live_retention::prepared_move(&generations[0],&retained,operation_preflight.as_ref())?;
-        let mut gc_tmp:Vec<_>=record.current_objects.iter().filter(|o|o.root=="data" && !o.directory && o.path.starts_with("cas/tmp/gc-")).cloned().collect();
-        if let Some(step)=pending_move.as_ref().filter(|s|s.phase==sync_extend_journal::RecoveredGcCustodyPhase::Quarantine) {
-            let mark=&step.execution.authorization.mark;
-            let source=format!("cas/objects/{}/{}",&mark.content_id.as_str()[..2],mark.content_id);
-            let mut moved=record.current_objects.iter().find(|o|o.root=="data" && o.path==source).ok_or(ReconcileError::Invariant("GC retry original CAS inventory absent"))?.clone();
-            moved.path=format!("cas/tmp/gc-{}.object",step.quarantine.plan_id);
-            moved.parent=record.current_objects.iter().find(|o|o.root=="data" && o.path=="cas/tmp" && o.directory).ok_or(ReconcileError::Invariant("GC retry original temporary directory absent"))?.key.clone();
+        let pending_move =
+            live_retention::prepared_move(&generations, &retained, operation_preflight.as_ref())?;
+        if pending_move.is_some()
+            && (external_count.saturating_add(12) > ledger_bounds.max_records
+                || witness_bytes.saturating_add(1024 * 1024 + 2 * 65536)
+                    > ledger_bounds
+                        .max_content_bytes
+                        .min(bounds.capacity.max_logical_bytes)
+                || aggregate
+                    .saturating_add(witness_bytes)
+                    .saturating_add(1024 * 1024 + 2 * 65536)
+                    > 256 * 1024 * 1024)
+        {
+            return Err(ReconcileError::ResourceLimit(
+                "GC interrupted evidence original aggregate bound",
+            ));
+        }
+        let mut interrupted = if unknown.is_empty() {
+            None
+        } else {
+            let step = pending_move.as_ref().ok_or(ReconcileError::Invariant(
+                "history chain unresolved or foreign attempt",
+            ))?;
+            Some(gc_epoch_retry::InterruptedEpoch::claim(
+                self, held, &record, step, &unknown,
+            )?)
+        };
+        let admission_shm = if let Some(attempt) = &interrupted {
+            let held_data = super::external::hold_ancestors(data)?;
+            let probe = held_data
+                .last()
+                .ok_or(ReconcileError::Invariant("GC original data parent missing"))?
+                .1
+                .reacquire_existing_node_read_file("journal.sqlite-shm")?;
+            let current = ContentId::hash(&probe.exact_bytes(1024 * 1024)?);
+            if probe.key()?.to_string() != record.native_keys[3]
+                || (current != record.shm && current != attempt.opened_shm)
+            {
+                return Err(ReconcileError::Invariant(
+                    "GC interrupted SHM original differs",
+                ));
+            }
+            current
+        } else {
+            record.shm.clone()
+        };
+        let mut gc_tmp: Vec<_> = record
+            .current_objects
+            .iter()
+            .filter(|o| o.root == "data" && !o.directory && o.path.starts_with("cas/tmp/gc-"))
+            .cloned()
+            .collect();
+        if let Some(step) = pending_move
+            .as_ref()
+            .filter(|s| s.phase == sync_extend_journal::RecoveredGcCustodyPhase::Quarantine)
+        {
+            let mark = &step.execution.authorization.mark;
+            let source = format!(
+                "cas/objects/{}/{}",
+                &mark.content_id.as_str()[..2],
+                mark.content_id
+            );
+            let mut moved = record
+                .current_objects
+                .iter()
+                .find(|o| o.root == "data" && o.path == source)
+                .ok_or(ReconcileError::Invariant(
+                    "GC retry original CAS inventory absent",
+                ))?
+                .clone();
+            moved.path = format!("cas/tmp/gc-{}.object", step.quarantine.plan_id);
+            moved.parent = record
+                .current_objects
+                .iter()
+                .find(|o| o.root == "data" && o.path == "cas/tmp" && o.directory)
+                .ok_or(ReconcileError::Invariant(
+                    "GC retry original temporary directory absent",
+                ))?
+                .key
+                .clone();
             gc_tmp.push(moved);
         }
         let admission = FreshSessionRecord {
@@ -9518,7 +9622,7 @@ impl super::VerifiedNodeStateArchive {
                 .map_err(|_| ReconcileError::Invariant("history three native keys"))?,
             rows: record.rows.clone(),
             main: record.main.clone(),
-            wal_shm: Some((record.native_keys[3].clone(), record.shm.clone())),
+            wal_shm: Some((record.native_keys[3].clone(), admission_shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
                 exclusive_cas: matches!(operation_preflight, Some(RecoveredHistoryOperation::AdmitGcExecution { .. } | RecoveredHistoryOperation::GcCustody { .. })),
                 gc_tmp,
@@ -9568,10 +9672,18 @@ impl super::VerifiedNodeStateArchive {
             ));
         }
         let mut current_objects = history_current_objects(&read.read)?;
-        for (object, old) in current_objects.iter_mut().zip(&record.current_objects) {
+        let originals: std::collections::BTreeMap<_, _> = record
+            .current_objects
+            .iter()
+            .map(|object| (object.key.as_str(), object))
+            .collect();
+        for object in &mut current_objects {
             // An older record has no full metadata proof. Keep its original
             // fields exact without manufacturing a new captured assertion.
-            if old.local_metadata.is_none() {
+            if originals
+                .get(object.key.as_str())
+                .is_some_and(|old| old.local_metadata.is_none())
+            {
                 object.local_metadata = None;
             }
         }
@@ -9645,9 +9757,90 @@ impl super::VerifiedNodeStateArchive {
                 "history chain fresh effects aggregate bound",
             ));
         }
-        if let Some(step)=&pending_move {
-            live_retention::custody::apply(&mut read,step)?;
-            crate::fault::checkpoint("recovered_gc_original_moved_before_native_open");
+        let mut confirmed_disposition = None;
+        if let Some(step) = &pending_move {
+            if step.phase == sync_extend_journal::RecoveredGcCustodyPhase::Dispose {
+                let (name, bytes) = gc_epoch_retry::deletion_witness(self, &record, step)?;
+                let slot = data
+                    .join("cas/tmp")
+                    .join(format!("gc-{}.object", step.quarantine.plan_id));
+                let original_key = gc_epoch_retry::disposition_identity(&record, step)?;
+                if !parent.join(&name).try_exists()? {
+                    if !slot.try_exists()? {
+                        return Err(ReconcileError::Invariant(
+                            "GC missing signed disposition intent",
+                        ));
+                    }
+                    let draft = format!("gc-disposition-draft-{}", SpaceId::random()?);
+                    let mut proof = held.create_new_file(&draft)?;
+                    use std::io::Write;
+                    proof.writer().write_all(&bytes)?;
+                    proof.writer().sync_all()?;
+                    proof
+                        .seal_original()?
+                        .rename_no_replace_to_parent(held, &name)?;
+                    sync_extend_cas::sync_directory(parent)?;
+                }
+                let proof = held.reacquire_existing_node_read_file(&name)?;
+                if proof.exact_bytes(64 * 1024)? != bytes {
+                    return Err(ReconcileError::Invariant(
+                        "GC original signed disposition intent differs",
+                    ));
+                }
+                if slot.try_exists()? {
+                    crate::fault::checkpoint("recovered_gc_disposition_intent_before_os");
+                    live_retention::custody::dispose_attested(&mut read, step, || {
+                        crate::fault::checkpoint("recovered_gc_os_accepted_before_handle_close");
+                        Ok(())
+                    })?;
+                }
+                live_retention::custody::verify_terminal(&read, step)?;
+                let tmp = read
+                    .read
+                    .directories
+                    .iter()
+                    .find(|d| d.path == data.join("cas/tmp"))
+                    .ok_or(ReconcileError::Invariant(
+                        "GC held original tmp directory missing",
+                    ))?;
+                tmp.file.confirm_absent_original(original_key)?;
+                confirmed_disposition = Some((
+                    step.execution.execution_id.clone(),
+                    step.quarantine.plan_id.clone(),
+                ));
+                crate::fault::checkpoint("recovered_gc_original_unlinked_before_sql");
+            } else {
+                live_retention::custody::apply(&mut read, step)?;
+                crate::fault::checkpoint("recovered_gc_original_moved_before_native_open");
+            }
+        }
+        if let Some(attempt) = &mut interrupted {
+            let path = data.join("journal.sqlite-shm");
+            let entry = read
+                .read
+                .files
+                .iter_mut()
+                .find(|f| f.path == path)
+                .ok_or(ReconcileError::Invariant("GC interrupted held SHM absent"))?;
+            let RecoveredFileProtection::Sqlite(file) = &entry.file else {
+                return Err(ReconcileError::Invariant(
+                    "GC interrupted SHM exclusive original missing",
+                ));
+            };
+            let current = file.exact_bytes(1024 * 1024)?;
+            if ContentId::hash(&current) != admission_shm {
+                return Err(ReconcileError::Invariant("GC interrupted held SHM changed"));
+            }
+            if current != attempt.prior_bytes {
+                file.restore_held_shm_index(
+                    &path,
+                    &record.native_keys[3],
+                    &current,
+                    &attempt.prior_bytes,
+                )?;
+            }
+            entry.digest = record.shm.clone();
+            attempt.archive(held, parent)?;
         }
         let fresh = SpaceId::random()?;
         let name = format!("node-recovered-wal-{fresh}");
@@ -9744,6 +9937,25 @@ impl super::VerifiedNodeStateArchive {
             native.all_native_keys()?.map(|key| key.to_string()),
         ))?)?;
         epoch.writer().sync_all()?;
+        if let Some(step) = &pending_move {
+            let original = |file: &OwnedFileCreation| -> Result<(String, ContentId)> {
+                Ok((
+                    file.original_creation()?.key()?.to_string(),
+                    ContentId::hash(&read_history_owned_bytes(file, 65536)?),
+                ))
+            };
+            gc_epoch_retry::record(
+                self,
+                held,
+                &record,
+                &fresh,
+                step,
+                &prior_shm,
+                ContentId::hash(&native.held_shm_bytes()?),
+                [original(&owner)?, original(&frames)?, original(&epoch)?],
+            )?;
+            sync_extend_cas::sync_directory(parent)?;
+        }
         crate::fault::checkpoint("history_chain8_new_shm_epoch_before_session_commit");
         let epoch_file = RecoveredFileProtection::Created(epoch.seal_original()?);
         let epoch_bytes = epoch_file.exact_bytes(256 * 1024)?;
@@ -9783,6 +9995,7 @@ impl super::VerifiedNodeStateArchive {
             native_keys,
             history_count: 0,
             metadata_count: 0,
+            confirmed_disposition,
             retained_metadata_receipts: Vec::new(),
             new_content_bytes: 0,
             new_cas_buckets: std::collections::BTreeMap::new(),
@@ -9814,6 +10027,9 @@ impl super::VerifiedNodeStateArchive {
 #[cfg(windows)]
 #[path = "live_retention.rs"]
 mod live_retention;
+#[cfg(windows)]
+#[path = "gc_epoch_retry.rs"]
+mod gc_epoch_retry;
 #[cfg(windows)]
 pub use live_retention::RecoveredHistoryOperation;
 

@@ -878,6 +878,45 @@ pub struct FreshExclusiveSqliteFile {
     pub(in super::super) acquired: ReacquiredNodeFile,
 }
 impl FreshExclusiveSqliteFile {
+    pub fn restore_held_shm_index(
+        &self,
+        path: &Path,
+        expected_key: &str,
+        expected_current: &[u8],
+        previous: &[u8],
+    ) -> io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        const SIZE: usize = 1024 * 1024;
+        if path.file_name().and_then(|n| n.to_str()) != Some("journal.sqlite-shm")
+            || previous.len() != SIZE
+            || expected_current.len() != SIZE
+            || self.key()?.to_string() != expected_key
+            || !self.matches_path(path)?
+            || self.exact_bytes(SIZE as u64)? != expected_current
+        {
+            return Err(io::Error::other(
+                "exact original SHM restoration scope differs",
+            ));
+        }
+        let mut offset = 0;
+        while offset < SIZE {
+            let n = self
+                .acquired
+                .file
+                .seek_write(&previous[offset..], offset as u64)?;
+            if n == 0 {
+                return Err(io::Error::other("original SHM restoration short write"));
+            }
+            offset += n;
+        }
+        self.acquired.file.sync_all()?;
+        if self.exact_bytes(SIZE as u64)? != previous {
+            return Err(io::Error::other(
+                "original SHM restoration readback differs",
+            ));
+        }
+        Ok(())
+    }
     pub fn close_into_attempt(self, attempt: &mut crate::WindowsOriginalCloseAttempt) {
         self.acquired.close_into_attempt(attempt);
     }
@@ -1029,15 +1068,23 @@ pub struct FreshRecoveredMutationFile {
 }
 impl FreshRecoveredMutationFile {
     pub fn dispose_original_and_close(self) -> io::Result<()> {
+        self.dispose_original_with_receipt(|| Ok(()))
+    }
+    pub fn dispose_original_with_receipt(
+        self,
+        accepted: impl FnOnce() -> io::Result<()>,
+    ) -> io::Result<()> {
         self.verify()?;
         super::request_readonly_delete_on_close(&self.acquired.file)?;
-        let mut attempt=crate::WindowsOriginalCloseAttempt::new();
+        let attested = accepted();
+        let mut attempt = crate::WindowsOriginalCloseAttempt::new();
         self.close_into_attempt(&mut attempt);
         attempt.finish().map(|_|()).map_err(|failure| {
             let error=io::Error::new(failure.error.kind(), failure.error.to_string());
             failure.retain_until_process_exit();
             error
-        })
+        })?;
+        attested
     }
     pub fn close_into_attempt(self, attempt: &mut crate::WindowsOriginalCloseAttempt) {
         self.acquired.close_into_attempt(attempt);

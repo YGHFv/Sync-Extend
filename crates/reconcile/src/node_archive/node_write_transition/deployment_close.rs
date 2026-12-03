@@ -290,6 +290,7 @@ impl FreshRecoveredNodeWalV2Session {
             polling,
             mutation_observation_closed,
             mutation_observation_failed,
+            confirmed_disposition: _,
         } = self;
         let ReacquiredClosedNodeLockedReadScope {
             read,

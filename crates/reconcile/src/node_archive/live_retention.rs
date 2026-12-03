@@ -835,16 +835,48 @@ pub(super) fn verify_closed_custody_retry(generations:&[LoadedHistoryGeneration]
     Ok(())
 }
 
-pub(super) fn prepared_move(generation:&LoadedHistoryGeneration,retained:&BTreeMap<String,ReacquiredFile>,operation:Option<&RecoveredHistoryOperation<'_>>)->Result<Option<sync_extend_journal::RecoveredGcCustody>> {
+pub(super) fn prepared_move(
+    generations: &[LoadedHistoryGeneration],
+    retained: &BTreeMap<String, ReacquiredFile>,
+    operation: Option<&RecoveredHistoryOperation<'_>>,
+) -> Result<Option<sync_extend_journal::RecoveredGcCustody>> {
     use sync_extend_journal::RecoveredGcCustodyPhase as Phase;
-    let Some(RecoveredHistoryOperation::GcCustody{execution,content,max_object_bytes,phase:phase @ (Phase::Quarantine|Phase::Restore)})=operation else {return Ok(None)};
-    let Some(evidence)=&generation.metadata else {return Ok(None)};
-    let receipt=retained.get(&evidence.receipt.0).ok_or(ReconcileError::Invariant("GC move original predecessor receipt absent"))?;
-    let pair=metadata_pair(&receipt.file.exact_bytes(receipt.bytes)?)?;
-    let MetadataReceiptOutcome::GcCustody(mut step)=pair.terminal.2 else {return Ok(None)};
-    if !matches!((step.phase,*phase),(Phase::Prepare,Phase::Quarantine)|(Phase::PrepareRestore,Phase::Restore)) || step.execution.execution_id!=**execution || step.execution.authorization.mark.content_id!=**content || step.execution.authorization.mark.observation.length>*max_object_bytes {return Ok(None)}
-    step.phase=*phase;
-    Ok(Some(step))
+    let Some(RecoveredHistoryOperation::GcCustody {
+        execution,
+        content,
+        max_object_bytes,
+        phase: phase @ (Phase::Quarantine | Phase::Restore | Phase::Dispose),
+    }) = operation
+    else {
+        return Ok(None);
+    };
+    for evidence in generations.iter().filter_map(|g| g.metadata.as_ref()) {
+        let receipt = retained
+            .get(&evidence.receipt.0)
+            .ok_or(ReconcileError::Invariant(
+                "GC move original predecessor receipt absent",
+            ))?;
+        let pair = metadata_pair(&receipt.file.exact_bytes(receipt.bytes)?)?;
+        let MetadataReceiptOutcome::GcCustody(mut step) = pair.terminal.2 else {
+            continue;
+        };
+        if step.execution.execution_id != **execution {
+            continue;
+        }
+        if !matches!(
+            (step.phase, *phase),
+            (Phase::Prepare, Phase::Quarantine)
+                | (Phase::PrepareRestore, Phase::Restore)
+                | (Phase::PrepareDisposal, Phase::Dispose)
+        ) || step.execution.authorization.mark.content_id != **content
+            || step.execution.authorization.mark.observation.length > *max_object_bytes
+        {
+            return Ok(None);
+        }
+        step.phase = *phase;
+        return Ok(Some(step));
+    }
+    Ok(None)
 }
 
 impl VerifiedNodeStateArchive {
@@ -1331,8 +1363,18 @@ impl FreshRecoveredNodeWalV2Session {
         receipt.writer().write_all(&intention)?;
         receipt.writer().sync_all()?;
         crate::fault::checkpoint("recovered_retention_intended_before_sql");
-        if let Some(step)=plan.pending_exact_disposition() {
-            custody::dispose_original(&mut self.read,step)?;
+        if let Some(step) = plan.pending_exact_disposition() {
+            if self.confirmed_disposition.as_ref()
+                != Some(&(
+                    step.execution.execution_id.clone(),
+                    step.quarantine.plan_id.clone(),
+                ))
+            {
+                return Err(ReconcileError::Invariant(
+                    "GC accepted disposition session binding absent",
+                ));
+            }
+            custody::verify_terminal(&self.read, step)?;
         }
         let outcome = plan.execute(&mut self.native)?;
         if let RecoveredMetadataOutcome::GcCustody(step) = &outcome {

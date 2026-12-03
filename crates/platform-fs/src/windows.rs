@@ -238,6 +238,68 @@ pub struct LockedDirectory {
 }
 
 impl LockedDirectory {
+    /// Resolve an original 128-bit ID on this exact NTFS volume, including files
+    /// moved outside the inspected tree. NTFS returns INVALID_PARAMETER for a
+    /// deleted sequence number. Require a successful same-volume control first.
+    pub fn confirm_absent_original(&self, original: FileKey) -> io::Result<()> {
+        use std::os::windows::io::FromRawHandle;
+        use windows_sys::Win32::{
+            Foundation::{ERROR_FILE_NOT_FOUND, ERROR_INVALID_PARAMETER, INVALID_HANDLE_VALUE},
+            Storage::FileSystem::{
+                ExtendedFileIdType, OpenFileById, FILE_ID_128, FILE_ID_DESCRIPTOR,
+                FILE_ID_DESCRIPTOR_0, FILE_READ_ATTRIBUTES,
+            },
+        };
+        let control = self.key()?;
+        if control.volume != original.volume || original.id == 0 || control == original {
+            return Err(invalid("GC original file ID volume differs"));
+        }
+        require_ntfs(&self.file)?;
+        let open = |id: u128| -> io::Result<File> {
+            let descriptor = FILE_ID_DESCRIPTOR {
+                dwSize: size_of::<FILE_ID_DESCRIPTOR>() as u32,
+                Type: ExtendedFileIdType,
+                Anonymous: FILE_ID_DESCRIPTOR_0 {
+                    ExtendedFileId: FILE_ID_128 {
+                        Identifier: id.to_le_bytes(),
+                    },
+                },
+            };
+            // SAFETY: the directory volume hint is held and the descriptor has the matching union tag and size.
+            let handle = unsafe {
+                OpenFileById(
+                    self.file.as_raw_handle() as HANDLE,
+                    &descriptor,
+                    FILE_READ_ATTRIBUTES,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    ptr::null(),
+                    FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+                )
+            };
+            if handle == INVALID_HANDLE_VALUE {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: OpenFileById returned a new valid handle, transferred once to File.
+            Ok(unsafe { File::from_raw_handle(handle) })
+        };
+        if key(&open(control.id)?)? != control {
+            return Err(invalid("NTFS file ID control differs"));
+        }
+        match open(original.id) {
+            Ok(_) => Err(invalid(
+                "GC original file ID still exists on the NTFS volume",
+            )),
+            Err(e)
+                if matches!(
+                    e.raw_os_error().map(|v| v as u32),
+                    Some(ERROR_FILE_NOT_FOUND | ERROR_INVALID_PARAMETER)
+                ) =>
+            {
+                Ok(())
+            }
+            Err(e) => Err(e),
+        }
+    }
     /// Keep the same original directory object and its deletion exclusion.
     pub fn duplicate_original(
         &self,
