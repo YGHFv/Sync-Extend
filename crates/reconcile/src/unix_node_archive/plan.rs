@@ -8,6 +8,7 @@ use std::{
 };
 use sync_extend_core_model::{ContentId, EntryId, EntryKind, Manifest, PortableEntryMetadata};
 use sync_extend_journal::{JournalBackupImage, NativeHistoryPreparedProjectionEvidence, NodeInspectionBounds};
+use sync_extend_platform_fs::{UnixProtectedArtifactKey, UnixProtectedArtifactSource};
 
 #[derive(Clone, Copy)]
 pub struct UnixNodeRestoreBounds {
@@ -106,6 +107,25 @@ pub struct PreparedUnixNodeRestore<'archive> {
     pub(super) execution_deadline: Option<Instant>,
 }
 
+pub struct VerifiedUnixInstalledConfig {
+    archive: ContentId,
+    data: PathBuf,
+    worktree: PathBuf,
+    original: UnixProtectedArtifactKey,
+    mapped: super::ExplicitOriginalConfigMapping,
+}
+
+impl VerifiedUnixInstalledConfig {
+    pub fn verify_original_until(&self, source: &UnixProtectedArtifactSource, deadline: Instant) -> Result<()> {
+        check_execution(Some(deadline))?;
+        source.verify_private_original()?;
+        if source.key() != self.original || source.read_bounded_until(deadline)? != self.mapped.mapped_bytes() {
+            return Err(ReconcileError::Invariant("installed Unix config original or contents differ"));
+        }
+        check_execution(Some(deadline))
+    }
+}
+
 fn root(path: &Path) -> Result<()> {
     let spelling = path
         .to_str()
@@ -129,6 +149,26 @@ fn root(path: &Path) -> Result<()> {
 }
 
 impl VerifiedNodeStateArchive {
+    /// Verify the entire explicit configuration set against a retained installed file.
+    pub fn verify_unix_installed_config_until(&self, name: &str, data: &Path, worktree: &Path,
+        source: &UnixProtectedArtifactSource, approved: &ContentId, deadline: Instant) -> Result<VerifiedUnixInstalledConfig> {
+        check_execution(Some(deadline))?;
+        let mut config_names = self.archive.roles().filter_map(|role| match role {
+            ArchiveRole::ExplicitConfig { name } => Some(name.as_str()), _ => None,
+        });
+        if config_names.next() != Some(name) || config_names.next().is_some() {
+            return Err(ReconcileError::Invariant("one fully mapped original Unix config required"));
+        }
+        let original_data = self.original_config_data().ok_or(ReconcileError::Invariant("original Unix config data absent"))?;
+        let mapped = self.map_explicit_original_config(name, original_data, data, worktree, 2 * 1024 * 1024)?;
+        if mapped.mapped_digest() != approved {
+            return Err(ReconcileError::Invariant("approved Unix config mapping digest differs"));
+        }
+        let verified = VerifiedUnixInstalledConfig { archive: self.digest().clone(), data: data.into(), worktree: worktree.into(), original: source.key(), mapped };
+        verified.verify_original_until(source, deadline)?;
+        Ok(verified)
+    }
+
     pub fn prepare_unix_restore<'archive>(
         &'archive self,
         data: &Path,
@@ -136,7 +176,7 @@ impl VerifiedNodeStateArchive {
         inspection: NodeInspectionBounds,
         bounds: UnixNodeRestoreBounds,
     ) -> Result<PreparedUnixNodeRestore<'archive>> {
-        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, false, None)
+        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, false, None, None)
     }
 
     /// Preserve every original native row and hold as inert history while
@@ -149,7 +189,7 @@ impl VerifiedNodeStateArchive {
         inspection: NodeInspectionBounds,
         bounds: UnixNodeRestoreBounds,
     ) -> Result<PreparedUnixNodeRestore<'archive>> {
-        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, true, None)
+        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, true, None, None)
     }
 
     /// Bound planning and the resulting original restore/close to the caller's
@@ -162,7 +202,18 @@ impl VerifiedNodeStateArchive {
         bounds: UnixNodeRestoreBounds,
         deadline: Instant,
     ) -> Result<PreparedUnixNodeRestore<'archive>> {
-        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, true, Some(deadline))
+        self.prepare_unix_restore_inner(data, worktree, inspection, bounds, true, Some(deadline), None)
+    }
+
+    pub fn prepare_unix_restore_with_installed_config_until<'archive>(&'archive self,
+        installed: &VerifiedUnixInstalledConfig, source: &UnixProtectedArtifactSource,
+        inspection: NodeInspectionBounds, bounds: UnixNodeRestoreBounds, deadline: Instant,
+    ) -> Result<PreparedUnixNodeRestore<'archive>> {
+        installed.verify_original_until(source, deadline)?;
+        if installed.archive != *self.digest() {
+            return Err(ReconcileError::Invariant("installed Unix config archive binding differs"));
+        }
+        self.prepare_unix_restore_inner(&installed.data, &installed.worktree, inspection, bounds, true, Some(deadline), Some(installed))
     }
 
     fn prepare_unix_restore_inner<'archive>(
@@ -173,6 +224,7 @@ impl VerifiedNodeStateArchive {
         bounds: UnixNodeRestoreBounds,
         native_history: bool,
         execution_deadline: Option<Instant>,
+        installed: Option<&VerifiedUnixInstalledConfig>,
     ) -> Result<PreparedUnixNodeRestore<'archive>> {
         check_execution(execution_deadline)?;
         bounds.validate()?;
@@ -191,7 +243,7 @@ impl VerifiedNodeStateArchive {
             ));
         }
         // Configuration/provider remapping is a separate deployment stage.
-        if self
+        if installed.is_none() && self
             .archive
             .roles()
             .any(|role| matches!(role, ArchiveRole::ExplicitConfig { .. }))
@@ -254,7 +306,7 @@ impl VerifiedNodeStateArchive {
                     directories.insert(Slot::new(true, &["peers"]));
                     Slot::new(true, &["peers", &format!("{device_id}.json")])
                 }
-                ArchiveRole::ExplicitConfig { .. } => unreachable!("configuration preflight"),
+                ArchiveRole::ExplicitConfig { .. } => continue,
             };
             let bytes = self.archive.section(role).ok_or(ReconcileError::Invariant(
                 "original Unix source section missing",

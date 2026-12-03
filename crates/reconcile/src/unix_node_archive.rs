@@ -22,7 +22,7 @@ pub use verifier::VerifiedNodeStateArchive;
 mod config_mapping;
 pub use config_mapping::ExplicitOriginalConfigMapping;
 mod plan;
-pub use plan::{PreparedUnixNodeRestore, UnixNodeRestoreBounds};
+pub use plan::{PreparedUnixNodeRestore, UnixNodeRestoreBounds, VerifiedUnixInstalledConfig};
 mod restore;
 pub use restore::{ClosedOriginalUnixRestore, OriginalUnixRestoredNode, OriginalUnixRestoreFailure};
 

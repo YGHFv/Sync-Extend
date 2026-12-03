@@ -8,6 +8,7 @@ use sync_extend_platform_fs::{
 use sync_extend_reconcile::{
     ClosedOriginalUnixRestore, ClosedReacquiredUnixGeneration, OriginalUnixRestoreFailure,
     ReconcileError, UnixGenerationReacquireFailure, UnixNodeRestoreBounds,
+    VerifiedUnixInstalledConfig,
 };
 
 const MAX_RESTORE_BYTES: u64 = 256 * 1024 * 1024;
@@ -71,7 +72,16 @@ struct RestoreRequest {
     new_data: PathBuf,
     new_worktree: PathBuf,
     restore_bounds: RestoreBoundsRequest,
+    installed_config: Option<InstalledConfigRequest>,
     timeout_ms: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InstalledConfigRequest {
+    path: PathBuf,
+    name: String,
+    mapped_digest: ContentId,
 }
 
 #[derive(Serialize)]
@@ -92,6 +102,8 @@ pub(super) struct RestoreResult {
     restore_performed: bool,
     namespace_verified: bool,
     config_installed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    verified_installed_config_digest: Option<ContentId>,
     service_started: bool,
     restart_authority: bool,
 }
@@ -100,12 +112,17 @@ pub(super) struct RestoreResult {
 struct Inputs {
     request: Option<UnixProtectedArtifactSource>,
     archive: Option<UnixProtectedArtifactSource>,
+    config: Option<UnixProtectedArtifactSource>,
+    mapping: Option<VerifiedUnixInstalledConfig>,
 }
 impl Inputs {
     fn close_all(
         &mut self,
     ) -> std::result::Result<ClosedUnixOriginalResources, UnixOriginalResourceCloseFailure> {
         let mut close = UnixOriginalCloseAttempt::new();
+        if let Some(source) = self.config.take() {
+            close.append_result(source.close_retaining());
+        }
         if let Some(source) = self.archive.take() {
             close.append_result(source.close_retaining());
         }
@@ -264,6 +281,15 @@ fn independent(left: &Path, right: &Path) -> bool {
     !left.starts_with(right) && !right.starts_with(left)
 }
 fn revalidate(inputs: &Inputs, request: &[u8], archive: &[u8], deadline: Instant) -> Result<()> {
+    if let Some(mapping) = &inputs.mapping {
+        mapping.verify_original_until(
+            inputs
+                .config
+                .as_ref()
+                .ok_or("installed config original absent")?,
+            deadline,
+        )?;
+    }
     for (source, bytes) in [
         (
             inputs
@@ -482,17 +508,73 @@ pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>) -> Result<
         if archive.space() != &request.space || archive.device() != &request.device {
             return Err("restore archive space/device mismatch".into());
         }
-        // Config remains refused by immutable planning before namespace/roots.
-        let plan = if previous.is_none() {
-            Some(archive.prepare_unix_restore_with_native_history_until(
+        if let Some(config) = &request.installed_config {
+            normal_absolute(&config.path)?;
+            if [
+                path,
+                &request.archive,
+                &request.new_data,
+                &request.new_worktree,
+                archive.original_worktree(),
+            ]
+            .into_iter()
+            .chain(archive.original_config_data())
+            .any(|protected| !independent(protected, &config.path))
+            {
+                return Err(
+                    "installed configuration must be independent of inputs and node roots".into(),
+                );
+            }
+            inputs.config = Some(UnixProtectedArtifactSource::open_original(
+                &config.path,
+                2 * 1024 * 1024,
+                true,
+            )?);
+            let original = inputs
+                .config
+                .as_ref()
+                .ok_or("actual installed configuration absent")?;
+            if [inputs.archive.as_ref(), inputs.request.as_ref()]
+                .into_iter()
+                .flatten()
+                .any(|source| source.key() == original.key())
+            {
+                return Err("distinct original installed configuration required".into());
+            }
+            inputs.mapping = Some(archive.verify_unix_installed_config_until(
+                &config.name,
+                &request.new_data,
+                &request.new_worktree,
+                original,
+                &config.mapped_digest,
+                deadline,
+            )?);
+        } else if archive.original_config_data().is_some() {
+            return Err(
+                "Unix node configuration requires separate verified deployment mapping".into(),
+            );
+        }
+        let plan = match (&inputs.mapping, previous) {
+            (_, Some(_)) => None,
+            (Some(mapping), None) => Some(
+                archive.prepare_unix_restore_with_installed_config_until(
+                    mapping,
+                    inputs
+                        .config
+                        .as_ref()
+                        .ok_or("actual installed configuration absent")?,
+                    inspection,
+                    restore_bounds,
+                    deadline,
+                )?,
+            ),
+            (None, None) => Some(archive.prepare_unix_restore_with_native_history_until(
                 &request.new_data,
                 &request.new_worktree,
                 inspection,
                 restore_bounds,
                 deadline,
-            )?)
-        } else {
-            None
+            )?),
         };
         revalidate(&inputs, &descriptor_bytes, &archive_bytes, deadline)?;
         namespace = Some(OriginalUnixNamespace::acquire_current()?);
@@ -584,6 +666,10 @@ pub(super) fn run(path: &Path, previous: Option<&PreviousGeneration>) -> Result<
                 restore_performed: previous.is_none(),
                 namespace_verified: true,
                 config_installed: false,
+                verified_installed_config_digest: request
+                    .installed_config
+                    .as_ref()
+                    .map(|config| config.mapped_digest.clone()),
                 service_started: false,
                 restart_authority: false,
             })

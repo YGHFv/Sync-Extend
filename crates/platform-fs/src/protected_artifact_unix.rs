@@ -413,6 +413,11 @@ impl UnixProtectedArtifactSource {
         self.observed.bytes
     }
 
+    pub fn verify_private_original(&self) -> io::Result<()> {
+        self.verify_original()?;
+        verify_file(self.observed, true, self.maximum)
+    }
+
     pub fn verify_original(&self) -> io::Result<()> {
         self.parent.verify()?;
         let observed = observe_fd(self.file.as_raw_fd())?;
