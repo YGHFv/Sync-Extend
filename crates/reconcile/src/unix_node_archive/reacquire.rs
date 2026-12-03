@@ -15,6 +15,8 @@ mod close;
 mod lineage;
 mod polling;
 mod writes;
+mod create_request;
+pub use create_request::{OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest};
 pub use close::ClosedReacquiredUnixGeneration;
 
 pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
@@ -138,6 +140,25 @@ impl VerifiedNodeStateArchive {
         ReacquiredOriginalUnixNode<'archive, 'namespace>,
         UnixGenerationReacquireFailure<'archive, 'namespace>,
     > {
+        self.reacquire_unix_generation_for_create(
+            namespace, data, worktree, generation, expected_record, inspection, bounds, None,
+        )
+    }
+
+    fn reacquire_unix_generation_for_create<'archive, 'namespace>(
+        &'archive self,
+        namespace: &'namespace OriginalUnixNamespace,
+        data: &Path,
+        worktree: &Path,
+        generation: u32,
+        expected_record: &ContentId,
+        inspection: NodeInspectionBounds,
+        bounds: UnixNodeRestoreBounds,
+        request: Option<&OriginalUnixRootFileRequest<'_>>,
+    ) -> std::result::Result<
+        ReacquiredOriginalUnixNode<'archive, 'namespace>,
+        UnixGenerationReacquireFailure<'archive, 'namespace>,
+    > {
         // Parse only after anchoring and observing the original private record.
         let mut early_data = None;
         let mut early_record = None;
@@ -178,6 +199,9 @@ impl VerifiedNodeStateArchive {
                     return Err(ReconcileError::Invariant(
                         "original Unix generation root/source binding",
                     ));
+                }
+                if let Some(request) = request {
+                    request.verify_closed_record(self, &record, expected_record)?;
                 }
                 let manifest = self.current_node_manifest(inspection)?;
                 if record.generation == 0 && record.root != manifest.root()? {

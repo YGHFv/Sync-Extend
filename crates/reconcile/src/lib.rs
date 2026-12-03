@@ -1763,7 +1763,8 @@ mod unix_node_archive;
 pub use unix_node_archive::{ArchiveBounds, ArchiveRole, FramedNodeArchive, VerifiedNodeStateArchive};
 #[cfg(target_os = "linux")]
 pub use unix_node_archive::{ClosedOriginalUnixRestore, OriginalUnixRestoredNode, OriginalUnixRestoreFailure,
-    PreparedUnixNodeRestore, UnixNodeRestoreBounds, ReacquiredOriginalUnixNode, UnixGenerationReacquireFailure, ClosedReacquiredUnixGeneration};
+    PreparedUnixNodeRestore, UnixNodeRestoreBounds, ReacquiredOriginalUnixNode, UnixGenerationReacquireFailure, ClosedReacquiredUnixGeneration,
+    OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest};
 #[cfg(windows)]
 pub use node_archive::{
     ArchiveBounds, ArchiveRole, CapturedNodeArchive, CreatedNodeCurrentFile, CreatedNodeDataLocks,

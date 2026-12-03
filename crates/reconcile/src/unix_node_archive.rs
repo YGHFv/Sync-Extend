@@ -15,6 +15,7 @@ mod completion_frames;
 mod generation_budget;
 mod reacquire;
 pub use reacquire::{ReacquiredOriginalUnixNode, UnixGenerationReacquireFailure, ClosedReacquiredUnixGeneration};
+pub use reacquire::{OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest};
 pub use layout::{ArchiveBounds, ArchiveRole, FramedNodeArchive};
 pub use verifier::VerifiedNodeStateArchive;
 #[path = "node_archive/config_mapping.rs"]
