@@ -1,5 +1,6 @@
 //! Original-session forwarding with exact signed history and native completions.
 use super::*;
+use crate::forwarded_page_inbox::VerifiedRows;
 use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -281,7 +282,7 @@ fn snapshot_pins(manifest: &Manifest) -> Result<std::collections::BTreeSet<&Cont
 // The live caller reaches it only with an original-bound durable native intent.
 fn apply_sql(
     journal: &mut Journal,
-    envelope: &ForwardedPageEnvelope,
+    verified: &VerifiedRows<'_>,
     baseline: &Manifest,
     manifest: &Manifest,
     bounds: NodeInspectionBounds,
@@ -292,15 +293,15 @@ fn apply_sql(
 ) -> Result<(SnapshotId, ContentId)> {
     if planning {
         let call = local_commit::LocalCall::begin_with(journal, bounds, authorize)?;
-        let result = apply_transaction(call.journal, envelope, baseline, manifest, bounds, true, index, subtree, charge);
+        let result = apply_transaction(call.journal, verified, baseline, manifest, bounds, true, index, subtree, charge);
         return call.finish(result);
     }
-    apply_transaction(journal, envelope, baseline, manifest, bounds, false, index, subtree, charge)
+    apply_transaction(journal, verified, baseline, manifest, bounds, false, index, subtree, charge)
 }
 
 fn apply_transaction(
     journal: &mut Journal,
-    envelope: &ForwardedPageEnvelope,
+    verified: &VerifiedRows<'_>,
     baseline: &Manifest,
     manifest: &Manifest,
     bounds: NodeInspectionBounds,
@@ -309,8 +310,7 @@ fn apply_transaction(
     subtree: bool,
     mut charge: Option<&mut planner::PlannerCharge>,
 ) -> Result<(SnapshotId, ContentId)> {
-    // values verifies the complete signed envelope before this transaction.
-    let page_values = crate::forwarded_page_inbox::values(envelope)?;
+    let envelope = verified.envelope();
     let planned = if subtree {
         subtree::plan(envelope, baseline)?.manifest
     } else {
@@ -329,12 +329,6 @@ fn apply_transaction(
     };
     let signed = &selected[0];
     let op = &signed.operation;
-    let proof = crate::RemotePublicationProof {
-        public_key: envelope.origin.public_key,
-        operation: op.clone(),
-        signature: signed.signature.clone(),
-    };
-    proof.verify()?;
     let root = manifest.root()?;
     let baseline_root = baseline.root()?;
     let tx = Transaction::new_unchecked(&journal.connection, TransactionBehavior::Immediate)?;
@@ -356,19 +350,9 @@ fn apply_transaction(
         ));
     }
     let mut audit = || -> Result<_> {
-        let audited = if planning {
-            crate::backup_image::audit_archived_capacity(&tx, &page.space_id, bounds)
-        } else {
-            JournalReadView {
-                connection: &tx,
-                dav_read_charge_cache: None,
-            }
-            .audit_original_provenance_capacity(
-                &page.space_id,
-                bounds.max_entries,
-                bounds.capacity,
-            )
-        }?;
+        let phase = planning.then(|| crate::webdav_native::VerifiedDavReadChargePhase::read_archived(&tx)).transpose()?;
+        let audited = JournalReadView { connection: &tx, dav_read_charge_cache: phase.as_ref().map(|phase| phase.reader()) }
+            .audit_forwarded_capacity(&page.space_id, bounds.max_entries, bounds.capacity, verified)?;
         if let Some(charge) = charge.as_deref_mut() { charge.audited(&audited.rows)?; }
         Ok(audited)
     };
@@ -430,7 +414,7 @@ fn apply_transaction(
                 "Unix forwarded exact admitted page absent",
             ));
         }
-        let proofs = crate::original_provenance::audit(&tx)?;
+        let proofs = crate::original_provenance::audit_rows(&tx, Some(verified))?;
         for (prior, signed) in page.operations.iter().enumerate() {
             let actual = crate::RemotePublicationProof {
                 public_key: envelope.origin.public_key,
@@ -467,17 +451,12 @@ fn apply_transaction(
     }
     if index == 0 {
         for signed in &page.operations {
-            let proof = crate::RemotePublicationProof {
-                public_key: envelope.origin.public_key,
-                operation: signed.operation.clone(),
-                signature: signed.signature.clone(),
-            };
-            proof.verify()?;
-            let values = crate::original_provenance::columns(&proof)?;
+            let (_, values) = verified.proof_row(signed.operation.op_id.as_str())
+                .ok_or(JournalError::Invariant("Unix forwarded verified provenance absent"))?;
             let _permit = journal.original_operation_issuance.permit(values.clone())?;
             if tx.execute(
                 "INSERT INTO original_operation_provenance VALUES(?1,?2,?3,?4,?5,?6)",
-                rusqlite::params_from_iter(&values),
+                rusqlite::params_from_iter(values),
             )? != 1
             {
                 return Err(JournalError::Invariant(
@@ -487,10 +466,10 @@ fn apply_transaction(
         }
         let _permit = journal
             .original_operation_issuance
-            .permit(page_values.clone())?;
+            .permit(verified.inbox_columns().to_vec())?;
         if tx.execute(
             "INSERT INTO forwarded_page_inbox VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
-            rusqlite::params_from_iter(&page_values),
+            rusqlite::params_from_iter(verified.inbox_columns()),
         )? != 1
         {
             return Err(JournalError::Invariant("Unix forwarded exact inbox insert"));
@@ -585,7 +564,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         bounds.validate()?;
         let mut charge = planner::PlannerCharge::new(bounds)?;
         charge.backup_bytes(image.len() as u64)?;
-        envelope.validate().map_err(|_|JournalError::Invariant("Unix preopen original signatures"))?;
+        let verified = VerifiedRows::new(envelope)?;
         if image.len()<512 || image.len()>256*1024*1024 || image.get(18..20)!=Some(&[1,1])
             || maximum_storage_entries==0 || start>=envelope.signed_page.page.operations.len() {
             return Err(JournalError::Invariant("Unix preopen exact bounded image and page"));
@@ -619,12 +598,12 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             if subtree {
                 if start!=0 {return Err(JournalError::Invariant("Unix preopen subtree prefix unsupported"));}
                 let target=subtree::plan(envelope,&current)?.manifest;
-                apply_sql(planner,envelope,&current,&target,bounds,true,0,true,Some(&mut charge))?;
+                apply_sql(planner,&verified,&current,&target,bounds,true,0,true,Some(&mut charge))?;
                 return Ok(false);
             }
             for index in start..page.operations.len() {
                 let target=manifest_for_step(page,&current,index)?;
-                apply_sql(planner,envelope,&current,&target,bounds,true,index,false,Some(&mut charge))?;
+                apply_sql(planner,&verified,&current,&target,bounds,true,index,false,Some(&mut charge))?;
                 current=target;
             }
             Ok(false)
@@ -664,9 +643,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         self.forwarded_plan = None;
         let started = Instant::now();
         self.verify()?;
-        envelope
-            .validate()
-            .map_err(|_| JournalError::Invariant("Unix forwarded page signatures"))?;
+        let verified = VerifiedRows::new(envelope)?;
         let page = &envelope.signed_page.page;
         if maximum_storage_entries == 0
             || maximum_storage_entries > sync_extend_core_model::limits::MAX_ENTRIES
@@ -737,7 +714,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                         &(envelope, &current, &manifest), 32 * 1024 * 1024,
                     )?;
                     let (_, after) = apply_sql(
-                        planner, envelope, &current, &manifest, bounds, true, index, false, Some(charge),
+                        planner, &verified, &current, &manifest, bounds, true, index, false, Some(charge),
                     )?;
                     steps.push(forwarded_plan::ForwardedStep { index, turn: turn + (index - start) as u32,
                         before: rows, after: after.clone(), input });
@@ -952,7 +929,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                 ));
             }
             apply_sql(
-                planner, envelope, &baseline, &manifest, bounds, true, index, subtree, Some(charge),
+                planner, &VerifiedRows::new(envelope)?, &baseline, &manifest, bounds, true, index, subtree, Some(charge),
             )?;
             Ok(local_commit::rows_digest(&metadata::planning_rows(
                 planner,
@@ -1151,9 +1128,9 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             self.bounds,
             authorize,
         )?;
-        let result = apply_sql(
+        let result = VerifiedRows::new(&prepared.envelope).and_then(|verified| apply_sql(
             call.journal,
-            &prepared.envelope,
+            &verified,
             &prepared.baseline,
             &prepared.manifest,
             self.bounds,
@@ -1161,7 +1138,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             prepared.index,
             prepared.subtree,
             None,
-        );
+        ));
         let (root, _) = call.finish(result)?;
         // Establish the new WAL reader before observing its native state. The
         // generation PRAGMAs may be served without a B-tree read; the first

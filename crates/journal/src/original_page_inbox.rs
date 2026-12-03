@@ -120,6 +120,11 @@ pub(crate) fn validate_schema(connection: &Connection) -> Result<()> {
 }
 
 pub(crate) fn audit(connection: &Connection) -> Result<Vec<OriginalPageEnvelope>> {
+    let proofs = crate::original_provenance::audit(connection)?;
+    audit_with_proofs(connection, &proofs)
+}
+
+pub(super) fn audit_with_proofs(connection: &Connection, proofs: &[RemotePublicationProof]) -> Result<Vec<OriginalPageEnvelope>> {
     validate_schema(connection)?;
     crate::storage_inventory::reader::preflight(
         connection,
@@ -127,7 +132,6 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<OriginalPageEnvelope>
         crate::limits::MAX_ENTRIES,
         crate::limits::MAX_ENTRIES as u64 * 1024,
     )?;
-    let proofs = crate::original_provenance::audit(connection)?;
     let mut statement = connection.prepare_cached(
         "SELECT request_id,space_id,origin_device_id,receiver_device_id,after_sequence,
          last_sequence,tip_sequence,envelope_hash,envelope FROM main.original_page_inbox

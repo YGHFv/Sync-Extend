@@ -289,6 +289,16 @@ impl crate::JournalReadView<'_> {
         bounds: JournalCapacityLimits,
         owners: OwnerAudit,
     ) -> Result<CapacitySnapshot> {
+        self.capacity_snapshot_with_proofs(space, max, bounds, owners, None)
+    }
+
+    pub(crate) fn audit_forwarded_capacity(&self, space: &SpaceId, max: usize, bounds: JournalCapacityLimits,
+        verified: &crate::forwarded_page_inbox::VerifiedRows<'_>) -> Result<CapacitySnapshot> {
+        self.capacity_snapshot_with_proofs(space, max, bounds, OwnerAudit::Initialized, Some(verified))
+    }
+
+    fn capacity_snapshot_with_proofs(&self, space: &SpaceId, max: usize, bounds: JournalCapacityLimits,
+        owners: OwnerAudit, verified: Option<&crate::forwarded_page_inbox::VerifiedRows<'_>>) -> Result<CapacitySnapshot> {
         crate::tree_storage_inventory::validate_limits(max, bounds.inventory)?;
         if bounds.max_rows == 0
             || bounds.max_rows > max as u64
@@ -433,9 +443,7 @@ impl crate::JournalReadView<'_> {
                 charge: retirement,
             });
         }
-        crate::original_provenance::audit(view.connection)?;
-        crate::original_page_inbox::audit(view.connection)?;
-        crate::forwarded_page_inbox::audit(view.connection)?;
+        crate::original_provenance::audit_inboxes(view.connection, verified)?;
         crate::storage_page_handoff::audit(view.connection)?;
         crate::storage_snapshot_handoff::audit(view.connection)?;
         liabilities

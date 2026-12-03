@@ -211,9 +211,7 @@ impl Journal {
         crate::remote_delete::obligations(&rows, &self.connection)?;
         crate::remote_replace::obligations(&rows, &self.connection)?;
         crate::conflict_resolution::obligations(&rows, &self.connection)?;
-        crate::original_provenance::audit(&self.connection)?;
-        crate::original_page_inbox::audit(&self.connection)?;
-        crate::forwarded_page_inbox::audit(&self.connection)?;
+        crate::original_provenance::audit_inboxes(&self.connection, None)?;
         crate::storage_page_handoff::audit(&self.connection)?;
         crate::storage_snapshot_handoff::audit(&self.connection)?;
         crate::storage_retirement_unix::audit(&self.connection)?;

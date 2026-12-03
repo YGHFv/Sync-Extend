@@ -39,6 +39,45 @@ fn invalid() -> JournalError {
     JournalError::Invariant("forwarded inbox independent identity/signature/provenance")
 }
 
+/// Exact encodings verified for this immutable input. Each audit still reads
+/// the real tables, compares every column, and checks all inbox memberships.
+pub(crate) struct VerifiedRows<'a> {
+    envelope: &'a ForwardedPageEnvelope,
+    page: Vec<Value>,
+    proofs: BTreeMap<String, (RemotePublicationProof, Vec<Value>)>,
+}
+
+impl<'a> VerifiedRows<'a> {
+    pub(crate) fn new(envelope: &'a ForwardedPageEnvelope) -> Result<Self> {
+        let page = values(envelope)?;
+        let mut proofs = BTreeMap::new();
+        for signed in &envelope.signed_page.page.operations {
+            let proof = RemotePublicationProof {
+                public_key: envelope.origin.public_key,
+                operation: signed.operation.clone(),
+                signature: signed.signature.clone(),
+            };
+            let columns = crate::original_provenance::columns(&proof)?;
+            if proofs.insert(proof.operation.op_id.to_string(), (proof, columns)).is_some() {
+                return Err(invalid());
+            }
+        }
+        Ok(Self { envelope, page, proofs })
+    }
+
+    pub(crate) fn proof_row(&self, id: &str) -> Option<&(RemotePublicationProof, Vec<Value>)> {
+        self.proofs.get(id)
+    }
+
+    pub(crate) fn envelope(&self) -> &'a ForwardedPageEnvelope {
+        self.envelope
+    }
+
+    pub(crate) fn inbox_columns(&self) -> &[Value] {
+        &self.page
+    }
+}
+
 pub(crate) fn values(envelope: &ForwardedPageEnvelope) -> Result<Vec<Value>> {
     let signed = &envelope.signed_page;
     let page = &signed.page;
@@ -114,6 +153,11 @@ pub(crate) fn validate_schema(connection: &Connection) -> Result<()> {
 }
 
 pub(crate) fn audit(connection: &Connection) -> Result<Vec<ForwardedPageEnvelope>> {
+    let proofs = crate::original_provenance::audit(connection)?;
+    audit_with_proofs(connection, &proofs, None)
+}
+
+pub(super) fn audit_with_proofs(connection: &Connection, proofs: &[RemotePublicationProof], verified: Option<&VerifiedRows<'_>>) -> Result<Vec<ForwardedPageEnvelope>> {
     validate_schema(connection)?;
     crate::storage_inventory::reader::preflight(
         connection,
@@ -121,7 +165,6 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<ForwardedPageEnvelope
         crate::limits::MAX_ENTRIES,
         crate::limits::MAX_ENTRIES as u64 * 1024,
     )?;
-    let proofs = crate::original_provenance::audit(connection)?;
     let mut statement = connection.prepare_cached(
         "SELECT request_id,space_id,origin_device_id,forwarding_device_id,receiver_device_id,after_sequence,
          last_sequence,tip_sequence,envelope_hash,envelope FROM main.forwarded_page_inbox
@@ -139,10 +182,14 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<ForwardedPageEnvelope
         let Value::Text(json) = &row[9] else {
             return Err(invalid());
         };
-        let envelope: ForwardedPageEnvelope = serde_json::from_str(json)?;
-        if values(&envelope)? != row {
-            return Err(invalid());
-        }
+        let envelope = match verified.filter(|verified| verified.page == row) {
+            Some(verified) => verified.envelope.clone(),
+            None => {
+                let envelope: ForwardedPageEnvelope = serde_json::from_str(json)?;
+                if values(&envelope)? != row { return Err(invalid()); }
+                envelope
+            }
+        };
         for signed in &envelope.signed_page.page.operations {
             let original = RemotePublicationProof {
                 public_key: envelope.origin.public_key,

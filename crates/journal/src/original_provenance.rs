@@ -221,6 +221,10 @@ pub(crate) fn validate_schema(connection: &Connection) -> Result<()> {
 }
 
 pub(crate) fn audit(connection: &Connection) -> Result<Vec<RemotePublicationProof>> {
+    audit_rows(connection, None)
+}
+
+pub(crate) fn audit_rows(connection: &Connection, verified: Option<&crate::forwarded_page_inbox::VerifiedRows<'_>>) -> Result<Vec<RemotePublicationProof>> {
     validate_schema(connection)?;
     crate::storage_inventory::reader::preflight(
         connection,
@@ -238,6 +242,12 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<RemotePublicationProo
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut proofs = Vec::new();
     for row in rows {
+        if let (Some(verified), Value::Text(id)) = (verified, &row[3]) {
+            if let Some((proof, _)) = verified.proof_row(id).filter(|(_, columns)| columns == &row) {
+                proofs.push(proof.clone());
+                continue;
+            }
+        }
         let Value::Text(json) = &row[5] else {
             return Err(JournalError::Invariant("original provenance record type"));
         };
@@ -248,6 +258,18 @@ pub(crate) fn audit(connection: &Connection) -> Result<Vec<RemotePublicationProo
         proofs.push(proof);
     }
     Ok(proofs)
+}
+
+/// Callers own a stable read snapshot. All three complete typed audits run
+/// against it before any write can change the shared signature provenance.
+pub(crate) fn audit_inboxes(connection: &Connection, verified: Option<&crate::forwarded_page_inbox::VerifiedRows<'_>>) -> Result<()> {
+    if connection.is_autocommit() {
+        return Err(JournalError::Invariant("original inbox audits require an owned snapshot"));
+    }
+    let proofs = audit_rows(connection, verified)?;
+    crate::original_page_inbox::audit_with_proofs(connection, &proofs)?;
+    crate::forwarded_page_inbox::audit_with_proofs(connection, &proofs, verified)?;
+    Ok(())
 }
 
 impl Journal {
