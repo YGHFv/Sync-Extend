@@ -64,6 +64,8 @@ struct EpochWitness {
     prior_shm: ContentId,
     opened_shm: ContentId,
     originals: [(String, ContentId); 3],
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    epoch_records: Option<(Vec<u8>, Vec<u8>)>,
 }
 
 fn artifact_names(fresh: &SpaceId) -> [String; 3] {
@@ -152,6 +154,7 @@ pub(super) fn record(
     prior_bytes: &[u8],
     opened_shm: ContentId,
     originals: [(String, ContentId); 3],
+    epoch_records: (Vec<u8>, Vec<u8>),
 ) -> Result<()> {
     if prior_bytes.len() != 1024 * 1024 || ContentId::hash(prior_bytes) != parent.shm {
         return Err(ReconcileError::Invariant(
@@ -162,7 +165,7 @@ pub(super) fn record(
     prior.writer().write_all(prior_bytes)?;
     prior.writer().sync_all()?;
     let witness = EpochWitness {
-        version: 1,
+        version: 2,
         parent: parent.session.clone(),
         archive: parent.archive.clone(),
         fresh: fresh.clone(),
@@ -172,6 +175,7 @@ pub(super) fn record(
         prior_shm: parent.shm.clone(),
         opened_shm,
         originals,
+        epoch_records: Some(epoch_records),
     };
     let bytes = signed_receipt(archive, "recovered-gc-epoch-v1", &witness)?;
     if bytes.len() > 64 * 1024 {
@@ -188,11 +192,43 @@ pub(super) fn record(
 pub(super) struct InterruptedEpoch {
     pub opened_shm: ContentId,
     pub prior_bytes: Vec<u8>,
+    native_clear_may_be_partial: bool,
     artifacts: Vec<(FreshRecoveredMutationFile, String, String)>,
     _witness: sync_extend_platform_fs::ReacquiredNodeFile,
 }
 
 impl InterruptedEpoch {
+    pub fn admits_shm(&self, bytes: &[u8]) -> bool {
+        if bytes.len() != self.prior_bytes.len() {
+            return false;
+        }
+        let hash = ContentId::hash(bytes);
+        if bytes == self.prior_bytes || hash == self.opened_shm {
+            return true;
+        }
+        if self.opened_shm != ContentId::hash(&vec![0u8; bytes.len()]) {
+            return false;
+        }
+        // Clearing and restoring both proceed from the beginning of the same
+        // file. After either write is interrupted, only one contiguous span
+        // can have been zeroed relative to the signed predecessor.
+        let mut changed = bytes
+            .iter()
+            .zip(&self.prior_bytes)
+            .enumerate()
+            .filter(|(_, (a, b))| a != b)
+            .map(|(i, _)| i);
+        let Some(first) = changed.next() else {
+            return true;
+        };
+        let last = changed.next_back().unwrap_or(first);
+        let end = if self.native_clear_may_be_partial {
+            last + 1
+        } else {
+            bytes.len()
+        };
+        bytes[first..end].iter().all(|b| *b == 0)
+    }
     pub fn claim(
         archive: &super::super::VerifiedNodeStateArchive,
         dir: &LockedDirectory,
@@ -224,8 +260,10 @@ impl InterruptedEpoch {
             dir.reacquire_existing_node_read_file(&witness_name(&parent.session, &fresh))?;
         let bytes = proof.exact_bytes(64 * 1024)?;
         let witness: EpochWitness = verified_receipt(archive, "recovered-gc-epoch-v1", &bytes)?;
-        if witness.version != 1
-            || witness.fresh != fresh
+        if !matches!(
+            (witness.version, &witness.epoch_records),
+            (1, None) | (2, Some(_))
+        ) || witness.fresh != fresh
             || witness.parent != parent.session
             || witness.archive != parent.archive
             || witness.step != *step
@@ -244,6 +282,7 @@ impl InterruptedEpoch {
             ));
         }
         let mut artifacts = Vec::new();
+        let mut native_clear_may_be_partial = false;
         for (i, name) in names.into_iter().enumerate() {
             let archived = format!("gc-interrupted-{fresh}-{i}");
             let slot = if unknown.contains(&name) {
@@ -252,9 +291,19 @@ impl InterruptedEpoch {
                 &archived
             };
             let file = dir.reacquire_existing_node_mutation_file(slot)?;
+            let observed = file.exact_bytes(64 * 1024)?;
+            let bytes_match = if let (2, Some((intent, tail))) = (i, &witness.epoch_records) {
+                native_clear_may_be_partial = observed == *intent;
+                ContentId::hash(intent) == witness.originals[i].1
+                    && observed
+                        .strip_prefix(intent.as_slice())
+                        .is_some_and(|rest| tail.starts_with(rest))
+            } else {
+                ContentId::hash(&observed) == witness.originals[i].1
+            };
             if file.key()?.to_string() != witness.originals[i].0
                 || file.parent_key()? != dir.key()?
-                || ContentId::hash(&file.exact_bytes(64 * 1024)?) != witness.originals[i].1
+                || !bytes_match
             {
                 return Err(ReconcileError::Invariant(
                     "GC interrupted original evidence identity or bytes differ",
@@ -275,6 +324,7 @@ impl InterruptedEpoch {
         }
         Ok(Self {
             opened_shm: witness.opened_shm,
+            native_clear_may_be_partial,
             prior_bytes: prior,
             artifacts,
             _witness: proof,

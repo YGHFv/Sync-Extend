@@ -9557,10 +9557,9 @@ impl super::VerifiedNodeStateArchive {
                 .ok_or(ReconcileError::Invariant("GC original data parent missing"))?
                 .1
                 .reacquire_existing_node_read_file("journal.sqlite-shm")?;
-            let current = ContentId::hash(&probe.exact_bytes(1024 * 1024)?);
-            if probe.key()?.to_string() != record.native_keys[3]
-                || (current != record.shm && current != attempt.opened_shm)
-            {
+            let observed = probe.exact_bytes(1024 * 1024)?;
+            let current = ContentId::hash(&observed);
+            if probe.key()?.to_string() != record.native_keys[3] || !attempt.admits_shm(&observed) {
                 return Err(ReconcileError::Invariant(
                     "GC interrupted SHM original differs",
                 ));
@@ -9832,11 +9831,12 @@ impl super::VerifiedNodeStateArchive {
                 return Err(ReconcileError::Invariant("GC interrupted held SHM changed"));
             }
             if current != attempt.prior_bytes {
-                file.restore_held_shm_index(
+                file.restore_held_shm_index_observed(
                     &path,
                     &record.native_keys[3],
                     &current,
                     &attempt.prior_bytes,
+                    || crate::fault::checkpoint("recovered_gc_restoring_shm_header_prefix"),
                 )?;
             }
             entry.digest = record.shm.clone();
@@ -9915,29 +9915,15 @@ impl super::VerifiedNodeStateArchive {
                 "history chain exact prior held SHM",
             ));
         }
-        let native =
-            sync_extend_journal::FreshNativeWalConnection::open_after_explicit_shm_epoch(
-                &data.join("journal.sqlite"),
-                files
-                    .try_into()
-                    .map_err(|_| ReconcileError::Invariant("history native four files"))?,
-                [
-                    scope.max_main_bytes,
-                    scope.max_wal_bytes,
-                    scope.max_rollback_bytes,
-                    1024 * 1024,
-                ],
-                (record.native_keys[3].as_str(), &prior_shm),
-            )?;
-        epoch.writer().write_all(&serde_json::to_vec(&(
-            1u32,
-            "shm_epoch_initialized",
-            &fresh,
-            ContentId::hash(&native.held_shm_bytes()?),
-            native.all_native_keys()?.map(|key| key.to_string()),
-        ))?)?;
-        epoch.writer().sync_all()?;
-        if let Some(step) = &pending_move {
+        let planned_epoch = if let Some(step) = &pending_move {
+            let opened_shm = ContentId::hash(&vec![0u8; 1024 * 1024]);
+            let planned_epoch = serde_json::to_vec(&(
+                1u32,
+                "shm_epoch_initialized",
+                &fresh,
+                &opened_shm,
+                &record.native_keys,
+            ))?;
             let original = |file: &OwnedFileCreation| -> Result<(String, ContentId)> {
                 Ok((
                     file.original_creation()?.key()?.to_string(),
@@ -9951,11 +9937,46 @@ impl super::VerifiedNodeStateArchive {
                 &fresh,
                 step,
                 &prior_shm,
-                ContentId::hash(&native.held_shm_bytes()?),
+                opened_shm,
                 [original(&owner)?, original(&frames)?, original(&epoch)?],
+                (epoch_intent, planned_epoch.clone()),
             )?;
             sync_extend_cas::sync_directory(parent)?;
+            Some(planned_epoch)
+        } else {
+            None
+        };
+        let native = sync_extend_journal::FreshNativeWalConnection::open_after_explicit_shm_epoch(
+            &data.join("journal.sqlite"),
+            files
+                .try_into()
+                .map_err(|_| ReconcileError::Invariant("history native four files"))?,
+            [
+                scope.max_main_bytes,
+                scope.max_wal_bytes,
+                scope.max_rollback_bytes,
+                1024 * 1024,
+            ],
+            (record.native_keys[3].as_str(), &prior_shm),
+        )?;
+        crate::fault::checkpoint("recovered_gc_native_open_before_epoch_append");
+        let initialized = serde_json::to_vec(&(
+            1u32,
+            "shm_epoch_initialized",
+            &fresh,
+            ContentId::hash(&native.held_shm_bytes()?),
+            native.all_native_keys()?.map(|key| key.to_string()),
+        ))?;
+        if planned_epoch
+            .as_ref()
+            .is_some_and(|expected| &initialized != expected)
+        {
+            return Err(ReconcileError::Invariant(
+                "GC actual opened native epoch differs from signed intent",
+            ));
         }
+        epoch.writer().write_all(&initialized)?;
+        epoch.writer().sync_all()?;
         crate::fault::checkpoint("history_chain8_new_shm_epoch_before_session_commit");
         let epoch_file = RecoveredFileProtection::Created(epoch.seal_original()?);
         let epoch_bytes = epoch_file.exact_bytes(256 * 1024)?;

@@ -885,6 +885,16 @@ impl FreshExclusiveSqliteFile {
         expected_current: &[u8],
         previous: &[u8],
     ) -> io::Result<()> {
+        self.restore_held_shm_index_observed(path, expected_key, expected_current, previous, || {})
+    }
+    pub fn restore_held_shm_index_observed(
+        &self,
+        path: &Path,
+        expected_key: &str,
+        expected_current: &[u8],
+        previous: &[u8],
+        after_header_prefix: impl FnOnce(),
+    ) -> io::Result<()> {
         use std::os::windows::fs::FileExt;
         const SIZE: usize = 1024 * 1024;
         if path.file_name().and_then(|n| n.to_str()) != Some("journal.sqlite-shm")
@@ -899,15 +909,26 @@ impl FreshExclusiveSqliteFile {
             ));
         }
         let mut offset = 0;
+        let mut notify = Some(after_header_prefix);
         while offset < SIZE {
+            let end = if offset < 32 {
+                32
+            } else {
+                (offset + 65536).min(SIZE)
+            };
             let n = self
                 .acquired
                 .file
-                .seek_write(&previous[offset..], offset as u64)?;
+                .seek_write(&previous[offset..end], offset as u64)?;
             if n == 0 {
                 return Err(io::Error::other("original SHM restoration short write"));
             }
             offset += n;
+            if offset == 32 {
+                if let Some(callback) = notify.take() {
+                    callback();
+                }
+            }
         }
         self.acquired.file.sync_all()?;
         if self.exact_bytes(SIZE as u64)? != previous {
