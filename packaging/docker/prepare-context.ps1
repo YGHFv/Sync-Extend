@@ -49,12 +49,17 @@ if ($taskItem.PSIsContainer -or ($taskItem.Attributes -band [IO.FileAttributes]:
 }
 $binaryInputHash=(Get-FileHash -LiteralPath $taskBinary -Algorithm SHA256).Hash.ToLowerInvariant()
 $taskStream=[IO.File]::OpenRead($taskBinary)
+$taskReader=[IO.BinaryReader]::new($taskStream)
 try {
-    $taskHeader=New-Object byte[] 20
-    if ($taskStream.Read($taskHeader,0,20) -ne 20 -or
+    # This packager accepts dynamically linked Linux GNU/musl executables only.
+    # ELF e_machine alone also accepts Android/Bionic and is not an ABI check.
+    if ($taskStream.Length -lt 64) { throw 'Complete Linux ELF64 header required' }
+    $taskHeader=$taskReader.ReadBytes(64)
+    if (
         $taskHeader[0] -ne 0x7f -or $taskHeader[1] -ne 0x45 -or
         $taskHeader[2] -ne 0x4c -or $taskHeader[3] -ne 0x46 -or
-        $taskHeader[4] -ne 2 -or $taskHeader[5] -ne 1) {
+        $taskHeader[4] -ne 2 -or $taskHeader[5] -ne 1 -or $taskHeader[6] -ne 1 -or
+        $taskHeader[7] -notin @(0,3) -or $taskHeader[8] -ne 0) {
         throw '64-bit little-endian Linux ELF binary required'
     }
     $taskMachine=[BitConverter]::ToUInt16($taskHeader,18)
@@ -62,7 +67,92 @@ try {
         ($Architecture -eq 'arm64' -and $taskMachine -ne 183)) {
         throw 'ELF machine differs from explicit architecture'
     }
-} finally {$taskStream.Dispose()}
+    $fileLength=[uint64]$taskStream.Length
+    $entry=[BitConverter]::ToUInt64($taskHeader,24)
+    $programOffset=[BitConverter]::ToUInt64($taskHeader,32)
+    $programCount=[BitConverter]::ToUInt16($taskHeader,56)
+    $programBytes=[uint64]$programCount * 56
+    if ([BitConverter]::ToUInt16($taskHeader,16) -notin @(2,3) -or
+        [BitConverter]::ToUInt32($taskHeader,20) -ne 1 -or
+        [BitConverter]::ToUInt32($taskHeader,48) -ne 0 -or
+        [BitConverter]::ToUInt16($taskHeader,52) -ne 64 -or
+        [BitConverter]::ToUInt16($taskHeader,54) -ne 56 -or $entry -eq 0 -or
+        $programCount -lt 1 -or $programCount -gt 4096 -or $programOffset -lt 64 -or
+        $programOffset -gt $fileLength -or $programBytes -gt ($fileLength - $programOffset)) {
+        throw 'Valid executable ELF64 program table required'
+    }
+    $interpreters=@()
+    $entryMapped=$false
+    $dynamicCount=0
+    $noteBytes=[uint64]0
+    for ($index=0; $index -lt $programCount; $index++) {
+        $taskStream.Position=[long]($programOffset + [uint64]($index * 56))
+        $program=$taskReader.ReadBytes(56)
+        $kind=[BitConverter]::ToUInt32($program,0)
+        $flags=[BitConverter]::ToUInt32($program,4)
+        $offset=[BitConverter]::ToUInt64($program,8)
+        $address=[BitConverter]::ToUInt64($program,16)
+        $size=[BitConverter]::ToUInt64($program,32)
+        $memorySize=[BitConverter]::ToUInt64($program,40)
+        if ($offset -gt $fileLength -or $size -gt ($fileLength - $offset)) {
+            throw 'ELF segment extends outside the input file'
+        }
+        if ($kind -eq 1) {
+            if ($size -gt $memorySize -or $memorySize -gt ([uint64]::MaxValue - $address)) {
+                throw 'Invalid ELF load segment size'
+            }
+            if (($flags -band 1) -and $entry -ge $address -and ($entry - $address) -lt $size) {
+                $entryMapped=$true
+            }
+        }
+        if ($kind -eq 2) { $dynamicCount++; if ($size -lt 16 -or ($size % 16) -ne 0) { throw 'Invalid ELF dynamic segment' } }
+        if ($kind -eq 3) {
+            if ($size -lt 2 -or $size -gt 256) { throw 'Bounded ELF interpreter required' }
+            $taskStream.Position=[long]$offset
+            $bytes=$taskReader.ReadBytes([int]$size)
+            if ($bytes[-1] -ne 0 -or @($bytes[0..($bytes.Length-2)] | Where-Object {$_ -lt 0x21 -or $_ -gt 0x7e}).Count) {
+                throw 'ELF interpreter must be one terminated ASCII path'
+            }
+            $interpreters+= [Text.Encoding]::ASCII.GetString($bytes,0,$bytes.Length-1)
+        }
+        if ($kind -eq 4) {
+            # Reject Android notes even if an input's interpreter has been relabelled.
+            if ($size -gt 1048576 -or $noteBytes -gt (1048576 - $size)) { throw 'ELF note budget exceeded' }
+            $noteBytes+=$size
+            $cursor=[uint64]0
+            while ($cursor -lt $size) {
+                if (($size - $cursor) -lt 12) { throw 'Truncated ELF note header' }
+                $taskStream.Position=[long]($offset + $cursor)
+                $nameBytes=[uint64]$taskReader.ReadUInt32()
+                $descriptionBytes=[uint64]$taskReader.ReadUInt32()
+                $noteType=$taskReader.ReadUInt32()
+                $cursor+=12
+                $alignedName=($nameBytes + 3) -band ([uint64]::MaxValue - 3)
+                $alignedDescription=($descriptionBytes + 3) -band ([uint64]::MaxValue - 3)
+                if ($alignedName -gt ($size - $cursor)) { throw 'Truncated ELF note name' }
+                $name=$taskReader.ReadBytes([int]$nameBytes)
+                $cursor+=$alignedName
+                if ($alignedDescription -gt ($size - $cursor)) { throw 'Truncated ELF note description' }
+                $nameText=[Text.Encoding]::ASCII.GetString($name).TrimEnd([char]0)
+                if ($nameText -ceq 'Android') { throw 'Android ELF is not a Linux GNU/musl package input' }
+                if ($nameText -ceq 'GNU' -and $noteType -eq 1) {
+                    if ($descriptionBytes -ne 16) { throw 'Invalid GNU ABI tag' }
+                    $taskStream.Position=[long]($offset + $cursor)
+                    if ($taskReader.ReadUInt32() -ne 0) { throw 'GNU ABI tag must identify Linux' }
+                }
+                $cursor+=$alignedDescription
+            }
+        }
+    }
+    $allowedInterpreters=if ($Architecture -eq 'amd64') {
+        @('/lib64/ld-linux-x86-64.so.2','/lib/ld-musl-x86_64.so.1')
+    } else { @('/lib/ld-linux-aarch64.so.1','/lib/ld-musl-aarch64.so.1') }
+    if (!$entryMapped -or $dynamicCount -ne 1 -or $interpreters.Count -ne 1 -or
+        $interpreters[0] -cnotin $allowedInterpreters) {
+        throw 'Executable Linux GNU/musl ELF with one architecture-matched dynamic interpreter required; static and Android inputs are unsupported'
+    }
+    $binaryInterpreter=$interpreters[0]
+} finally {$taskReader.Dispose();$taskStream.Dispose()}
 $taskOutput=[IO.Path]::GetFullPath($Output)
 if (Test-Path -LiteralPath $taskOutput) {throw 'New bounded build-context directory required'}
 New-Item -ItemType Directory -Path $taskOutput|Out-Null
@@ -105,11 +195,15 @@ if ($source.format_version -ne 1 -or $source.application -cne 'SyncExtend' -or
     $source.runtime_image -notmatch '^[A-Za-z0-9][A-Za-z0-9./:_-]*@sha256:[0-9a-f]{64}$' -or
     $source.target -cnotin @('linux/amd64','linux/arm64') -or
     $source.architecture -cnotin @('amd64','arm64') -or $source.binary_build_provenance -cne 'unverified_external_input' -or
-    $source.binary_abi_validation -cne 'unverified') {
+    $source.binary_abi_validation -cne 'ELF64 structure and Linux GNU/musl interpreter; runtime compatibility unverified') {
     throw 'Docker source or pinned runtime identity is invalid.'
 }
 $expectedTarget="linux/$($source.architecture)"
 if ($source.target -cne $expectedTarget) { throw 'Docker target differs from its declared image architecture.' }
+$allowedInterpreters=if ($source.architecture -eq 'amd64') {
+    @('/lib64/ld-linux-x86-64.so.2','/lib/ld-musl-x86_64.so.1')
+} else { @('/lib/ld-linux-aarch64.so.1','/lib/ld-musl-aarch64.so.1') }
+if ($source.binary_interpreter -cnotin $allowedInterpreters) { throw 'Docker source has an unsupported Linux interpreter.' }
 $dockerfile=Get-Content -LiteralPath (Join-Path $context 'Dockerfile') -Raw
 if ($dockerfile -notmatch ('(?m)^FROM ' + [regex]::Escape($source.runtime_image) + '\r?$') -or
     $dockerfile -match '(?m)^ARG\s+RUNTIME_IMAGE') {
@@ -210,7 +304,8 @@ $imageProvenance=@{
     source_tree=$sourceProvenance.source_tree;target=$sourceProvenance.target
     architecture=$Architecture;runtime_image=$RuntimeImage;binary_sha256=$binaryDigest
     binary_build_provenance='unverified_external_input'
-    binary_abi_validation='unverified'
+    binary_abi_validation='ELF64 structure and Linux GNU/musl interpreter; runtime compatibility unverified'
+    binary_interpreter=$binaryInterpreter
     package_files=$contextInventory
 } | ConvertTo-Json -Depth 5
 [IO.File]::WriteAllText((Join-Path $taskOutput 'SOURCE.json'),$imageProvenance,[Text.UTF8Encoding]::new($false))
