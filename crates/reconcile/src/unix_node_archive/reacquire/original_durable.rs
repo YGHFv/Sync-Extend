@@ -7,6 +7,12 @@ use serde::{Deserialize, Serialize};
 
 #[path = "original_ready.rs"]
 mod ready;
+#[path = "original_prefix.rs"]
+mod prefix;
+pub use prefix::PreparedOriginalPrefixNative;
+pub(super) use prefix::verify_prefix_lineage;
+pub(super) use prefix::PendingPrefixDescription;
+pub(super) use prefix::PrefixPlanOnly;
 const PLAN_V3: &str = "sync-extend.original-native-before.v3";
 const NATIVE_V3: &str = "sync-extend.original-native-complete.v3";
 const PLAN_DOMAIN: &str = "sync-extend.original-native-before.v2";
@@ -106,6 +112,8 @@ impl VerifiedNodeStateArchive {
 impl<'a, 'n> PendingOriginalRecovery<'a, 'n> {
     pub fn resume(mut self) -> std::result::Result<super::original::ClosedOriginalUnixPage, UnixGenerationReacquireFailure<'a, 'n>> {
         let mut node = self.original.take().expect("same retained original recovery");
+        if node.original_prefix.is_some() { return node.resume_pending_prefix(&self.limits); }
+        if node.original_prefix_plan_only.is_some() { return node.prepare_received_original_prefix_native(&self.request, &self.limits)?.apply(); }
         let result = (|| -> Result<()> {
             node.check_execution()?;
             require_current_generation(node.root(true), node.record.generation, node.execution_deadline)?;
@@ -202,7 +210,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         for name in self.root(true).read_only_child_names(budget::MAX_OBJECTS)? {
             self.check_execution()?;
             if !name.starts_with("unix-original-") { continue; }
-            let role = if name.ends_with(".plan.v2") || name.ends_with(".plan.v3") { "original_native_plan" }
+            let role = if name.starts_with("unix-original-prefix-") && name.ends_with(".plan.v4") { "original_prefix_plan" }
+                else if name.starts_with("unix-original-prefix-") && name.ends_with(".ready.v4") { "original_prefix_ready" }
+                else if name.starts_with("unix-original-prefix-") && name.ends_with(".native.v4") { "original_prefix_native" }
+                else if name.starts_with("unix-original-prefix-") && name.ends_with(".intent.v4") { "original_prefix_intent" }
+                else if name.starts_with("unix-original-prefix-") && name.ends_with(".progress.v4") { "original_prefix_progress" }
+                else if name.ends_with(".plan.v2") || name.ends_with(".plan.v3") { "original_native_plan" }
                 else if name.ends_with(".native.v2") || name.ends_with(".native.v3") { "original_native_witness" }
                 else if name.ends_with(".ready.v3") { "original_native_ready" }
                 else if name.ends_with(".intent") { "original_intent" }

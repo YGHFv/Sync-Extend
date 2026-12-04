@@ -20,6 +20,19 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         request: &ContentId,
         limits: &sync_extend_core_model::limits::LocalLimits,
     ) -> std::result::Result<ClosedOriginalUnixPage, UnixGenerationReacquireFailure<'a, 'n>> {
+        let applied_vector = self.manifest.version_vector.clone();
+        let page_count = self.journal.as_mut().ok_or(ReconcileError::Invariant("original actual Journal absent"))
+            .and_then(|journal| journal.original_retained_envelope(request).map(|envelope| {
+                let page = &envelope.signed_page.page;
+                (page.operations.len(), page.operations.last().is_some_and(|signed|
+                    applied_vector.get(&page.origin_device) >= signed.operation.payload.origin_seq))
+            }).map_err(Into::into));
+        match page_count {
+            Ok((count, true)) if count > 1 => return self.close_materialized_original_page(request),
+            Ok((count, false)) if count > 1 => return self.prepare_received_original_prefix_native(request, limits)?.apply(),
+            Ok(_) => {},
+            Err(error) => return Err(UnixGenerationReacquireFailure { error, original: Some(self), original_close: None }),
+        }
         let result = (|| -> Result<_> {
             limits.validate()?;
             self.verify()?;
@@ -155,7 +168,35 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         Ok(ClosedOriginalUnixPage { receipt, closed })
     }
 
-    fn require_original_approvals(&mut self, envelope: &OriginalPageEnvelope) -> Result<()> {
+    fn close_materialized_original_page(mut self, request: &ContentId)
+        -> std::result::Result<ClosedOriginalUnixPage, UnixGenerationReacquireFailure<'a, 'n>> {
+        let checked = (|| -> Result<_> {
+            self.verify()?;
+            let envelope = self.journal.as_mut().unwrap().original_retained_envelope(request)?;
+            self.require_original_approvals(&envelope)?;
+            let manifest = self.journal.as_mut().unwrap().observe_received_original_materialized(&envelope)?;
+            if manifest != self.manifest { return Err(ReconcileError::Unstable); }
+            self.observe_forwarded_native()?;
+            self.require_original_approvals(&envelope)?;
+            let identity = self.transport_identity()?;
+            let page = &envelope.signed_page.page;
+            let receipt = SignedOriginalPageAppliedReceipt::sign(&identity, OriginalPageAppliedReceipt {
+                protocol_version: PROTOCOL_VERSION, space_id: page.space_id.clone(), device_id: page.receiver_device.clone(),
+                origin_device: page.origin_device.clone(), channel_binding: page.channel_binding.clone(), request_id: request.clone(),
+                last_offered_sequence: page.operations.last().ok_or(ReconcileError::Invariant("original complete materialized page"))?.operation.payload.origin_seq,
+                applied_snapshot: manifest.root()?, applied_vector: manifest.version_vector,
+            }).map_err(|_| ReconcileError::Invariant("original complete page idempotent Applied signing"))?;
+            receipt.verify(identity.peer_identity(), page).map_err(|_| ReconcileError::Invariant("original complete page idempotent Applied domain"))?;
+            self.observe_forwarded_native()?; self.require_original_approvals(&envelope)?;
+            Ok(receipt)
+        })();
+        let receipt = match checked { Ok(receipt) => receipt,
+            Err(error) => return Err(UnixGenerationReacquireFailure { error, original: Some(self), original_close: None }) };
+        let closed = self.close_next_generation()?;
+        Ok(ClosedOriginalUnixPage { receipt, closed })
+    }
+
+    pub(super) fn require_original_approvals(&mut self, envelope: &OriginalPageEnvelope) -> Result<()> {
         self.verify()?;
         let device = self.journal.as_mut().expect("actual original Journal").original_metadata_device()?;
         self.require_held_original_approvals(envelope, &device)

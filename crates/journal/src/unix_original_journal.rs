@@ -18,8 +18,16 @@ mod local_commit;
 mod metadata;
 mod forwarded;
 mod original;
+trait OriginalRecoveryFrontier {
+    fn local_turn(&self) -> u32;
+    fn verify_opened_frontier(&self, original: &OriginalUnixRestoredJournal<'_>, before: &sync_extend_core_model::ContentId,
+        root: &sync_extend_core_model::SnapshotId, actual: &sync_extend_core_model::ContentId,
+        manifest: &sync_extend_core_model::Manifest) -> Result<()>;
+    fn verify_opened_original(&self, original: &mut OriginalUnixRestoredJournal<'_>) -> Result<()>;
+}
 pub use original::{PreparedOriginalUnixMaterialization, OriginalUnixMaterializationRecovery,
-    PendingOriginalUnixMaterializationJournal, OriginalUnixRecoveryIntent};
+    PendingOriginalUnixMaterializationJournal, OriginalUnixRecoveryIntent,
+    OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, PreparedOriginalUnixPrefixStep, PendingOriginalUnixPrefixJournal};
 mod forwarded_plan;
 mod ordered;
 pub use metadata::{PreparedOriginalUnixMetadataReceive, OriginalUnixCommittedReceive};
@@ -466,7 +474,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
         execution_deadline: Option<Instant>,
-        retirement: Option<(&crate::UnixRetirementRequest, &sync_extend_core_model::ContentId)>, materialization: Option<&OriginalUnixMaterializationRecovery>,
+        retirement: Option<(&crate::UnixRetirementRequest, &sync_extend_core_model::ContentId)>, materialization: Option<&dyn OriginalRecoveryFrontier>,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
         let mut original = Self {
             journal: None,

@@ -36,6 +36,32 @@ pub struct OriginalNativeInputSummary {
 }
 
 impl PreparedOriginalNativePage {
+    #[cfg(target_os = "linux")]
+    pub(crate) fn require_supported_mutating_shape(&self) -> Result<()> {
+        let operations = &self.envelope.signed_page.page.operations;
+        if operations.len() == 1 { return Ok(()); }
+        if !(2..=128).contains(&operations.len()) {
+            return Err(ReconcileError::Invariant("original prefix complete operation bound"));
+        }
+        let mut ids = std::collections::BTreeSet::new();
+        let mut paths = std::collections::BTreeSet::new();
+        for signed in operations {
+            let Change::Put { entry } = &signed.operation.payload.change else {
+                return Err(ReconcileError::Invariant("original multiop requires complete distinct file Put page"));
+            };
+            if entry.kind != EntryKind::File || entry.content.as_ref().is_none_or(|c| c.length == 0)
+                || !ids.insert(entry.entry_id.clone()) || !paths.insert(entry.path.clone())
+                || entry.path.parent().is_some_and(|parent| !self.baseline.entries.values().any(|old|
+                    old.kind == EntryKind::Directory && old.path == parent))
+                || self.baseline.entries.values().any(|old| old.path == entry.path && old.entry_id != entry.entry_id) {
+                return Err(ReconcileError::Invariant("original prefix nonempty files/distinct targets/existing parents required"));
+            }
+        }
+        if paths.iter().any(|p| paths.iter().any(|q| p != q && q.as_str().starts_with(&format!("{}/", p.as_str())))) {
+            return Err(ReconcileError::Invariant("original prefix target ancestry overlap"));
+        }
+        Ok(())
+    }
     pub(crate) fn envelope(&self) -> &OriginalPageEnvelope {
         &self.envelope
     }
@@ -61,11 +87,11 @@ impl PreparedOriginalNativePage {
                 page.after_sequence,
             )
             .map_err(|_| ReconcileError::Invariant("stopped original signature domain"))?;
-        if page.operations.len() != 1
-            || received_cursor < page.operations[0].operation.payload.origin_seq
+        if page.operations.is_empty() || page.operations.len() > 128
+            || received_cursor < page.operations.last().unwrap().operation.payload.origin_seq
         {
             return Err(ReconcileError::Invariant(
-                "stopped single received original input",
+                "stopped bounded complete received original input",
             ));
         }
         for signed in &page.operations {
@@ -78,14 +104,16 @@ impl PreparedOriginalNativePage {
             }
         }
         let mut target = baseline.clone();
-        project_step(&mut target, &page.operations[0].operation)?;
-        Ok(Self {
+        for signed in &page.operations { project_step(&mut target, &signed.operation)?; }
+        let prepared = Self {
             envelope,
             baseline,
             target,
             contents: BTreeMap::new(),
             received_cursor,
-        })
+        };
+        prepared.require_supported_mutating_shape()?;
+        Ok(prepared)
     }
     pub fn summary(&self) -> Result<OriginalNativeInputSummary> {
         Ok(OriginalNativeInputSummary {
@@ -498,11 +526,7 @@ impl LocalSpace {
                 ));
             }
             let page = self.prepare_original_native_page_until(request, bounds, deadline)?;
-            if page.envelope.signed_page.page.operations.len() != 1 {
-                return Err(ReconcileError::Invariant(
-                    "ordinary native stop requires one supported complete signed operation",
-                ));
-            }
+            page.require_supported_mutating_shape()?;
             Ok(page)
         })();
         let page = match prepared {

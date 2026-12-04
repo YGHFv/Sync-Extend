@@ -166,11 +166,7 @@ impl VerifiedNodeStateArchive {
             super::super::plan::check_execution(Some(deadline))?;
             bounds.validate()?;
             inspection.validate()?;
-            if page.envelope().signed_page.page.operations.len() != 1 {
-                return Err(ReconcileError::Invariant(
-                    "ordinary adoption requires one supported complete signed operation",
-                ));
-            }
+            page.require_supported_mutating_shape()?;
             if data == worktree
                 || data.starts_with(worktree)
                 || worktree.starts_with(data)

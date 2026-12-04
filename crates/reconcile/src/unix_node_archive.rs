@@ -44,3 +44,4 @@ pub use capture::{
 };
 
 pub use reacquire::ClosedOriginalUnixPage;
+pub use reacquire::PreparedOriginalPrefixNative;

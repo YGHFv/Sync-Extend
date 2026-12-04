@@ -7,6 +7,10 @@ use serde::{Deserialize, Serialize};
 use sync_extend_core_model::{Change, ContentId, EntryKind, Manifest, SnapshotId};
 use sync_extend_platform_fs::{OriginalUnixSqliteSessionBinding, SealedUnixNativeFile};
 
+#[path = "original_prefix.rs"]
+pub(super) mod prefix;
+pub use prefix::{OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, PreparedOriginalUnixPrefixStep, PendingOriginalUnixPrefixJournal};
+
 pub struct PreparedOriginalUnixMaterialization {
     binding: OriginalUnixSqliteSessionBinding,
     before: ContentId,
@@ -106,6 +110,17 @@ fn signed_native_body(encoded: &[u8], public: &[u8; 32]) -> Result<Vec<u8>> {
 /// A signed native plan and freshly acquired actual IO remain prerequisites.
 pub struct OriginalUnixMaterializationRecovery {
     plan: RecoveryPlan,
+}
+
+impl super::OriginalRecoveryFrontier for OriginalUnixMaterializationRecovery {
+    fn local_turn(&self) -> u32 { OriginalUnixMaterializationRecovery::local_turn(self) }
+    fn verify_opened_frontier(&self, original: &OriginalUnixRestoredJournal<'_>, before: &ContentId,
+        root: &SnapshotId, actual: &ContentId, manifest: &Manifest) -> Result<()> {
+        OriginalUnixMaterializationRecovery::verify_opened_frontier(self, original, before, root, actual, manifest)
+    }
+    fn verify_opened_original(&self, original: &mut OriginalUnixRestoredJournal<'_>) -> Result<()> {
+        OriginalUnixMaterializationRecovery::verify_opened_original(self, original)
+    }
 }
 
 /// Holds actual recovered IO behind the one original transition described by

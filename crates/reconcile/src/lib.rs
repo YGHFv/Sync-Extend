@@ -2333,6 +2333,8 @@ pub use unix_node_archive::{
 
 #[cfg(target_os = "linux")]
 pub use unix_node_archive::ClosedOriginalUnixPage;
+#[cfg(target_os = "linux")]
+pub use unix_node_archive::PreparedOriginalPrefixNative;
 
 #[cfg(target_os="linux")]
 pub use original_native_admission::{StoppedOrdinaryOriginalPage, OrdinaryOriginalStopFailure};
