@@ -287,6 +287,9 @@ impl VerifiedNodeStateArchive {
             original_recovery: None,
             original_pending_journal: None,
             original_resume_plan: None,
+            original_prefix: None,
+            original_prefix_journal: None,
+            original_prefix_plan_only: None,
         };
         let mut missing_sidecars = Vec::new();
         let mut resumed_intent = None;
