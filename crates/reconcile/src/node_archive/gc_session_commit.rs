@@ -3,6 +3,9 @@ use std::{io::Write, path::Path};
 use sync_extend_core_model::EntryId;
 use sync_extend_journal::{JournalBackupImage, NodeInspectionBounds, RecoveredGcCustodyPhase};
 
+#[path = "gc_session_rewind.rs"]
+mod rewind;
+
 fn invalid() -> ReconcileError {
     ReconcileError::Invariant("GC interrupted native session commit differs")
 }
@@ -417,7 +420,8 @@ impl super::super::VerifiedNodeStateArchive {
             images.push(bytes);
         }
         if !images[2].is_empty()
-            && !(checkpoint && images[1].is_empty() && images[2].get(..8)==Some(&[0;8])) {
+            && !(checkpoint && images[1].is_empty() && images[2].get(..8) == Some(&[0; 8]))
+        {
             return Err(invalid());
         }
         let domain = "recovered-gc-native-commit-handoff-v1";
@@ -453,6 +457,7 @@ impl super::super::VerifiedNodeStateArchive {
                 return Err(invalid());
             }
             let main = std::mem::take(&mut images[0]);
+            rewind::verify_checkpoint(&main, &record, &fresh)?;
             let digest = ContentId::hash(&main);
             let len = main.len();
             let audited = JournalBackupImage::from_current_node_image(
@@ -546,6 +551,11 @@ impl super::super::VerifiedNodeStateArchive {
             )?;
             live.checkpoint_recovered_session(&proof.native.session)?;
             let main = live.exact_closed_main_bytes()?;
+            rewind::verify_checkpoint(
+                &main,
+                &history_chain8_records(&chain_bytes)?,
+                &proof.native.session,
+            )?;
             let digest = ContentId::hash(&main);
             let size = main.len();
             let audited = JournalBackupImage::from_current_node_image(

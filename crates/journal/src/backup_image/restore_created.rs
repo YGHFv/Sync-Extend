@@ -134,7 +134,7 @@ impl JournalBackupImage {
     }
 }
 
-fn checkpoint(phase: &str) {
+pub(crate) fn checkpoint(phase: &str) {
     #[cfg(feature = "fault-injection")]
     if std::env::var("SYNCEXTEND_PAUSE_AT").ok().as_deref() == Some(phase) {
         eprintln!("SYNCEXTEND_CHECKPOINT:{phase}");

@@ -206,6 +206,8 @@ impl Journal {
 
 #[cfg(windows)]
 mod restore_created;
+#[cfg(all(windows, feature = "fault-injection"))]
+pub(crate) use restore_created::checkpoint as restore_checkpoint;
 #[cfg(windows)]
 pub use restore_created::CreatedJournalRestore;
 

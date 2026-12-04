@@ -477,11 +477,17 @@ impl FreshNativeWalConnection {
         let live = self.connection.as_ref().ok_or_else(|| io::Error::other("recovered SQLite connection closed"))?;
         let marker: String = live.query_row("SELECT value FROM main.local_state WHERE key='original_recovery_session'", [], |row| row.get(0)).map_err(io::Error::other)?;
         if marker != expected.as_str() {return Err(io::Error::other("recovered checkpoint session marker differs"));}
-        self.checkpoint_to_standalone()?;
+        self.checkpoint_wal()?;
+        #[cfg(feature = "fault-injection")]
+        crate::backup_image::restore_checkpoint("gc_native_truncated_before_standalone");
+        self.finish_standalone_mode()?;
         self.close_connection_retaining_native_objects()
     }
     pub fn checkpoint_to_standalone(&mut self) -> io::Result<()> {
         self.checkpoint_wal()?;
+        self.finish_standalone_mode()
+    }
+    fn finish_standalone_mode(&mut self) -> io::Result<()> {
         let mode: String = self
             .connection
             .as_ref()
