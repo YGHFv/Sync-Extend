@@ -6,6 +6,7 @@ param(
     [string]$Worktree,
     [ValidateRange(1024, 65535)][int]$ManagementPort = 17423,
     [switch]$EnableReadOnlyWebdav,
+    [ValidateNotNullOrEmpty()][string]$WebdavSubtree,
     [ValidateRange(1024, 65535)][int]$WebdavPort = 17842,
     [string]$StorageConfig,
     [string]$AttemptPolicy,
@@ -14,6 +15,11 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-common.ps1')
+$scopeOptions = @{}
+if ($PSBoundParameters.ContainsKey('WebdavSubtree')) {
+    if (!$EnableReadOnlyWebdav -or $ProtectedDeployment) { throw '-WebdavSubtree requires a new local -EnableReadOnlyWebdav profile.' }
+    $scopeOptions.WebdavSubtree = $WebdavSubtree
+}
 if ($ProtectedDeployment) {
     if ($Snapshot) { throw '-ProtectedDeployment opens the interactive deployment control window.' }
     & (Join-Path $PSScriptRoot 'client.ps1') -Binary (Join-Path $PSScriptRoot 'syncd.exe') -ProtectedDeployment
@@ -40,7 +46,7 @@ if (!$existingProfile) {
     }
     $null = & (Join-Path $PSScriptRoot 'configure-client.ps1') -Worktree $Worktree `
         -ProfileDirectory $profilePath -Binary $binaryPath -ManagementPort $ManagementPort `
-        -EnableReadOnlyWebdav:$EnableReadOnlyWebdav -WebdavPort $WebdavPort
+        -EnableReadOnlyWebdav:$EnableReadOnlyWebdav -WebdavPort $WebdavPort @scopeOptions
 }
 if (!(Test-Path -LiteralPath (Join-Path $InstallRoot 'state.json') -PathType Leaf)) {
     $null = & $manage start -InstallRoot $InstallRoot -Deployment $deploymentPath

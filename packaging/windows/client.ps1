@@ -782,12 +782,20 @@ if ($Managed) {
     $gatewayButton = Add-ClientButton '开启只读 WebDAV' {
         if ($script:busy -or !$script:current) { return }
         $enable = !$script:gatewayEnabled
+        $scopeOptions = @{}
         $question = if (!$enable) {
             '关闭 WebDAV 并短暂重启本机服务？目录扫描随后恢复。'
         } elseif ($script:gatewayPath) {
             '开启已有 WebDAV 导出并短暂重启本机服务？现有账号与导出权限继续生效。'
         } else {
-            '为当前工作树开启有认证的只读 WebDAV，并短暂重启本机服务？'
+            $scope = [Microsoft.VisualBasic.Interaction]::InputBox('输入工作树内的相对路径（例如 项目/资料），或输入 . 导出整个工作树。', 'WebDAV 只读导出范围')
+            if (!$scope) { return }
+            if ($scope -ceq '.') {
+                '为整个工作树开启只读 WebDAV，并短暂重启本机服务？'
+            } else {
+                $scopeOptions.WebdavSubtree = $scope
+                "只读导出 $scope，并短暂重启本机服务？"
+            }
         }
         $choice = [Windows.Forms.MessageBox]::Show($form, $question, 'SyncExtend', 'YesNo', 'Question')
         if ($choice -ne 'Yes') { return }
@@ -799,7 +807,7 @@ if ($Managed) {
         try {
             $action = if ($enable) { 'webdav-enable' } else { 'webdav-disable' }
             $null = & (Join-Path $PSScriptRoot 'manage-user.ps1') $action -InstallRoot $InstallRoot -Deployment $deploymentPath `
-                -WebdavPort $WebdavPort -OwnerGeneration $script:current.owner_generation
+                -WebdavPort $WebdavPort -OwnerGeneration $script:current.owner_generation @scopeOptions
         } catch { $failure = $_.Exception.Message }
         Update-Client
         if ($failure) { $summary.Text = $failure }

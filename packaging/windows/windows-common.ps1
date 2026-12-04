@@ -345,7 +345,8 @@ function Write-SyncExtendBytes {
 }
 
 function New-SyncExtendReadOnlyGateway {
-    param([string]$Profile, [string]$DataDirectory, [string]$SpaceId, [int]$Port, [string]$Image)
+    param([string]$Profile, [string]$DataDirectory, [string]$SpaceId, [int]$Port, [string]$Image,
+        [ValidateNotNullOrEmpty()][string]$WebdavSubtree)
 
     if ($SpaceId -cnotmatch '\A[0-9a-f]{32}\z' -or $Port -lt 1024 -or $Port -gt 65535) {
         throw 'A valid local space and WebDAV port are required.'
@@ -362,7 +363,7 @@ function New-SyncExtendReadOnlyGateway {
             address = "127.0.0.1:$Port"; request_timeout_secs = 20
             max_header_bytes = 8192; max_requests = 1000000
             exports = @(@{
-                name = 'files'; space_id = $SpaceId; subtree = $null
+                name = 'files'; space_id = $SpaceId; subtree = $(if ($WebdavSubtree) { $WebdavSubtree })
                 writable = $false; max_upload_bytes = 1; allow_native_windows_writes = $false
             })
             accounts = @(@{ username = 'local'; exports = @('files'); writable_exports = @() })

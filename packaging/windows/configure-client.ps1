@@ -7,10 +7,17 @@ param(
     [ValidateRange(1024, 65535)][int]$ManagementPort = 17423,
     [ValidateRange(1, 86400)][int]$ScanIntervalSeconds = 30,
     [switch]$EnableReadOnlyWebdav,
+    [ValidateNotNullOrEmpty()][string]$WebdavSubtree,
     [ValidateRange(1024, 65535)][int]$WebdavPort = 17842
 )
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-common.ps1')
+
+$scopeOptions = @{}
+if ($PSBoundParameters.ContainsKey('WebdavSubtree')) {
+    if (!$EnableReadOnlyWebdav) { throw '-WebdavSubtree requires -EnableReadOnlyWebdav.' }
+    $scopeOptions.WebdavSubtree = $WebdavSubtree
+}
 
 $root = Resolve-SyncExtendPath $Worktree -Directory
 $profilePath = Resolve-SyncExtendPath $ProfileDirectory
@@ -42,7 +49,7 @@ $initialized = Invoke-SyncExtendJson $binaryPath @('init', '--data-dir', $stateP
 $role = @{ kind = 'local_polling'; data_dir = $statePath; scan_interval_secs = $ScanIntervalSeconds }
 $gatewayPath = $null
 if ($EnableReadOnlyWebdav) {
-    $gatewayPath = New-SyncExtendReadOnlyGateway $profilePath $statePath $initialized.space_id $WebdavPort $binaryPath
+    $gatewayPath = New-SyncExtendReadOnlyGateway $profilePath $statePath $initialized.space_id $WebdavPort $binaryPath @scopeOptions
     $role = @{ kind = 'webdav_client'; gateway_config = $gatewayPath; scan_interval_secs = $ScanIntervalSeconds }
 }
 Write-SyncExtendJson $deploymentPath @{

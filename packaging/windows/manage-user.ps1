@@ -8,6 +8,7 @@ param(
     [string]$Package = (Join-Path $PSScriptRoot 'package.json'),
     [string]$Deployment = (Join-Path $env:LOCALAPPDATA 'SyncExtend\client\deployment.json'),
     [ValidateRange(1024, 65535)][int]$WebdavPort = 17842,
+    [ValidateNotNullOrEmpty()][string]$WebdavSubtree,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$OwnerGeneration,
     [string]$RestoreRequestHex,
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$RestorePreviewDigest,
@@ -20,6 +21,12 @@ param(
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'windows-common.ps1')
 . (Join-Path $PSScriptRoot 'client-view.ps1')
+
+$scopeOptions = @{}
+if ($PSBoundParameters.ContainsKey('WebdavSubtree')) {
+    if ($Action -ne 'webdav-enable') { throw '-WebdavSubtree applies to webdav-enable only.' }
+    $scopeOptions.WebdavSubtree = $WebdavSubtree
+}
 
 $root = Resolve-SyncExtendPath $InstallRoot
 $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
@@ -406,6 +413,7 @@ function Set-InstalledGateway($Record, [bool]$Enable, [int]$Port) {
     }
     $gateway = Get-GatewayBinding $image $deploymentPath $profile
     if ($Enable -and $gateway -and $gateway.enabled) { throw 'WebDAV is already enabled in this profile.' }
+    if ($gateway -and $scopeOptions.Count) { throw 'This gateway already has a configured export scope.' }
     if (!$Enable -and (!$gateway -or !$gateway.enabled)) { throw 'WebDAV is already disabled in this profile.' }
     if ($Enable -and !$gateway -and $Port -eq [Net.IPEndPoint]::Parse((Read-SyncExtendJson $configuration.management).address).Port) {
         throw 'Use a different WebDAV port from local management.'
@@ -430,7 +438,7 @@ function Set-InstalledGateway($Record, [bool]$Enable, [int]$Port) {
             $directory = [IO.Path]::GetDirectoryName($deploymentPath)
             $data = Resolve-SyncExtendPath $role.data_dir -Directory
             $space = Invoke-SyncExtendJson $image @('status', '--data-dir', $data)
-            $gatewayPath = New-SyncExtendReadOnlyGateway $directory $data $space.space_id $Port $image
+            $gatewayPath = New-SyncExtendReadOnlyGateway $directory $data $space.space_id $Port $image @scopeOptions
             $restorePath = $deploymentPath
             $original = [IO.File]::ReadAllBytes($restorePath)
             $profile.role = @{ kind = 'webdav_client'; gateway_config = $gatewayPath;
