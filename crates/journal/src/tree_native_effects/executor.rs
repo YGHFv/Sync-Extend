@@ -608,10 +608,9 @@ impl Journal {
         })
     }
 
-    /// Reopen exact observed lineage without retrying any native effect. A
-    /// pending attempt can be observed only when an exact original-identity
-    /// rename has already reached its intended slot, or CompleteStep verifies
-    /// the unchanged scope; ambiguous and incomplete effects remain refused.
+    /// Reopen exact observed lineage without retrying any native effect.
+    /// Observe completed renames, fully populated nonempty original files, or
+    /// a CompleteStep with unchanged scope under held native identities.
     pub fn reopen_tree_native_execution(
         &self,
         space: &SpaceId,
@@ -641,6 +640,7 @@ impl Journal {
             CompleteStep,
             MoveOriginal,
             PublishEntry,
+            MaterializeEntry,
         }
         let mut pending_observation_recovery = None;
         if progress.layout.awaiting_observation() {
@@ -667,6 +667,9 @@ impl Journal {
                     I::CompleteStep { .. } => PendingObservationRecovery::CompleteStep,
                     I::MoveOriginal { .. } => PendingObservationRecovery::MoveOriginal,
                     I::PublishEntry { .. } => PendingObservationRecovery::PublishEntry,
+                    I::MaterializeEntry { content, .. } if content.length != 0 => {
+                        PendingObservationRecovery::MaterializeEntry
+                    }
                     _ => {
                         return Err(invalid(
                             "tree recovery attempted effect is not an exact observable outcome",
@@ -901,6 +904,7 @@ impl Journal {
             Ok(())
         };
         let mut recovered_observation = None;
+        let mut materialized_step = None;
         if let Some(recovery) = pending_observation_recovery {
             let pending = progress
                 .records
@@ -910,6 +914,33 @@ impl Journal {
                 return Err(invalid("tree recovery pending action is not intended"));
             };
             match (recovery, intent.as_ref()) {
+                (
+                    PendingObservationRecovery::MaterializeEntry,
+                    I::MaterializeEntry {
+                        component, creator, owner_directory, content, step_index, ..
+                    },
+                ) => {
+                    let (name, kind, identity, sealed) = staged.as_mut().ok_or(invalid(
+                        "tree recovery materialization creator missing",
+                    ))?;
+                    if name != component
+                        || *kind != EntryKind::File
+                        || identity != creator
+                        || sealed.is_some()
+                        || native(execution.directory_key) != *owner_directory
+                    {
+                        return Err(invalid(
+                            "tree recovery materialization original binding differs",
+                        ));
+                    }
+                    *sealed = Some(content.clone());
+                    materialized_step = Some(*step_index);
+                    recovered_observation = Some(O::Materialized {
+                        identity: creator.clone(),
+                        content_hash: content.content_id.clone(),
+                        length: content.length,
+                    });
+                }
                 (
                     PendingObservationRecovery::MoveOriginal,
                     I::MoveOriginal {
@@ -1037,11 +1068,19 @@ impl Journal {
                 let content = content.as_ref().ok_or(invalid(
                     "tree recovery unsealed staged file cannot resume writer",
                 ))?;
-                let file = LockedFile::open(&path)?;
+                let file = if materialized_step.is_some() {
+                    LockedFile::open_for_verified_flush(&path)?
+                } else {
+                    LockedFile::open(&path)?
+                };
                 if file.key()? != expected || !file.matches_path(&path)? {
                     return Err(invalid("tree recovery original staged file fullID changed"));
                 }
                 verify_content(file.reader(), content)?;
+                if let Some(step) = materialized_step {
+                    verify_step_metadata(step, file.reader())?;
+                    file.reader().sync_all()?;
+                }
                 ResumedCreator::File(file, expected, content.clone())
             } else {
                 // A Created observation retains identity, not the original
@@ -1124,6 +1163,11 @@ impl Journal {
                 (PendingObservationRecovery::MoveOriginal, I::MoveOriginal { .. }) => {
                     recovered_observation.ok_or(invalid(
                         "tree move recovery lacks exact post-state observation",
+                    ))?
+                }
+                (PendingObservationRecovery::MaterializeEntry, I::MaterializeEntry { .. }) => {
+                    recovered_observation.ok_or(invalid(
+                        "tree materialization lacks an exact original observation",
                     ))?
                 }
                 (PendingObservationRecovery::PublishEntry, I::PublishEntry { .. }) => {

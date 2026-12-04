@@ -8,7 +8,7 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::{GENERIC_READ, HANDLE},
+    Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE},
     Storage::FileSystem::{
         FileCaseSensitiveInfo, FileDispositionInfo, FileDispositionInfoEx, FileIdInfo,
         FileRenameInfo, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
@@ -593,8 +593,18 @@ impl GuardedReadFile {
 
 impl LockedFile {
     pub fn open(path: &Path) -> io::Result<Self> {
+        Self::open_with_access(path, GENERIC_READ | DELETE)
+    }
+
+    /// Acquire the same mutation-excluding lock with the access Windows requires
+    /// for FlushFileBuffers after observing an interrupted materialization.
+    pub fn open_for_verified_flush(path: &Path) -> io::Result<Self> {
+        Self::open_with_access(path, GENERIC_READ | GENERIC_WRITE | DELETE)
+    }
+
+    fn open_with_access(path: &Path, access: u32) -> io::Result<Self> {
         let file = OpenOptions::new()
-            .access_mode(GENERIC_READ | DELETE)
+            .access_mode(access)
             .share_mode(FILE_SHARE_READ)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
             .open(path)?;
