@@ -187,11 +187,29 @@ enum OriginalAuditRead<'a> {
         source: &'a sync_extend_core_model::ContentId,
         image: &'a sync_extend_core_model::ContentId,
     },
+    FinalOriginalPrefixDevice {
+        envelope: &'a crate::OriginalPageEnvelope,
+        manifest: &'a sync_extend_core_model::Manifest,
+        count: usize,
+    },
 }
 
 struct OriginalAuditedState {
     rows: Vec<JournalStoredRow>,
     current: Option<sync_extend_core_model::Manifest>,
+    device: Option<sync_extend_core_model::DeviceId>,
+}
+
+fn read_original_metadata_device(
+    connection: &rusqlite::Connection,
+    space: &SpaceId,
+) -> Result<sync_extend_core_model::DeviceId> {
+    let view = JournalReadView { connection, dav_read_charge_cache: None };
+    if view.state("space_id")?.as_deref() != Some(space.as_str()) {
+        return Err(JournalError::Invariant("original Unix metadata exact space"));
+    }
+    view.state("device_id")?.ok_or(JournalError::Invariant("original Unix metadata device absent"))?
+        .parse().map_err(Into::into)
 }
 
 fn require_original_rows(actual: &[JournalStoredRow], expected: &[JournalStoredRow]) -> Result<()> {
@@ -821,6 +839,9 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                     if verify_expected {
                         require_original_rows(&rows, &self.expected)?;
                     }
+                    let mut device = None;
+                    let complete_exit = matches!(&read, OriginalAuditRead::ArchiveSource { .. }
+                        | OriginalAuditRead::FinalOriginalPrefixDevice { .. });
                     let current = match read {
                         OriginalAuditRead::Rows => None,
                         OriginalAuditRead::Current => view.current(&self.space)?,
@@ -833,25 +854,28 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                                     "reacquired Unix inert original archive source differs",
                                 ));
                             }
-                            // Repeat the original complete exit read, including
-                            // physical IO gates and every typed row/capacity/
-                            // expected-value comparison. Only source decoding
-                            // shares this same actual held read transaction.
-                            io.verify()?;
-                            io.verify_connection_opened()?;
-                            if crate::backup_image::validate(connection)? != crate::SCHEMA_VERSION {
-                                return Err(JournalError::Invariant(
-                                    "original Unix Journal actual catalog version differs",
-                                ));
-                            }
-                            let exit_rows = view.audit_original_provenance_capacity(
-                                &self.space, self.bounds.max_entries, self.bounds.capacity,
-                            )?.rows;
-                            require_original_rows(&exit_rows, &self.expected)?;
                             None
                         }
+                        OriginalAuditRead::FinalOriginalPrefixDevice { envelope, manifest, count } => {
+                            original::prefix::observe_prefix(connection, envelope, manifest, count)?;
+                            device = Some(read_original_metadata_device(connection, &self.space)?);
+                            Some(manifest.clone())
+                        }
                     };
-                    Ok(OriginalAuditedState { rows, current })
+                    if complete_exit {
+                        io.verify()?;
+                        io.verify_connection_opened()?;
+                        if crate::backup_image::validate(connection)? != crate::SCHEMA_VERSION {
+                            return Err(JournalError::Invariant(
+                                "original Unix Journal actual catalog version differs",
+                            ));
+                        }
+                        let exit_rows = view.audit_original_provenance_capacity(
+                            &self.space, self.bounds.max_entries, self.bounds.capacity,
+                        )?.rows;
+                        require_original_rows(&exit_rows, &self.expected)?;
+                    }
+                    Ok(OriginalAuditedState { rows, current, device })
                     })();
                     (actual, source_phase.finish())
                     }

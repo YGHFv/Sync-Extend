@@ -562,11 +562,11 @@ impl<'a, 'n> PreparedOriginalPrefixNative<'a, 'n> {
                 // scan/write cannot enter during a partially materialized page.
                 node.check_execution()?;
             }
-            let manifest = node.journal.as_mut().unwrap().observe_received_original_prefix(&self.prefix, sql.operations())?;
+            let (manifest, device) = node.journal.as_mut().unwrap()
+                .observe_received_original_final_prefix_device(&self.prefix)?;
             node.manifest = manifest.clone();
             node.observe_forwarded_native()?;
             let envelope = sql.envelope();
-            let device = node.journal.as_mut().unwrap().original_metadata_device()?;
             node.require_held_original_approvals(envelope, &device)?;
             let identity = node.held_transport_identity(&device)?;
             let page = &envelope.signed_page.page;

@@ -215,14 +215,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             &mut self.journal.as_mut().expect("verified original Journal").connection,
             self.bounds,
         )?;
-        let identity = (|| {
-            let view = JournalReadView { connection: &call.connection, dav_read_charge_cache: None };
-            if view.state("space_id")?.as_deref() != Some(self.space.as_str()) {
-                return Err(JournalError::Invariant("original Unix metadata exact space"));
-            }
-            view.state("device_id")?.ok_or(JournalError::Invariant("original Unix metadata device absent"))?
-                .parse().map_err(Into::into)
-        })();
+        let identity = read_original_metadata_device(&call.connection, &self.space);
         let device = call.finish(identity)?;
         self.verify()?;
         Ok(device)

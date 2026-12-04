@@ -187,7 +187,7 @@ fn validate_shape(envelope: &OriginalPageEnvelope, baseline: &Manifest,
     Ok(manifests)
 }
 
-pub(super) fn observe_prefix(connection: &rusqlite::Connection, envelope: &OriginalPageEnvelope,
+pub(in crate::unix_original_journal) fn observe_prefix(connection: &rusqlite::Connection, envelope: &OriginalPageEnvelope,
     manifest: &Manifest, count: usize) -> Result<()> {
     let page = &envelope.signed_page.page;
     if count > page.operations.len() || page.operations.len() < 2 {
@@ -448,6 +448,41 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         call.finish(result)?;
         self.verify()?;
         Ok(manifest)
+    }
+
+    /// Final complete prefix and local device observed in one readonly phase.
+    /// The returned values confer no native, creator, mutation, approval, or close authority.
+    pub fn observe_received_original_final_prefix_device(&mut self, prepared: &PreparedOriginalUnixPrefix)
+        -> Result<(Manifest, sync_extend_core_model::DeviceId)> {
+        let _execution_scope = self.execution_scope();
+        self.check_execution()?;
+        if self.poisoned {
+            return Err(JournalError::Invariant("original Unix Journal failed mutation retained"));
+        }
+        self.poisoned = true;
+        let result = (|| -> Result<(Manifest, sync_extend_core_model::DeviceId)> {
+            let io = self.io.as_ref().ok_or(JournalError::Invariant("original Unix Journal IO closed"))?;
+            io.verify()?;
+            let loan = io.session_loan()?;
+            loan.verify_binding(&prepared.binding)?;
+            let keys = loan.observed_keys()?.map(|key| (key.device, key.inode, key.uid));
+            let count = prepared.described.envelope.signed_page.page.operations.len();
+            if keys != prepared.described.keys
+                || self.next_local_turn != prepared.described.first_turn + count as u32
+                || local_commit::rows_digest(&self.expected) != prepared.described.rows[count] {
+                return Err(JournalError::Invariant("original final prefix complete SQL/turn/keys differs"));
+            }
+            let manifest = &prepared.described.manifests[count];
+            let observed = self.audit_state(OriginalAuditRead::FinalOriginalPrefixDevice {
+                envelope: &prepared.described.envelope, manifest, count,
+            }, true)?;
+            let current = observed.current.ok_or(JournalError::Invariant("original final prefix manifest absent"))?;
+            let device = observed.device.ok_or(JournalError::Invariant("original final prefix device absent"))?;
+            self.check_execution()?;
+            Ok((current, device))
+        })();
+        if result.is_ok() { self.poisoned = false; }
+        result
     }
 }
 
