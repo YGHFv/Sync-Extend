@@ -190,6 +190,23 @@ pub(in super::super) fn verify_terminal(
     }
 }
 
+pub(in super::super) fn confirm_disposition(
+    read: &ReacquiredClosedNodeLockedReadScope,
+    original: sync_extend_platform_fs::FileKey,
+) -> Result<()> {
+    let tmp_path = read.read.data.join("cas/tmp");
+    let tmp = read
+        .read
+        .directories
+        .iter()
+        .find(|d| d.path == tmp_path)
+        .ok_or(ReconcileError::Invariant(
+            "GC held original tmp directory missing",
+        ))?;
+    tmp.file.confirm_absent_original(original)?;
+    Ok(())
+}
+
 pub(in super::super) fn verify_inventory_transition(
     before: &[super::super::HistoryCurrentObject],
     after: &[super::super::HistoryCurrentObject],

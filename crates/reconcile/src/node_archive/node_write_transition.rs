@@ -9886,15 +9886,7 @@ impl super::VerifiedNodeStateArchive {
                     })?;
                 }
                 live_retention::custody::verify_terminal(&read, step)?;
-                let tmp = read
-                    .read
-                    .directories
-                    .iter()
-                    .find(|d| d.path == data.join("cas/tmp"))
-                    .ok_or(ReconcileError::Invariant(
-                        "GC held original tmp directory missing",
-                    ))?;
-                tmp.file.confirm_absent_original(original_key)?;
+                live_retention::custody::confirm_disposition(&read, original_key)?;
                 confirmed_disposition = Some((
                     step.execution.execution_id.clone(),
                     step.quarantine.plan_id.clone(),

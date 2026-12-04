@@ -164,6 +164,10 @@ impl Committed {
             return Err(invalid());
         }
         live_retention::custody::verify_terminal(&read, step)?;
+        if step.phase == sync_extend_journal::RecoveredGcCustodyPhase::Dispose {
+            let original = super::super::gc_epoch_retry::disposition_identity(parent, step)?;
+            live_retention::custody::confirm_disposition(&read, original)?;
+        }
         live_retention::custody::verify_inventory_transition(
             &parent.current_objects,
             &current_objects,
