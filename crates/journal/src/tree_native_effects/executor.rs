@@ -641,6 +641,7 @@ impl Journal {
             MoveOriginal,
             PublishEntry,
             MaterializeEntry,
+            DisposeEmptyDirectory,
         }
         let mut pending_observation_recovery = None;
         if progress.layout.awaiting_observation() {
@@ -667,6 +668,7 @@ impl Journal {
                     I::CompleteStep { .. } => PendingObservationRecovery::CompleteStep,
                     I::MoveOriginal { .. } => PendingObservationRecovery::MoveOriginal,
                     I::PublishEntry { .. } => PendingObservationRecovery::PublishEntry,
+                    I::DisposeEmptyDirectory { .. } => PendingObservationRecovery::DisposeEmptyDirectory,
                     I::MaterializeEntry { content, .. } if content.length != 0 => {
                         PendingObservationRecovery::MaterializeEntry
                     }
@@ -915,6 +917,17 @@ impl Journal {
             };
             match (recovery, intent.as_ref()) {
                 (
+                    PendingObservationRecovery::DisposeEmptyDirectory,
+                    I::DisposeEmptyDirectory { path, original, .. },
+                ) => {
+                    let entry = live.remove(path.as_str()).ok_or(invalid(
+                        "tree recovery disposed original directory missing",
+                    ))?;
+                    if entry.0 != EntryKind::Directory || entry.1 != *original || entry.2.is_some() {
+                        return Err(invalid("tree recovery disposed original binding differs"));
+                    }
+                }
+                (
                     PendingObservationRecovery::MaterializeEntry,
                     I::MaterializeEntry {
                         component, creator, owner_directory, content, step_index, ..
@@ -1143,6 +1156,10 @@ impl Journal {
             };
             let observation = match (recovery, intent.as_ref()) {
                 (
+                    PendingObservationRecovery::DisposeEmptyDirectory,
+                    I::DisposeEmptyDirectory { original, .. },
+                ) => O::EmptyDirectoryAbsent { original: original.clone() },
+                (
                     PendingObservationRecovery::CompleteStep,
                     I::CompleteStep {
                         original,
@@ -1192,6 +1209,11 @@ impl Journal {
                 return Err(invalid("tree recovery durable attempt differs"));
             }
             self.tree_owner_observed_in_transaction(attempt, observation, max, || {
+                if let I::DisposeEmptyDirectory { path, parent, original, .. } = intent.as_ref() {
+                    let held_parent = execution.parent(path, parent)?;
+                    absent(&execution.scope.root.join(path.as_str()))?;
+                    held_parent.confirm_absent_original(key(original)?)?;
+                }
                 execution.verify()
             })?;
         } else if progress.records.len() == 10 {
