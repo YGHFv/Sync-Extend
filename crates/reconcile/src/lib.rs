@@ -120,6 +120,7 @@ mod storage_retirement_terminal;
 #[cfg(target_os = "linux")]
 pub use storage_node::{ClosedLinuxStorageNodeLoan, LinuxStorageNodeCloseFailure, LinuxStorageNodeAcquireFailure,StorageCaptureBounds,StorageCaptureStage,StoppedStorageCapture,StorageCaptureFailure,CapturedStorageArchive,ClosedStoppedStorageCapture};
 pub use storage_node::{
+    StorageCoverageRequest, StorageCoverageOrigin, StorageCoverageReport,
     StorageNode, StorageNodeStatus, StorageReceivedPage, StorageReceivedSnapshot,
     StorageSnapshotStatus,
 };

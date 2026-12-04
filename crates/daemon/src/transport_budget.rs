@@ -125,6 +125,10 @@ fn command_data_root(command: &Command) -> Result<Option<PathBuf>> {
 
 impl Selection {
     pub(crate) fn from_cli(cli: &Cli) -> Result<Self> {
+        if matches!(cli.command, Command::StorageSnapshotCoverage { .. })
+            && (cli.transport_attempt_policy.is_some() || cli.transport_attempt_budget_dir.is_some()) {
+            return Err("local snapshot coverage has no transport policy selection".into());
+        }
         if matches!(cli.command, Command::StorageClientPullPlan { .. })
             && (cli.transport_attempt_policy.is_some() || cli.transport_attempt_budget_dir.is_some()) {
             return Err("storage pull plan selects independent per-candidate policies; global policy selection conflicts".into());

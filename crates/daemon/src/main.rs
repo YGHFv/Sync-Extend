@@ -29,6 +29,7 @@ mod restore_preview_cli;
 mod shutdown;
 mod storage;
 mod storage_pull_plan;
+mod storage_coverage;
 mod storage_retirement_cli;
 #[cfg(target_os = "linux")]
 mod storage_migration_cli;
@@ -381,6 +382,13 @@ enum Command {
     StorageStatus {
         #[arg(long)]
         config: PathBuf,
+    },
+    /// Observe exact protected snapshot content; caller time never certifies freshness.
+    StorageSnapshotCoverage {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
     },
     /// Verify a stopped Storage archive offline before preparing any destination.
     #[cfg(target_os = "linux")]
@@ -2138,6 +2146,9 @@ async fn execute(
             let config =
                 storage::load::<sync_extend_core_model::storage_node::StorageNodeConfig>(&config)?;
             print(&sync_extend_reconcile::StorageNode::open(config)?.status()?)?;
+        }
+        Command::StorageSnapshotCoverage { config, plan } => {
+            storage_coverage::run(&config, &plan)?;
         }
         Command::StorageSnapshotHandoff {
             config,

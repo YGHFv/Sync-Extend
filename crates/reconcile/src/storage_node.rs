@@ -2,6 +2,8 @@
 #[cfg(target_os = "linux")]
 mod close;
 mod management;
+mod coverage;
+pub use coverage::{StorageCoverageRequest, StorageCoverageOrigin, StorageCoverageReport};
 #[cfg(target_os="linux")]
 mod capture;
 #[cfg(target_os="linux")]
