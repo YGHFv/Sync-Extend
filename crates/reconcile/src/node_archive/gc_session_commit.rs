@@ -1,5 +1,5 @@
 use super::*;
-use std::path::Path;
+use std::{io::Write, path::Path};
 use sync_extend_core_model::EntryId;
 use sync_extend_journal::{JournalBackupImage, NodeInspectionBounds, RecoveredGcCustodyPhase};
 
@@ -138,7 +138,7 @@ fn audit_native_session_commit(
     Ok(count)
 }
 
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct InterruptedGcSessionCommit {
     predecessor: SpaceId,
     session: SpaceId,
@@ -146,6 +146,21 @@ pub struct InterruptedGcSessionCommit {
     native_digests: [ContentId; 4],
     committed_wal_frames: usize,
     predecessor_rows: ContentId,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+struct CommitHandoff {
+    archive: ContentId,
+    chain_key: String,
+    chain_digest: ContentId,
+    external_key: String,
+    generation: u32,
+    phase: RecoveredGcCustodyPhase,
+    execution: EntryId,
+    content: ContentId,
+    max_bytes: u32,
+    native: InterruptedGcSessionCommit,
 }
 
 impl super::super::VerifiedNodeStateArchive {
@@ -164,6 +179,38 @@ impl super::super::VerifiedNodeStateArchive {
         content: &ContentId,
         max_bytes: u32,
     ) -> Result<InterruptedGcSessionCommit> {
+        self.gc_session_commit_handoff(
+            work,
+            data,
+            original,
+            chain,
+            generation,
+            bounds,
+            ledger_bounds,
+            phase,
+            execution,
+            content,
+            max_bytes,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn gc_session_commit_handoff(
+        &self,
+        work: &Path,
+        data: &Path,
+        original: &Path,
+        chain: &Path,
+        generation: u32,
+        bounds: NodeInspectionBounds,
+        ledger_bounds: super::super::LedgerBounds,
+        phase: RecoveredGcCustodyPhase,
+        execution: &EntryId,
+        content: &ContentId,
+        max_bytes: u32,
+        seal: bool,
+    ) -> Result<InterruptedGcSessionCommit> {
         let external = chain.parent().ok_or_else(invalid)?;
         if original.parent() != Some(external)
             || !(1..=64).contains(&generation)
@@ -179,7 +226,8 @@ impl super::super::VerifiedNodeStateArchive {
                 .and_then(|n| n.to_str())
                 .ok_or_else(invalid)?,
         )?;
-        let record = history_chain8_records(&file.exact_bytes(1024 * 1024)?)?;
+        let chain_bytes = file.exact_bytes(1024 * 1024)?;
+        let record = history_chain8_records(&chain_bytes)?;
         if record.archive != *self.digest()
             || chain != external.join(format!("node-history-chain8-{}.frames", record.session))
             || record.worktree != work.to_string_lossy()
@@ -318,13 +366,62 @@ impl super::super::VerifiedNodeStateArchive {
             bounds,
         )?;
         let native_digests = std::array::from_fn(|index| ContentId::hash(&images[index]));
-        Ok(InterruptedGcSessionCommit {
+        let native = InterruptedGcSessionCommit {
             predecessor: record.session,
             session: fresh,
             native_keys: record.native_keys,
             native_digests,
             committed_wal_frames: count,
             predecessor_rows: record.rows,
-        })
+        };
+        if !seal {
+            return Ok(native);
+        }
+        let proof = CommitHandoff {
+            archive: self.digest().clone(),
+            chain_key: file.key()?.to_string(),
+            chain_digest: ContentId::hash(&chain_bytes),
+            external_key: held.key()?.to_string(),
+            generation,
+            phase,
+            execution: execution.clone(),
+            content: content.clone(),
+            max_bytes,
+            native,
+        };
+        let domain = "recovered-gc-native-commit-handoff-v1";
+        let name = format!(
+            "gc-native-commit-{}-{}.json",
+            proof.native.predecessor, proof.native.session
+        );
+        let published = match held.reacquire_existing_node_read_file(&name) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let signed = super::gc_epoch_retry::signed_receipt(self, domain, &proof)?;
+                if signed.len() as u64
+                    > 65536
+                        .min(ledger_bounds.max_record_bytes)
+                        .min(ledger_bounds.max_content_bytes)
+                {
+                    return Err(invalid());
+                }
+                let mut writer = held
+                    .create_new_file(&format!("gc-native-commit-draft-{}", SpaceId::random()?))?;
+                writer.writer().write_all(&signed)?;
+                writer.writer().sync_all()?;
+                writer
+                    .seal_original()?
+                    .rename_no_replace_to_parent(held, &name)?;
+                sync_extend_cas::sync_directory(external)?;
+                held.reacquire_existing_node_read_file(&name)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let existing: CommitHandoff =
+            super::gc_epoch_retry::verified_receipt(self, domain, &published.exact_bytes(65536)?)?;
+        if proof != existing {
+            return Err(invalid());
+        }
+        Ok(proof.native)
     }
 }

@@ -23,7 +23,7 @@ fn device_key(archive: &super::super::VerifiedNodeStateArchive) -> Result<Signin
     }
     Ok(key)
 }
-fn signed_receipt(
+pub(super) fn signed_receipt(
     archive: &super::super::VerifiedNodeStateArchive,
     domain: &str,
     payload: impl Serialize,
