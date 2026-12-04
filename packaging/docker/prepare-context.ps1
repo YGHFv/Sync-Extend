@@ -296,7 +296,7 @@ try {
         if ($ociStaged.Contains(',')) { throw 'OCI staging path must not contain a comma.' }
         $buildArguments=@('buildx','build')
         if ($Builder) { $buildArguments+=@('--builder',$Builder) }
-        $buildArguments+=@('--pull=false','--platform',$source.target,'--provenance=false',
+        $buildArguments+=@('--pull=false','--platform',$source.target,'--network=none','--provenance=false',
             '--output',"type=oci,dest=$ociStaged",'--file',(Join-Path $stage 'Dockerfile'),$stage)
         & docker @buildArguments
         if ($LASTEXITCODE -ne 0) { throw "Local OCI export failed with exit code $LASTEXITCODE." }
