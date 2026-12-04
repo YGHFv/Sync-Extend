@@ -88,6 +88,8 @@ fn command_data_root(command: &Command) -> Result<Option<PathBuf>> {
         | Command::ExchangeMetadata { data_dir, .. }
         | Command::ServeMetadata { data_dir, .. }
         | Command::RunMetadata { data_dir, .. }
+        | Command::ServeOriginalContent { data_dir, .. }
+        | Command::PullOriginalContent { data_dir, .. }
         | Command::StoragePush { data_dir, .. }
         | Command::StorageClientPull { data_dir, .. } => Ok(Some(data_dir.clone())),
         #[cfg(windows)]

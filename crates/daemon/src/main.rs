@@ -15,6 +15,7 @@ mod local_control;
 mod management;
 mod management_credentials;
 mod native_history_audit;
+mod original_content_cli;
 #[cfg(windows)]
 mod protected_deployment;
 #[cfg(windows)]
@@ -706,6 +707,34 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=64))]
         max_pages: u32,
+    },
+    /// Serve paired original signatures and content; never apply remote metadata.
+    ServeOriginalContent {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        peer_device: String,
+        #[arg(long)]
+        listen: std::net::SocketAddr,
+        #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
+        max_sessions: u32,
+        /// Network exchange timeout, including waiting for the paired peer.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=3600))]
+        timeout_seconds: u32,
+    },
+    /// Retain one paired original signed page and its CAS content, without applying it.
+    PullOriginalContent {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        peer_device: String,
+        #[arg(long)]
+        address: std::net::SocketAddr,
+        #[arg(long, default_value_t = 0)]
+        after_sequence: u64,
+        /// Network exchange timeout, including connection and final acknowledgement.
+        #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=3600))]
+        timeout_seconds: u32,
     },
     /// Probe Linux/Android no-replace in a fresh private directory; preserve residues.
     ProbeNoReplace {
@@ -2772,6 +2801,46 @@ async fn execute(
             max_pages,
         } => {
             print(&open(&data_dir)?.original_content_inbox(max_pages as usize)?)?;
+        }
+        Command::ServeOriginalContent {
+            data_dir,
+            peer_device,
+            listen,
+            max_sessions,
+            timeout_seconds,
+        } => {
+            let local = open(&data_dir)?;
+            original_content_cli::serve(
+                local,
+                &data_dir,
+                &peer_device,
+                listen,
+                max_sessions,
+                timeout_seconds,
+                &transport_budget,
+            )
+            .await?;
+        }
+        Command::PullOriginalContent {
+            data_dir,
+            peer_device,
+            address,
+            after_sequence,
+            timeout_seconds,
+        } => {
+            let local = open(&data_dir)?;
+            print(
+                &original_content_cli::pull(
+                    local,
+                    &data_dir,
+                    &peer_device,
+                    address,
+                    after_sequence,
+                    timeout_seconds,
+                    &transport_budget,
+                )
+                .await?,
+            )?;
         }
         #[cfg(windows)]
         Command::PullOriginal {
