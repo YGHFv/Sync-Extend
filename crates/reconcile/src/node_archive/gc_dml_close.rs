@@ -48,6 +48,8 @@ fn append_wal(
 }
 
 fn create_complete(
+    archive: &super::super::super::VerifiedNodeStateArchive,
+    cap: u64,
     dir: &LockedDirectory,
     root: &Path,
     name: &str,
@@ -59,16 +61,79 @@ fn create_complete(
     bytes.extend(super::super::super::completion_frames::terminal(
         first, last,
     )?);
-    let mut draft = dir.create_new_file(&format!("gc-sql-draft-{}", SpaceId::random()?))?;
-    draft.writer().write_all(&bytes)?;
-    draft.writer().sync_all()?;
-    let key = draft.original_creation()?.key()?;
-    draft
-        .seal_original()?
-        .rename_no_replace_to_parent(dir, name)?;
+    let tag = format!("gc-sql-publish-{name}.json");
+    let domain = "recovered-gc-sql-publication-v1";
+    let slot = match dir.reacquire_existing_node_read_file(&tag) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if root.join(name).try_exists()? {
+                return Err(invalid());
+            }
+            let draft_name = format!("gc-sql-draft-{}", SpaceId::random()?);
+            let mut draft = dir.create_new_file(&draft_name)?;
+            draft.writer().write_all(&bytes)?;
+            draft.writer().sync_all()?;
+            let proof = (
+                archive.digest(),
+                dir.key()?.to_string(),
+                name,
+                &draft_name,
+                draft.original_creation()?.key()?.to_string(),
+                ContentId::hash(&bytes),
+            );
+            let signed = super::super::gc_epoch_retry::signed_receipt(archive, domain, &proof)?;
+            if signed.len() as u64 > cap {
+                return Err(invalid());
+            }
+            let mut proof_file =
+                dir.create_new_file(&format!("gc-sql-draft-{}", SpaceId::random()?))?;
+            proof_file.writer().write_all(&signed)?;
+            proof_file.writer().sync_all()?;
+            proof_file
+                .seal_original()?
+                .rename_no_replace_to_parent(dir, &tag)?;
+            sync_extend_cas::sync_directory(root)?;
+            drop(draft);
+            dir.reacquire_existing_node_read_file(&tag)?
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let (source, external, component, draft_name, key, digest): (
+        ContentId,
+        String,
+        String,
+        String,
+        String,
+        ContentId,
+    ) = super::super::gc_epoch_retry::verified_receipt(archive, domain, &slot.exact_bytes(cap)?)?;
+    if source != *archive.digest()
+        || external != dir.key()?.to_string()
+        || component != name
+        || digest != ContentId::hash(&bytes)
+        || draft_name
+            .strip_prefix("gc-sql-draft-")
+            .is_none_or(|s| s.parse::<SpaceId>().is_err())
+    {
+        return Err(invalid());
+    }
+    match dir.reacquire_existing_node_read_file(name) {
+        Ok(file) if file.key()?.to_string() == key && file.exact_bytes(1024 * 1024)? == bytes => (),
+        Ok(_) => return Err(invalid()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let mut file = dir.reacquire_existing_node_mutation_file(&draft_name)?;
+            if file.key()?.to_string() != key
+                || file.parent_key()? != dir.key()?
+                || file.exact_bytes(1024 * 1024)? != bytes
+            {
+                return Err(invalid());
+            }
+            file.rename_no_replace_to_parent(dir, name)?;
+        }
+        Err(e) => return Err(e.into()),
+    }
     sync_extend_cas::sync_directory(root)?;
     let (item, actual) = object(dir, name, 1024 * 1024)?;
-    if actual != bytes || item.key != key.to_string() {
+    if actual != bytes || item.key != key {
         return Err(invalid());
     }
     Ok(item)
@@ -121,8 +186,8 @@ impl Committed {
             65536,
         )?;
         let (owner, _) = object(dir, &format!("node-recovered-wal-{fresh}.owner"), 65536)?;
-        super::super::gc_epoch_retry::verify_dml_epoch(archive,dir,parent,fresh,step,&epoch)?;
-        let (wal, initial) = object(
+        super::super::gc_epoch_retry::verify_dml_epoch(archive, dir, parent, fresh, step, &epoch)?;
+        let (wal, observed_wal) = object(
             dir,
             &format!("node-recovered-wal-{fresh}.frames"),
             256 * 1024,
@@ -134,7 +199,6 @@ impl Committed {
         )?;
         if owner.key != p.owner
             || wal.key != p.wal.0
-            || wal.digest != p.wal.1
             || receipt.key != p.receipt.0
             || !self.end.starts_with(&prefix)
         {
@@ -230,6 +294,7 @@ impl Committed {
             archive.space(),
             bounds,
         )?;
+        let initial = signed_wal_prefix(&observed_wal, &p.wal.1)?.to_vec();
         let records = recovered_wal_v2_prefix(&initial)?;
         let last = records.last().ok_or_else(invalid)?;
         let payload = serde_json::to_vec(last)?;
@@ -245,8 +310,16 @@ impl Committed {
         );
         let mut complete = initial.clone();
         let hash = append_wal(&mut complete, last.clone(), prev, 2, &rows, main, shm)?;
+        let close_intended = complete.clone();
+        append_wal(&mut complete, last.clone(), hash, 3, &rows, main, shm)?;
+        if !complete.starts_with(&observed_wal) {
+            return Err(invalid());
+        }
         dir.append_recovered_gc_frame(&receipt.name, &receipt.key, &prefix, &self.end)?;
-        dir.append_recovered_gc_frame(&wal.name, &wal.key, &initial, &complete)?;
+        if observed_wal.len() < close_intended.len() {
+            dir.append_recovered_gc_frame(&wal.name, &wal.key, &observed_wal, &close_intended)?;
+        }
+        crate::fault::checkpoint("gc_committed_sql_retry_close_intended");
         native.close_connection_retaining_native_objects()?;
         if ContentId::hash(&native.exact_closed_main_bytes()?) != *main
             || ContentId::hash(&native.held_shm_bytes()?) != *shm
@@ -254,10 +327,13 @@ impl Committed {
         {
             return Err(invalid());
         }
-        let close_intended = complete.clone();
-        append_wal(&mut complete, last.clone(), hash, 3, &rows, main, shm)?;
         recovered_wal_v2_records(&complete)?;
-        dir.append_recovered_gc_frame(&wal.name, &wal.key, &close_intended, &complete)?;
+        dir.append_recovered_gc_frame(
+            &wal.name,
+            &wal.key,
+            &complete[..observed_wal.len().max(close_intended.len())],
+            &complete,
+        )?;
         let (wal, actual) = object(dir, &wal.name, 256 * 1024)?;
         if actual != complete {
             return Err(invalid());
@@ -286,6 +362,8 @@ impl Committed {
         inner.phase = "closed".into();
         inner.wal2_frames = Some(wal.digest.clone());
         let inner = create_complete(
+            archive,
+            self.cap,
             dir,
             external,
             &format!("node-recovered-mutation-history-close-{fresh}.frames"),
@@ -293,6 +371,7 @@ impl Committed {
             &first,
             &serde_json::to_vec(&inner)?,
         )?;
+        crate::fault::checkpoint("gc_committed_sql_inner_published");
         let mut outer = HistoryChain8Record {
             version: 8,
             index: 0,
@@ -327,6 +406,8 @@ impl Committed {
         outer.wal2 = Some(wal);
         let name = format!("node-history-chain8-{fresh}.frames");
         create_complete(
+            archive,
+            self.cap,
             dir,
             external,
             &name,

@@ -9553,9 +9553,11 @@ impl super::VerifiedNodeStateArchive {
                 || name.starts_with("gc-close-anchor-")
                 || name.starts_with("gc-native-commit-")
                 || name.starts_with("gc-sql-intent-")
+                || name.starts_with("gc-sql-publish-")
+                || name.starts_with("gc-sql-draft-")
             {
                 let metadata = std::fs::symlink_metadata(item.path())?;
-                let maximum = if name.ends_with(".shm") || (name.starts_with("gc-publish-") && name.ends_with(".frames")) {
+                let maximum = if name.ends_with(".shm") || name.starts_with("gc-sql-draft-") || (name.starts_with("gc-publish-") && name.ends_with(".frames")) {
                     1024 * 1024
                 } else {
                     64 * 1024

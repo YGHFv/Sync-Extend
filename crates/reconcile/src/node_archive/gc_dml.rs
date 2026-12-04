@@ -19,6 +19,30 @@ fn invalid() -> ReconcileError {
     ReconcileError::Invariant("GC original custody SQL transaction differs")
 }
 
+fn signed_wal_prefix<'a>(bytes: &'a [u8], digest: &ContentId) -> Result<&'a [u8]> {
+    let header = b"SYNC-RECOVERED-WAL2\n";
+    let size = |offset: usize| -> Result<usize> {
+        Ok(u32::from_le_bytes(
+            bytes
+                .get(offset..offset + 4)
+                .ok_or_else(invalid)?
+                .try_into()
+                .map_err(|_| invalid())?,
+        ) as usize)
+    };
+    let mut offset = header.len() + 4 + size(header.len())?;
+    for _ in 0..2 {
+        offset = offset
+            .checked_add(136 + size(offset + 4)?)
+            .ok_or_else(invalid)?;
+    }
+    let prefix = bytes.get(..offset).ok_or_else(invalid)?;
+    if !bytes.starts_with(header) || ContentId::hash(prefix) != *digest {
+        return Err(invalid());
+    }
+    Ok(prefix)
+}
+
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Intent {
@@ -38,6 +62,7 @@ struct Intent {
 }
 
 pub(super) struct Committed {
+    cap: u64,
     proof: Intent,
     pub(super) parent_image: Vec<u8>,
     pub(super) observed: [ContentId; 4],
@@ -116,7 +141,8 @@ pub(super) fn inspect(
         epoch,
         receipt.clone(),
     ]);
-    if names != *unknown
+    let inner = format!("node-recovered-mutation-history-close-{fresh}.frames");
+    if !(names.is_subset(unknown) && unknown.difference(&names).all(|name| name == &inner))
         || proof.baseline.name != baseline_name
         || proof.baseline.parent != proof.external
     {
@@ -134,10 +160,7 @@ pub(super) fn inspect(
         return Err(invalid());
     }
     let stream = exact(&wal, &proof.wal.0, 256 * 1024)?;
-    if ContentId::hash(&stream) != proof.wal.1 {
-        return Err(invalid());
-    }
-    let records = recovered_wal_v2_prefix(&stream)?;
+    let records = recovered_wal_v2_prefix(signed_wal_prefix(&stream, &proof.wal.1)?)?;
     let [first, second] = records.as_slice() else {
         return Err(invalid());
     };
@@ -199,7 +222,11 @@ pub(super) fn inspect(
         return Err(invalid());
     }
     let observed: [ContentId; 4] = std::array::from_fn(|i| ContentId::hash(&images[i]));
-    if observed[3]!=second.shm {return Err(ReconcileError::Invariant("GC committed transaction original SHM differs"));}
+    if observed[3] != second.shm {
+        return Err(ReconcileError::Invariant(
+            "GC committed transaction original SHM differs",
+        ));
+    }
     let current = sync_extend_journal::JournalBackupImage::from_current_node_image(
         std::mem::take(&mut images[0]),
         observed[0].as_str(),
@@ -231,6 +258,7 @@ pub(super) fn inspect(
         return Err(invalid());
     }
     Ok(Some(Committed {
+        cap: limit,
         proof,
         parent_image,
         observed,
