@@ -302,11 +302,24 @@ if ($Platform -eq 'ksu' -and !$SkipBuild) {
     $env:AR_aarch64_linux_android = Join-Path $tools 'llvm-ar.exe'
 }
 if (!$SkipBuild) {
-    & cargo build -p sync-extend-daemon --release --locked --target $target
+    $daemonManifest = Join-Path $workspace 'crates/daemon/Cargo.toml'
+    $executables = @(& cargo build -p sync-extend-daemon --bin syncd --release --locked --target $target --message-format=json-render-diagnostics | ForEach-Object {
+        $message = $_ | ConvertFrom-Json
+        if ($message.reason -ceq 'compiler-artifact' -and $message.target.name -ceq 'syncd' -and
+            $message.target.kind -ccontains 'bin' -and $message.executable -and
+            [IO.Path]::GetFullPath($message.manifest_path) -eq [IO.Path]::GetFullPath($daemonManifest)) {
+            $message.executable
+        }
+    })
     if ($LASTEXITCODE -ne 0) { throw 'Release cross-build failed' }
-}
-$binary = if ($BinaryPath) { (Resolve-Path -LiteralPath $BinaryPath).Path } else {
-    Join-Path $workspace "target/$target/release/$binaryName"
+    if ($executables.Count -ne 1 -or ![IO.Path]::IsPathFullyQualified($executables[0])) {
+        throw 'Cargo did not identify exactly one built syncd executable.'
+    }
+    $binary = $executables[0]
+} elseif ($BinaryPath) {
+    $binary = (Resolve-Path -LiteralPath $BinaryPath).Path
+} else {
+    $binary = Join-Path $workspace "target/$target/release/$binaryName"
 }
 if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Local release binary missing' }
 $binaryItem = Get-Item -LiteralPath $binary -Force
