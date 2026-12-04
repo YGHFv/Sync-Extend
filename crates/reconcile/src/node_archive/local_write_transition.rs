@@ -1159,14 +1159,11 @@ impl OriginalNodeWriteSession<'_> {
             .ok_or(ReconcileError::Invariant(
                 "ordinary CREATE current file source absent",
             ))?;
-        let content = source
-            .content
-            .as_ref()
-            .ok_or(ReconcileError::Invariant(
-                "ordinary CREATE source content absent",
-            ))?
-            .clone();
-        self.create_original_file_from_manifest(path, &content, timestamp)
+        let content = source.content.as_ref().ok_or(ReconcileError::Invariant(
+            "ordinary CREATE source content absent",
+        ))?;
+        self.require_prospective_content_scan(&previous, None, content)?;
+        self.create_original_file_from_manifest(path, content, timestamp)
     }
     fn create_original_file_from_manifest(
         &mut self,
@@ -1448,6 +1445,40 @@ impl OriginalNodeWriteSession<'_> {
         self.verify()?;
         Ok(root)
     }
+    fn require_prospective_content_scan(
+        &self,
+        previous: &sync_extend_core_model::Manifest,
+        replacing: Option<&sync_extend_core_model::Entry>,
+        content: &sync_extend_core_model::FileManifest,
+    ) -> Result<()> {
+        let exceeded =
+            || ReconcileError::ResourceLimit("new content prospective whole scan bounds");
+        let entries = previous
+            .entries
+            .len()
+            .checked_add(usize::from(replacing.is_none()));
+        if entries.is_none_or(|n| n > self.limits.max_scan_entries) {
+            return Err(exceeded());
+        }
+        let retained = previous
+            .entries
+            .values()
+            .filter(|entry| replacing.is_none_or(|old| entry.entry_id != old.entry_id))
+            .filter_map(|entry| entry.content.as_ref());
+        let mut bytes = 0u64;
+        let mut chunks = 0usize;
+        for file in retained.chain(std::iter::once(content)) {
+            if file.length > self.limits.max_file_bytes {
+                return Err(exceeded());
+            }
+            bytes = bytes.checked_add(file.length).ok_or_else(exceeded)?;
+            chunks = chunks.checked_add(file.chunks.len()).ok_or_else(exceeded)?;
+            if bytes > self.limits.max_scan_bytes || chunks > self.limits.max_scan_chunks {
+                return Err(exceeded());
+            }
+        }
+        Ok(())
+    }
     fn prepare_original_content(
         &mut self,
         path: &sync_extend_core_model::PortablePath,
@@ -1484,51 +1515,7 @@ impl OriginalNodeWriteSession<'_> {
             ));
         }
         let previous = self.original_current_manifest()?;
-        let entries = previous
-            .entries
-            .len()
-            .checked_add(usize::from(replacing.is_none()))
-            .ok_or(ReconcileError::ResourceLimit(
-                "new content prospective entry count",
-            ))?;
-        let (current_bytes, current_chunks) = previous
-            .entries
-            .values()
-            .filter_map(|entry| entry.content.as_ref())
-            .try_fold((0u64, 0usize), |(size, chunks), content| -> Result<_> {
-                Ok((
-                    size.checked_add(content.length)
-                        .ok_or(ReconcileError::ResourceLimit(
-                            "new content current byte overflow",
-                        ))?,
-                    chunks.checked_add(content.chunks.len()).ok_or(
-                        ReconcileError::ResourceLimit("new content current chunk overflow"),
-                    )?,
-                ))
-            })?;
-        let replaced = replacing.and_then(|entry| entry.content.as_ref());
-        let current_bytes = current_bytes
-            .checked_sub(replaced.map_or(0, |file| file.length))
-            .ok_or(ReconcileError::Invariant(
-                "ordinary replacement current bytes",
-            ))?;
-        let current_chunks = current_chunks
-            .checked_sub(replaced.map_or(0, |file| file.chunks.len()))
-            .ok_or(ReconcileError::Invariant(
-                "ordinary replacement current chunks",
-            ))?;
-        if entries > self.limits.max_scan_entries
-            || current_bytes
-                .checked_add(bytes.len() as u64)
-                .is_none_or(|size| size > self.limits.max_scan_bytes)
-            || current_chunks
-                .checked_add(plan.chunks.len())
-                .is_none_or(|chunks| chunks > self.limits.max_scan_chunks)
-        {
-            return Err(ReconcileError::ResourceLimit(
-                "new content prospective whole scan bounds",
-            ));
-        }
+        self.require_prospective_content_scan(&previous, replacing, &plan.manifest)?;
         let components: Vec<_> = path.as_str().split('/').map(str::to_owned).collect();
         if components.is_empty()
             || components.len() > 256
