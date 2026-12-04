@@ -180,6 +180,12 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 })
             }
         };
+        self.finish_generation(record, intended, first, path)
+    }
+
+    pub(super) fn finish_generation(mut self, mut record: budget::Record,
+        intended: Vec<u8>, first: Vec<u8>, path: std::path::PathBuf)
+        -> std::result::Result<ClosedReacquiredUnixGeneration, UnixGenerationReacquireFailure<'a, 'n>> {
         let data = self.data.take();
         let frame = self.frame.take();
         let mut runtime = UnixOriginalCloseAttempt::new();

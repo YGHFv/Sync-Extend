@@ -121,6 +121,13 @@ pub struct FreshUnixNativeSqliteIo<'namespace> {
     registration: Option<Registration<'namespace>>,
 }
 
+/// A stopped ordinary sidecar retains its actual acquisition provenance.
+/// Existing members remain acquisitions; only O_EXCL results are creators.
+pub enum OrdinaryUnixSqliteSidecar<'namespace> {
+    Existing(ReacquiredUnixSqliteFile<'namespace>),
+    Created(FreshUnixNativeFile<'namespace>),
+}
+
 /// An opaque identity issued by one actual live IO owner. Descriptive keys
 /// cannot construct it, and it does not keep the IO or namespace alive.
 pub struct OriginalUnixSqliteSessionBinding {
@@ -450,6 +457,25 @@ impl<'namespace> FreshUnixNativeSqliteIo<'namespace> {
             files.map(SqliteOriginalFile::Acquired),
             SqliteCoordination::Acquired(coordination),
             true,
+        )
+    }
+
+    /// Enter an explicitly admitted ordinary image with an existing main and
+    /// empty original sidecars. The consumer must hold its durable adoption
+    /// intent before this mutating call; all capacity/namespace/slot checks are
+    /// identical to the ordinary original VFS. SHM is sized on this same FD.
+    pub fn adopt_ordinary(
+        main: ReacquiredUnixSqliteFile<'namespace>,
+        sidecars: [OrdinaryUnixSqliteSidecar<'namespace>; 3],
+        coordination: ReacquiredUnixSqliteLock<'namespace>,
+    ) -> Result<Self, FreshUnixNativeSqliteIoFailure<'namespace>> {
+        let [wal, rollback, shm] = sidecars.map(|file| match file {
+            OrdinaryUnixSqliteSidecar::Existing(file) => SqliteOriginalFile::Acquired(file),
+            OrdinaryUnixSqliteSidecar::Created(file) => SqliteOriginalFile::Created(file),
+        });
+        Self::acquire_resources(
+            [SqliteOriginalFile::Acquired(main), wal, rollback, shm],
+            SqliteCoordination::Acquired(coordination), false,
         )
     }
 

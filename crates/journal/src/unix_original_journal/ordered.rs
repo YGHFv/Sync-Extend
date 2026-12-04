@@ -31,6 +31,7 @@ pub(super) fn operation_ranges(operations: &[Operation]) -> Result<Vec<OriginalU
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OriginalUnixTransitionInput {
+    OriginalReceivedStep { request: ContentId, index: u32, expected: SnapshotId, root: SnapshotId },
     Local {
         expected: Option<SnapshotId>,
         root: SnapshotId,
@@ -144,6 +145,9 @@ pub(super) fn verify_transition_input(connection: &rusqlite::Connection, space: 
                 Ok(operation)
             };
             match &record.input {
+                OriginalUnixTransitionInput::OriginalReceivedStep { request, index, expected, root } => {
+                    super::original::verify_transition(connection, record, intent, request, *index, expected, root)?;
+                }
                 OriginalUnixTransitionInput::Local { expected, root, operations, timestamp, retention } => {
                     type V1 = (String, SpaceId, [(u64,u64,u32);7], u32, ContentId, ContentId, u64, u64);
                     let wrapped: Option<(String, sync_extend_core_model::EntryId, ContentId, Vec<u8>)> = serde_json::from_slice(intent).ok();

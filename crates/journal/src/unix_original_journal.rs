@@ -17,6 +17,8 @@ use sync_extend_platform_fs::{
 mod local_commit;
 mod metadata;
 mod forwarded;
+mod original;
+pub use original::PreparedOriginalUnixMaterialization;
 mod forwarded_plan;
 mod ordered;
 pub use metadata::{PreparedOriginalUnixMetadataReceive, OriginalUnixCommittedReceive};
@@ -356,6 +358,16 @@ fn restricted(context: AuthContext<'_>) -> Authorization {
 }
 
 impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
+    /// Canonical complete-row frontier for an immutable ordinary admission
+    /// image. This comparison grants no native authority or live connection.
+    pub fn inspect_closed_original_rows(image: &JournalBackupImage, space: &SpaceId,
+        bounds: NodeInspectionBounds) -> Result<sync_extend_core_model::ContentId> {
+        Ok(JournalBackupImage::inspect_current_node_image_with_audit_rows(
+            image.bytes(), image.digest(), image.bytes().len(), space, bounds,
+            |_, rows, _| local_commit::rows_digest_until(rows),
+        )?.1)
+    }
+
     /// Consumes only a real platform IO owner and a complete audited source.
     /// Source mapping occurs before any creator effect, and every live stored
     /// row must remain identical to the validated immutable mapped image.
@@ -945,5 +957,68 @@ impl Drop for OriginalUnixRestoredJournal<'_> {
         if let Some(io) = self.io.take() {
             let _ = Box::leak(Box::new(io));
         }
+    }
+}
+
+/// Explicit ordinary-source prerequisite for in-place native adoption. This
+/// uses SQLite's checkpoint/mode transition on its same live connection, never
+/// changes raw header bytes, and closes that connection before returning.
+impl Journal {
+    pub fn stop_ordinary_for_unix_adoption_until(&mut self, space:&SpaceId,
+        bounds:NodeInspectionBounds, deadline:std::time::Instant)->Result<()> {
+        bounds.validate()?;
+        if self.linux_metadata_vfs.is_some() || self.original_linux_cas_coordination.is_some()
+            || !self.connection.is_autocommit() || std::time::Instant::now()>=deadline {
+            return Err(JournalError::Invariant("ordinary clean stop excludes native VFS/active transaction/deadline"));
+        }
+        self.connection.busy_timeout(std::time::Duration::ZERO)?;
+        let deadline=deadline.min(std::time::Instant::now()+bounds.max_query_time);
+        let mut remaining=bounds.max_vm_instructions;
+        self.connection.progress_handler(1000,Some(move || {
+            crate::backup_image::inspection_deadline::charge_local(&mut remaining) || std::time::Instant::now()>=deadline
+        }))?;
+        let result=(||->Result<()> {
+            let context = |phase: &'static str, error: JournalError| JournalError::Terminal {
+                first: Box::new(JournalError::Invariant(phase)), later: vec![error],
+            };
+            // Each complete audit owns a read transaction. SQLite's mode
+            // transition itself must run outside either transaction, on this
+            // same exclusively retained ordinary writer connection.
+            let audit=||->Result<_> {
+                let tx=Transaction::new_unchecked(&self.connection,TransactionBehavior::Deferred)?;
+                let audited=JournalReadView {connection:&tx,dav_read_charge_cache:None}
+                    .audit_original_provenance_capacity(space,bounds.max_entries,bounds.capacity)?;
+                tx.rollback()?;
+                Ok(audited)
+            };
+            let before=audit().map_err(|e|context("ordinary stop before audit",e))?;
+            let (busy,log,checkpointed):(i64,i64,i64)=self.connection.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)",[],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))
+                .map_err(|e|context("ordinary stop WAL checkpoint",e.into()))?;
+            if busy!=0 || log!=checkpointed || std::time::Instant::now()>=deadline { return Err(JournalError::Invariant("ordinary clean stop checkpoint refused")); }
+            let mode:String=self.connection.query_row("PRAGMA main.journal_mode=DELETE",[],|r|r.get(0))
+                .map_err(|e|context("ordinary stop rollback mode transition",e.into()))?;
+            if !mode.eq_ignore_ascii_case("delete") { return Err(JournalError::Invariant("ordinary clean stop rollback mode refused")); }
+            let after=audit().map_err(|e|context("ordinary stop after audit",e))?;
+            if !after.report.within_accounted_limits() || before.rows.iter().map(JournalStoredRow::fingerprint).ne(after.rows.iter().map(JournalStoredRow::fingerprint)) {
+                return Err(JournalError::Invariant("ordinary clean stop changed business rows"));
+            }
+            Ok(())
+        })();
+        let cleared=self.connection.progress_handler(0,None::<fn()->bool>).map_err(JournalError::from);
+        finish_journal_result(result,[cleared])?;
+        self.connection.close_original_in_place()?;
+        Ok(())
+    }
+}
+
+impl Journal {
+    /// Retry only the same ordinary connection's close, with no SQL or reopen.
+    /// Failed close retains that connection in its original owning slot.
+    pub fn close_ordinary_unix_adoption_connection(&mut self)->Result<()> {
+        if !self.connection.is_present() { return Ok(()); }
+        if self.linux_metadata_vfs.is_some() || self.original_linux_cas_coordination.is_some() {
+            return Err(JournalError::Invariant("ordinary adoption close excludes native owners"));
+        }
+        self.connection.close_original_in_place().map_err(Into::into)
     }
 }

@@ -787,6 +787,22 @@ impl UnixProtectedArtifactCreator {
         self.verify_bytes(bytes)
     }
 
+    /// Durably publish an empty file using only its actual exclusive creator.
+    /// This consumes the same single-write allowance without accepting a path
+    /// or treating a pre-existing empty file as a creation.
+    pub(crate) fn sync_empty_creation(&mut self) -> io::Result<()> {
+        self.verify_original()?;
+        if self.write_attempted || observe_fd(self.file.as_raw_fd())?.bytes != 0 {
+            return Err(refuse("fresh unattempted empty original creator required"));
+        }
+        self.write_attempted = true;
+        self.file.sync_all()?;
+        self.parent.directories.last()
+            .ok_or_else(|| refuse("deployment creator parent closed"))?
+            .file.sync_all()?;
+        self.verify_bytes(&[])
+    }
+
     fn verify_bytes(&self, expected: &[u8]) -> io::Result<()> {
         self.verify_original()?;
         let observed = observe_fd(self.file.as_raw_fd())?;

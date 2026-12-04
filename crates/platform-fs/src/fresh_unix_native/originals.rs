@@ -547,6 +547,12 @@ impl FreshUnixNativeFile<'_> {
         self.original.write_and_sync(bytes)?;
         self.verify()
     }
+    /// Sync a genuinely fresh empty original, preserving its creator custody.
+    pub fn sync_empty_creation(&mut self) -> io::Result<()> {
+        self.verify()?;
+        self.original.sync_empty_creation()?;
+        self.verify()
+    }
     pub fn close_retaining(
         self,
     ) -> Result<ClosedUnixOriginalResources, UnixOriginalResourceCloseFailure> {

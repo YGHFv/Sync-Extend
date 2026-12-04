@@ -67,6 +67,10 @@ pub(super) struct Record {
     pub(super) turns: u32,
     pub(super) archive: ContentId,
     pub(super) source: Option<ContentId>,
+    /// Exact clean ordinary image for a separately admitted in-place owner.
+    /// Existing restored generations keep their native-history source binding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) adoption_image: Option<ContentId>,
     pub(super) predecessor: Option<ContentId>,
     pub(super) space: SpaceId,
     pub(super) root: SnapshotId,
@@ -152,6 +156,7 @@ fn objects<'de, D: serde::Deserializer<'de>>(
 pub(super) fn encode(record: &Record) -> Result<Vec<u8>> {
     if let Some(pending) = &record.pending_forwarded { pending.validate(record)?; }
     if record.version != 1
+        || record.adoption_image.is_some() && record.source.is_some()
         || record.generation >= MAX_GENERATIONS
         || (record.generation == 0) != record.predecessor.is_none()
         || record.turns > MAX_TURNS

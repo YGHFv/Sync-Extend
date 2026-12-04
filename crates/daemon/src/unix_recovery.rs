@@ -25,6 +25,12 @@ const MAX_HASH: u64 = 64 * 1024 * 1024;
 
 #[derive(Subcommand)]
 pub(super) enum Action {
+    /// Checkpoint and close an ordinary WAL writer with an existing scan baseline.
+    /// Explicitly run scan first on a newly joined ordinary data directory.
+    StopOriginal {
+        #[arg(long)]
+        request: PathBuf,
+    },
     /// Check a signed forwarded page and the requested prefix before opening a writer.
     PrepareForwardedPage(forwarded::PreparePage),
     /// Inspect Storage archive framing, content digests, and section sizes offline.
@@ -370,6 +376,7 @@ fn prepare_mapping(request_path: &Path, output: Option<&Path>) -> Result<Prepare
 
 pub(super) fn run(action: &Action) -> Result<()> {
     match action {
+        Action::StopOriginal {request} => stop_original(request),
         Action::PrepareForwardedPage(request) => super::print(&request.inspect()?),
         Action::InspectStorageFrame {
             archive,
@@ -428,5 +435,42 @@ pub(super) fn run(action: &Action) -> Result<()> {
             output,
             mapped_config_digest,
         } => super::print(&install::run(request, output, mapped_config_digest)?),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StopOriginalRequest {
+    version:u32,data_dir:PathBuf,page_request_id:ContentId,maximum_content_bytes:u64,
+    maximum_operations:usize,inspection:InspectionRequest,timeout_ms:u64,
+}
+fn stop_original(path:&Path)->Result<()> {
+    normal_absolute(path)?;
+    let started=Instant::now();
+    let initial=started+Duration::from_secs(60);
+    let source=UnixProtectedArtifactSource::open_original(path,MAX_REQUEST,true)?;
+    let prepared=(||->Result<_> {
+        let bytes=source.read_bounded_until(initial)?;
+        let request:StopOriginalRequest=serde_json::from_slice(&bytes)?;
+        normal_absolute(&request.data_dir)?;
+        if request.version!=1 || !(1..=60000).contains(&request.timeout_ms) || path.starts_with(&request.data_dir) {
+            return Err("explicit bounded ordinary stop request required outside data root".into());
+        }
+        let deadline=started+Duration::from_millis(request.timeout_ms);
+        let inspection=request.inspection.bounds(remaining(deadline)?)?;
+        reread(&source,&bytes,deadline)?;
+        Ok((request,inspection,deadline))
+    })();
+    // The request's real input descriptor closes before the writer is opened.
+    let closed=source.close_retaining().map_err(|failure|failure.close_remaining().retain_and_report())?;
+    let (request,inspection,deadline)=prepared?;
+    let local=sync_extend_reconcile::LocalSpace::open(&request.data_dir)?;
+    match local.stop_for_original_native_adoption_until(&request.page_request_id,
+        sync_extend_reconcile::OriginalNativeInputBounds {maximum_operations:request.maximum_operations,maximum_content_bytes:request.maximum_content_bytes},inspection,deadline) {
+        Ok(stopped)=>super::print(&serde_json::json!({"state":"ordinary_stopped","journal_mode":"delete","received_input":stopped.page().summary()?,"input_closed_descriptors":closed.actual_closed_descriptors(),"applied":false})),
+        Err(failure)=>{
+            let error=failure.to_string();
+            match failure.close_remaining() {Ok(())=>Err(error.into()),Err(failure)=>Err(failure.into())}
+        }
     }
 }

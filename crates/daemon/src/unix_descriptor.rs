@@ -42,6 +42,16 @@ pub enum Action {
     Restore,
     /// Reacquire the exact closed generation and close its actual successor.
     Resume,
+    /// Adopt the exact clean stopped ordinary source into generation zero.
+    AdoptOriginal {
+        #[arg(long)]
+        request: ContentId,
+    },
+    /// Apply one already-received original page_request_id and close its actual owner.
+    OriginalPage {
+        #[arg(long)]
+        request: ContentId,
+    },
     /// Apply or resume one exact signed forwarded page through its prepared native owner.
     ForwardPage {
         #[arg(long)]
@@ -506,6 +516,27 @@ fn native(
                     },
                     None,
                 ))
+            }
+            Action::AdoptOriginal { request } => {
+                if descriptor.generation.is_some() || descriptor.native_history {return Err("ordinary adoption requires its exact clean archive and no prior generation/native history".into());}
+                entered_native=true;
+                let deadline=std::time::Instant::now()+Duration::from_secs(60);
+                let admitted=archive.admit_received_ordinary_unix_node_until(&namespace,&descriptor.data,&descriptor.worktree,
+                    &request,descriptor.inspection.bounds(),descriptor.restore.bounds(),deadline).map_err(resume_failure)?;
+                let closed=admitted.adopt().map_err(resume_failure)?;
+                Ok((closed.actual_closed_descriptors(),Generation {number:closed.generation(),record:closed.path().to_path_buf(),digest:closed.digest().clone()},
+                    Some(json!({"state":"adopted","page_request_id":request,"applied":false}))))
+            }
+            Action::OriginalPage { request } => {
+                let generation=descriptor.generation.as_ref().ok_or("original page requires exact closed generation")?;
+                entered_native=true;
+                let deadline=std::time::Instant::now()+Duration::from_secs(60);
+                let node=archive.reacquire_unix_generation_until(&namespace,&descriptor.data,&descriptor.worktree,
+                    generation.number,&generation.digest,descriptor.inspection.bounds(),descriptor.restore.bounds(),deadline).map_err(resume_failure)?;
+                let completed=node.apply_received_original_page(&request,limits).map_err(resume_failure)?;
+                let closed=completed.closed;
+                Ok((closed.actual_closed_descriptors(),Generation { number:closed.generation(),record:closed.path().to_path_buf(),digest:closed.digest().clone() },
+                    Some(json!({"state":"applied","page_request_id":request,"signature_domain":"original","receipt":completed.receipt}))))
             }
             Action::ForwardPage { .. } => {
                 let generation = descriptor

@@ -12,6 +12,8 @@ use sync_extend_journal::{
 };
 use sync_extend_platform_fs::*;
 mod close;
+mod adopt;
+pub use adopt::AdmittedOrdinaryUnixNode;
 mod lineage;
 mod retention;
 mod pruning;
@@ -25,6 +27,8 @@ mod file_mutation;
 mod collections;
 mod forwarded_chunks;
 mod forwarded;
+mod original;
+pub use original::ClosedOriginalUnixPage;
 mod forwarded_subtree;
 mod forwarded_request;
 pub use forwarded_request::{OriginalUnixForwardedOutcome, OriginalUnixForwardedRequest};
@@ -135,8 +139,8 @@ fn io(error: std::io::Error) -> ReconcileError { ReconcileError::Io(error) }
 fn slot(object: &budget::Object) -> Result<Slot> {
     let data = match object.role.as_str() {
         "data_directory" | "data_file" | "data_lock" | "restore_intent" | "local_intent"
-        | "generation_record" | "forwarded_intent" | "metadata_intent" | "ordered_receipt"
-        | "forwarded_subtree_plan" | "forwarded_subtree_native" => true,
+        | "generation_record" | "original_intent" | "forwarded_intent" | "metadata_intent" | "ordered_receipt"
+        | "forwarded_subtree_plan" | "forwarded_subtree_native" | "adoption_intent" | "adoption_progress" => true,
         "work_directory" | "work_file" | "work_lock" => false,
         _ => {
             return Err(ReconcileError::Invariant(
@@ -448,7 +452,10 @@ impl VerifiedNodeStateArchive {
                     "exact original data and worktree lock slots",
                 ));
             }
-            let cas = node.acquire_writable(&Slot::new(true, &["cas.lock"]), node.record.database[4].described(), 4096)?;
+            // The versioned adopted branch retains the ordinary CAS sentinel;
+            // historical protected restores continue using their creator slot.
+            let cas_name = if node.record.adoption_image.is_some() { "cas-access.lock" } else { "cas.lock" };
+            let cas = node.acquire_writable(&Slot::new(true, &[cas_name]), node.record.database[4].described(), 4096)?;
             let cas = cas.lock_exclusive().map_err(|mut failure| {
                 let error = share_native_io(&mut failure.error);
                 if let Some(file) = failure.original.take() { node.pending.push(file); }
@@ -573,6 +580,8 @@ impl VerifiedNodeStateArchive {
                     .as_mut()
                     .expect("original reacquired Journal")
                     .verify_original_archive_source(source, &image)?;
+            } else if node.record.adoption_image.is_some() {
+                node.verify_adopted_baseline(inspection)?;
             } else {
                 return Err(ReconcileError::Invariant(
                     "Unix writable generation requires complete inert archive provenance",

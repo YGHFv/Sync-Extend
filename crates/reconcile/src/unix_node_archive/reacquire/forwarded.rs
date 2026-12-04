@@ -10,6 +10,19 @@ use sync_extend_transport::{
     ForwardedPageEnvelope, OriginalPageAppliedReceipt, SignedOriginalPageAppliedReceipt,
 };
 
+enum NativeStepSource<'a> {
+    Forwarded { envelope: &'a ForwardedPageEnvelope, index: usize, origin: &'a [u8;32], forwarder: &'a [u8;32] },
+    Original { envelope: &'a sync_extend_journal::OriginalPageEnvelope, index: usize, origin: &'a [u8;32] },
+}
+enum PreparedNativeStep {
+    Forwarded(sync_extend_journal::PreparedOriginalUnixForwardedOperation),
+    Original(sync_extend_journal::PreparedOriginalUnixMaterialization),
+}
+impl PreparedNativeStep {
+    fn manifest(&self) -> &Manifest { match self { Self::Forwarded(p)=>p.manifest(),Self::Original(p)=>p.manifest() } }
+    fn durable_intent_bytes(&self) -> &[u8] { match self { Self::Forwarded(p)=>p.durable_intent_bytes(),Self::Original(p)=>p.durable_intent_bytes() } }
+}
+
 impl ReacquiredOriginalUnixNode<'_, '_> {
     /// Compatibility entry point for callers which require an absent-file Put.
     pub fn apply_forwarded_new_put(
@@ -276,7 +289,28 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 "Unix forwarded independently approved identities differ",
             ));
         }
-        let op = &page.operations[index].operation;
+        self.apply_native_file_step(&page.operations[index].operation, bytes, limits,
+            NativeStepSource::Forwarded { envelope,index,origin:&origin.public_key,forwarder:&forwarder.public_key })
+    }
+
+    pub(super) fn apply_original_file_step(&mut self,
+        envelope: &sync_extend_journal::OriginalPageEnvelope, index: usize, bytes: Option<&[u8]>,
+        limits: &sync_extend_core_model::limits::LocalLimits) -> Result<()> {
+        let page=&envelope.signed_page.page;
+        let origin=self.read_transport_peer(&page.origin_device)?;
+        if origin!=envelope.source || self.transport_identity()?.peer_identity()!=&envelope.receiver
+            || page.space_id!=*self.archive.space() || page.receiver_device!=*self.archive.device() {
+            return Err(ReconcileError::Invariant("Unix original current independently approved identities"));
+        }
+        let operation=&page.operations.get(index).ok_or(ReconcileError::Invariant("Unix original index"))?.operation;
+        self.apply_native_file_step(operation,bytes,limits,NativeStepSource::Original { envelope,index,origin:&origin.public_key })
+    }
+
+    fn apply_native_file_step(&mut self, op: &sync_extend_core_model::Operation, bytes: Option<&[u8]>,
+        limits: &sync_extend_core_model::limits::LocalLimits, source: NativeStepSource<'_>) -> Result<()> {
+        limits.validate()?;
+        self.verify()?;
+        let original_domain=matches!(&source,NativeStepSource::Original { .. });
         let mut chunks = Vec::new();
         if let Some(entry) = match &op.payload.change {
             Change::Put { entry } if entry.kind == EntryKind::File => Some(entry),
@@ -465,24 +499,20 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             ));
         }
         self.observe_forwarded_native()?;
-        let prepared = self
-            .journal
-            .as_mut()
-            .expect("same Journal")
-            .prepare_forwarded_file_step(
-                envelope,
-                &origin.public_key,
-                &forwarder.public_key,
-                limits.max_storage_entries,
-                index,
-            )?;
+        let journal=self.journal.as_mut().expect("same Journal");
+        let prepared=match source {
+            NativeStepSource::Forwarded { envelope,index,origin,forwarder } => PreparedNativeStep::Forwarded(
+                journal.prepare_forwarded_file_step(envelope,origin,forwarder,limits.max_storage_entries,index)?),
+            NativeStepSource::Original { envelope,index,origin } => PreparedNativeStep::Original(
+                journal.prepare_received_original_step(envelope,origin,index,limits.max_storage_entries)?),
+        };
         let manifest = prepared.manifest().clone();
         let intent = prepared.durable_intent_bytes().to_vec();
         let intent_slot = Slot::new(
             true,
             &[&format!(
-                "unix-forwarded-{}-{}.intent",
-                self.record.generation, self.record.turns
+                "unix-{}-{}-{}.intent",
+                if original_domain { "original" } else { "forwarded" }, self.record.generation, self.record.turns
             )],
         );
         let receipt_slot = Slot::new(
@@ -507,9 +537,10 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                     None
                 },
             };
+        let intent_role=if original_domain { "original_intent" } else { "forwarded_intent" };
         let mut extra = vec![
             object(
-                "forwarded_intent",
+                intent_role,
                 intent_slot.parts.join("/"),
                 intent.len() as u64,
                 Some(ContentId::hash(&intent)),
@@ -674,7 +705,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         let mut record = self.record.clone();
         record
             .objects
-            .push(self.describe_created(&intent_slot, "forwarded_intent", &intent)?);
+            .push(self.describe_created(&intent_slot, intent_role, &intent)?);
         let next_turn = record
             .turns
             .checked_add(1)
@@ -683,8 +714,14 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             "Unix forwarded same original Journal absent",
         ))?;
         let completed = (|| -> Result<_> {
-            let phase =
-                journal.commit_forwarded_file_operation(prepared, &self.created[&intent_slot])?;
+            let phase = match prepared {
+                PreparedNativeStep::Forwarded(prepared)=>journal.commit_forwarded_file_operation(prepared,&self.created[&intent_slot])?,
+                PreparedNativeStep::Original(prepared)=>{
+                    let committed=journal.commit_received_original_step(prepared,&self.created[&intent_slot])?;
+                    crate::fault::checkpoint("unix_original_sql_committed_before_native_receipt");
+                    committed
+                },
+            };
             let receipt = phase.receipt_bytes()?.to_vec();
             self.create(&receipt_slot, &receipt)?;
             record.objects.push(self.describe_created(

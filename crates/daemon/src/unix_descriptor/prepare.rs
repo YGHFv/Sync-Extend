@@ -17,6 +17,8 @@ struct Request {
     restore: RestoreBounds,
     max_content_hash_bytes: u64,
     native_history: bool,
+    #[serde(default)]
+    ordinary_adoption:bool,
 }
 
 pub fn run(path: &Path, output: &Path) -> Result<()> {
@@ -76,6 +78,10 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
             )?;
         // Validate every restore allocation before generating an apparently
         // usable descriptor, without obtaining a target writer or creating it.
+        let required_bytes=if request.ordinary_adoption {
+            if request.native_history {return Err("ordinary adoption cannot claim restored native history".into());}
+            archive.ordinary_unix_adoption_required_bytes(&request.data,&request.worktree,request.inspection.bounds(),request.restore.bounds())?
+        } else {
         let prepared = if request.native_history {
             archive.prepare_unix_restore_with_native_history(
                 &request.data,
@@ -93,6 +99,8 @@ pub fn run(path: &Path, output: &Path) -> Result<()> {
         };
         let required_bytes = prepared.required_bytes();
         drop(prepared);
+        required_bytes
+        };
         namespace = Some(OriginalUnixNamespace::acquire_current()?);
         let observed = namespace
             .as_ref()

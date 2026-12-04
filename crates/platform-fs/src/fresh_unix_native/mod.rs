@@ -31,6 +31,7 @@ pub use originals::{
     OriginalUnixNativeRoot, OriginalUnixWriterLock,
 };
 pub use sqlite::{
+    OrdinaryUnixSqliteSidecar,
     FreshUnixNativeSqliteIo, FreshUnixNativeSqliteIoFailure, FreshUnixSqliteOpenScope,
     OriginalUnixSqliteSessionBinding, OriginalUnixSqliteSessionLoan, OriginalUnixSqliteReadStability,
 };

@@ -117,7 +117,7 @@ pub use protected_artifact_unix::fresh_native::{
     OriginalUnixSubtreeBinding, OriginalUnixSubtreeDirectoryBinding, OriginalUnixSubtreeFailure,
     OriginalUnixSubtreeFileBinding, ReadOnlyUnixNativeFile, StreamedUnixNativeContent,
     AcquiredUnixChildDirectory, AcquiredUnixChildDirectoryFailure, FailedUnixNativeFileCreation,
-    FreshUnixNativeFile, FreshUnixNativeFileFailure, FreshUnixNativeSqliteIo,
+    FreshUnixNativeFile, FreshUnixNativeFileFailure, FreshUnixNativeSqliteIo, OrdinaryUnixSqliteSidecar,
     FreshUnixNativeSqliteIoFailure, FreshUnixSqliteOpenScope, ObservedUnixNativeFile, OriginalUnixCasDisposalMember,
     OriginalUnixCasSentinel, OriginalUnixCloseFrames, OriginalUnixCloseFramesFailure,
     OriginalUnixNamespace, OriginalUnixNamespaceCloseFailure, OriginalUnixNativeRoot,

@@ -63,6 +63,7 @@ fn acquire<'namespace>(
             | "journal.sqlite-journal"
             | "journal.sqlite-shm"
             | "cas.lock"
+            | "cas-access.lock"
             | "writer.lock"
     ) || maximum == 0
         || maximum > 256 * 1024 * 1024
@@ -255,7 +256,7 @@ impl<'namespace> ReacquiredUnixSqliteFile<'namespace> {
     {
         let checked = (|| {
             self.verify()?;
-            if !matches!(self.component.to_bytes(), b"cas.lock" | b"writer.lock")
+            if !matches!(self.component.to_bytes(), b"cas.lock" | b"cas-access.lock" | b"writer.lock")
                 || self.file.as_ref().expect("verified file").metadata()?.len() != 0
             {
                 return Err(refuse("reacquired empty coordination original required"));

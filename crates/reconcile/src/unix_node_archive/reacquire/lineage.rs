@@ -36,6 +36,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 || previous.archive != current.archive
                 || previous.space != current.space
                 || previous.source != current.source
+                || previous.adoption_image != current.adoption_image
                 || previous.namespace != current.namespace
                 || previous.data != current.data
                 || previous.worktree != current.worktree

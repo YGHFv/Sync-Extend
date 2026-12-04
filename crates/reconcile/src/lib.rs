@@ -41,6 +41,8 @@ mod native_file_view;
 #[cfg(windows)]
 mod native_publish;
 mod original_content;
+mod original_native_admission;
+pub use original_native_admission::{OriginalNativeInputBounds, OriginalNativeInputSummary, PreparedOriginalNativePage};
 pub use forwarded_content::ForwardedMetadataReceive;
 mod original_receive;
 pub use original_receive::OriginalMetadataReceive;
@@ -396,10 +398,23 @@ pub struct ReadOnlyLocalSpace {
     _lock: File,
 }
 
+#[cfg(unix)]
+fn require_no_unix_adoption(data: &Path) -> Result<()> {
+    match fs::symlink_metadata(data.join("unix-adopt.intent")) {
+        Ok(_) => Err(ReconcileError::Invariant(
+            "ordinary writer refuses native adoption/pending owner; use exact protected generation",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error.into()),
+    }
+}
+
 impl ReadOnlyLocalSpace {
     pub fn open(data_dir: &Path) -> Result<Self> {
         let data_dir = fs::canonicalize(data_dir)?;
         let lock = acquire_lock(&data_dir)?;
+        #[cfg(unix)]
+        require_no_unix_adoption(&data_dir)?;
         let journal = ReadOnlyJournal::open(&data_dir.join("journal.sqlite"))?;
         let space_id = journal
             .state("space_id")?
@@ -550,6 +565,8 @@ impl LocalSpace {
         let data_dir = fs::canonicalize(data_dir)?;
         validate_roots(&data_dir, &worktree)?;
         let lock = acquire_lock(&data_dir)?;
+        #[cfg(unix)]
+        require_no_unix_adoption(&data_dir)?;
         let marker_directory = worktree.join(".sync-extend");
         let marker = marker_directory.join("space-id");
         #[cfg(unix)]
@@ -733,6 +750,8 @@ impl LocalSpace {
         check_ancestors(data_dir)?;
         let data_dir = fs::canonicalize(data_dir)?;
         let lock = acquire_lock(&data_dir)?;
+        #[cfg(unix)]
+        require_no_unix_adoption(&data_dir)?;
         if !data_dir.join("journal.sqlite").is_file() {
             return Err(ReconcileError::Invariant("space is not initialized"));
         }
@@ -1855,6 +1874,7 @@ pub use unix_node_archive::{
     UnixGenerationReacquireFailure, UnixNodeRestoreBounds, VerifiedUnixInstalledConfig,
     OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest,
     ClosedPendingUnixPage, OriginalUnixForwardedOutcome, OriginalUnixForwardedRequest,
+    AdmittedOrdinaryUnixNode,
 };
 
 #[cfg(any(windows, target_os = "linux"))]
@@ -2304,3 +2324,9 @@ pub use native_final_observation::{
 pub use unix_node_archive::{
     capture_clean_stopped_unix_node, capture_clean_stopped_unix_node_with_config, CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure,
 };
+
+#[cfg(target_os = "linux")]
+pub use unix_node_archive::ClosedOriginalUnixPage;
+
+#[cfg(target_os="linux")]
+pub use original_native_admission::{StoppedOrdinaryOriginalPage, OrdinaryOriginalStopFailure};

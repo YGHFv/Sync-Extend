@@ -133,6 +133,9 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         self.change_history_members(Some((id, mapping)), None)
     }
     fn change_history_members(&mut self, release: Option<(&sync_extend_core_model::EntryId, &ContentId)>, retirement: Option<sync_extend_journal::UnixRetirementRequest>) -> Result<(sync_extend_core_model::EntryId, ContentId)> {
+        if self.record.adoption_image.is_some() {
+            return Err(ReconcileError::Invariant("ordinary adoption grants no historical retention/release authority"));
+        }
         let budget = self.journal.as_ref().ok_or(ReconcileError::Invariant("original retention Journal absent"))?
             .original_retention_control_budget()?;
         let result = budget.with_scope(|| -> Result<_> {

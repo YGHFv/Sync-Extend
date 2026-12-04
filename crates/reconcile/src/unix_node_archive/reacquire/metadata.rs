@@ -201,6 +201,7 @@ pub(in crate::unix_node_archive) fn ordered_inputs(record: &budget::Record,
                 let (role, name) = match record.input {
                     OriginalUnixTransitionInput::Local { .. } => ("local_intent", format!("unix-local-{}-{turn}.intent", prior.generation)),
                     OriginalUnixTransitionInput::ForwardedSubtree { .. } | OriginalUnixTransitionInput::ForwardedFileStep { .. } | OriginalUnixTransitionInput::ForwardedFile { .. } | OriginalUnixTransitionInput::ForwardedPut { .. } => ("forwarded_intent", format!("unix-forwarded-{}-{turn}.intent", prior.generation)),
+                    OriginalUnixTransitionInput::OriginalReceivedStep { .. } => ("original_intent", format!("unix-original-{}-{turn}.intent", prior.generation)),
                     OriginalUnixTransitionInput::Receive { .. } => ("metadata_intent", format!("unix-metadata-{}-{turn}.intent", prior.generation)),
                 };
                 if !current.objects.iter().any(|object| object.role == role && object.path == name) {

@@ -120,6 +120,7 @@ impl OriginalUnixRestoredNode<'_, '_> {
                 .as_ref()
                 .map(|source| source.source_digest().clone()),
             predecessor: None,
+            adoption_image: None,
             space: self.plan.archive.space().clone(),
             root: observed.root,
             rows: observed.rows,

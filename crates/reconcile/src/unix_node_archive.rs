@@ -22,6 +22,7 @@ mod completion_frames;
 mod generation_budget;
 mod reacquire;
 pub use reacquire::{ClosedPendingUnixPage, ReacquiredOriginalUnixNode, UnixGenerationReacquireFailure, ClosedReacquiredUnixGeneration};
+pub use reacquire::AdmittedOrdinaryUnixNode;
 pub use reacquire::{OriginalUnixForwardedOutcome, OriginalUnixForwardedRequest};
 pub use reacquire::{OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest};
 pub use reacquire::{ClosedOriginalUnixNodeSnapshotPruning, PrunedOriginalUnixNode, UnixNodeSnapshotPruningFailure};
@@ -41,3 +42,5 @@ mod capture;
 pub use capture::{
     capture_clean_stopped_unix_node, capture_clean_stopped_unix_node_with_config, CapturedCleanStoppedUnixNode, CleanStoppedUnixCaptureFailure,
 };
+
+pub use reacquire::ClosedOriginalUnixPage;

@@ -121,7 +121,7 @@ pub use fresh_native_wal::{
 mod unix_original_journal;
 #[cfg(target_os = "linux")]
 pub use unix_original_journal::{
-    OriginalUnixCommittedReceive, OriginalUnixForwardedSubtreePlan, OriginalUnixTransitionInput,
+    PreparedOriginalUnixMaterialization, OriginalUnixCommittedReceive, OriginalUnixForwardedSubtreePlan, OriginalUnixTransitionInput,
     OriginalUnixTransitionRecord, PreparedOriginalUnixForwardedOperation, PreparedOriginalUnixMetadataReceive,
     OriginalUnixHistoryRetention, OriginalUnixJournalObservation, OriginalUnixPlannerCloseFailure,
     OriginalUnixRestoredJournal, OriginalUnixRetainedMember, OriginalUnixRetentionBoundary,

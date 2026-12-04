@@ -250,6 +250,9 @@ impl<'a, 'n> PrunedOriginalUnixNode<'a, 'n> {
 }
 impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
     pub fn verify_retirement_target(&mut self, snapshot: &SnapshotId, minimum_days: u32) -> Result<()> {
+        if self.record.adoption_image.is_some() {
+            return Err(ReconcileError::Invariant("ordinary adoption grants no historical retirement authority"));
+        }
         self.check_execution()?;
         let intent = SnapshotPruning { format_version: 1, space_id: self.manifest.space_id.clone(),
             snapshot_id: snapshot.clone(), baseline_root: self.record.root.clone(), pruned_at_ms: 0 };
