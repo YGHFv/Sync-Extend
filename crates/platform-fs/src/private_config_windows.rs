@@ -321,14 +321,18 @@ fn rename_replace(source: &File, parent: &File, name: &str) -> io::Result<()> {
             information: *const std::ffi::c_void, length: u32, class: u32) -> i32;
     }
     // SAFETY: live original HANDLEs, aligned sized header, bounded UTF16 single
-    // component. Class10 is FileRenameInformation, with atomic replacement true.
+    // component. FileRenameInformationEx (class65), REPLACE_IF_EXISTS=1 plus
+    // POSIX_SEMANTICS=2, is mandatory: the original target READ HANDLE remains
+    // held with DELETE sharing throughout. Classic class10 refuses that case.
+    // Windows versions/filesystems without this Ex operation fail closed;
+    // never close the target or fall back to two renames to obtain success.
     let result = unsafe {
         std::ptr::write(header, FILE_RENAME_INFO::default());
-        (*header).Anonymous.ReplaceIfExists = true;
+        (*header).Anonymous.Flags = 3;
         (*header).RootDirectory = parent.as_raw_handle() as HANDLE;
         (*header).FileNameLength = (encoded.len() * 2) as u32;
         std::ptr::copy_nonoverlapping(encoded.as_ptr(), std::ptr::addr_of_mut!((*header).FileName).cast(), encoded.len());
-        NtSetInformationFile(source.as_raw_handle() as HANDLE, &mut status, header.cast(), length as u32, 10)
+        NtSetInformationFile(source.as_raw_handle() as HANDLE, &mut status, header.cast(), length as u32, 65)
     };
     if result != STATUS_SUCCESS {
         // SAFETY: converts only the native status from this completed call.
