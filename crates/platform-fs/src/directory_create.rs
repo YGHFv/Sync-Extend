@@ -149,6 +149,7 @@ fn local_ntfs_from_handle(file: &File) -> io::Result<()> {
 }
 
 pub(super) enum NewChildKind {
+    PrivateProfileDirectory,
     Directory,
     RenameDestination,
     StagingDirectory,
@@ -248,6 +249,22 @@ pub(super) fn create_original_sidecar_file_attempt(
     Ok(created)
 }
 
+/// New private profile directory, with its original CREATE handle retained on
+/// every later error. Existing directories are never opened or ACL-converted.
+pub(super) fn create_private_profile_directory_attempt(
+    file: &File,
+    name: &str,
+) -> Result<File, NativeChildCreateFailure> {
+    let security = super::current_user_file::CurrentUserSecurity::directory()?;
+    let created = create_new_child_security_attempt(
+        file, name, NewChildKind::PrivateProfileDirectory, false, Some(&security),
+    )?;
+    if let Err(error) = super::current_user_file::verify_current_user_private_directory(&created) {
+        return Err(NativeChildCreateFailure { error, original_created: Some(created) });
+    }
+    Ok(created)
+}
+
 fn create_new_child_security(
     file: &File,
     name: &str,
@@ -325,6 +342,12 @@ fn create_new_child_security_attempt(
         ),
         NewChildKind::RetainedMutationDirectory => (
             GENERIC_READ | GENERIC_WRITE | SYNCHRONIZE,
+            FILE_SHARE_READ | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
+            FILE_DIRECTORY_FILE,
+            true,
+        ),
+        NewChildKind::PrivateProfileDirectory => (
+            GENERIC_READ | SYNCHRONIZE,
             FILE_SHARE_READ | windows_sys::Win32::Storage::FileSystem::FILE_SHARE_WRITE,
             FILE_DIRECTORY_FILE,
             true,

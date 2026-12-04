@@ -30,6 +30,9 @@ mod protected_artifact;
 #[path = "windows_existing_directory.rs"]
 mod existing_directory;
 pub use existing_directory::WindowsExistingDirectory;
+#[path = "windows_private_profile.rs"]
+mod private_profile;
+pub use private_profile::WindowsPrivateProfile;
 pub use protected_artifact::{
     SealedWindowsProtectedArtifact, WindowsFailedArtifactCreation,
     WindowsProtectedArtifactCreateFailure, WindowsProtectedArtifactCreator,

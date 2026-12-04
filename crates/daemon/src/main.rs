@@ -14,6 +14,8 @@ mod ksu_gateway_config;
 mod ksu_export_config;
 #[cfg(windows)]
 mod windows_export_config;
+#[cfg(windows)]
+mod windows_private_profile;
 #[cfg(target_os = "linux")]
 mod linux_namespace;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -79,6 +81,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// CREATE a private new profile and retain its directory guards to finish.
+    #[cfg(windows)]
+    WindowsPrivateProfile {
+        #[arg(long)]
+        profile: PathBuf,
+    },
     /// Inspect or explicitly edit an existing export of a stopped same-user managed install.
     #[cfg(windows)]
     WindowsWebdavExport {
@@ -1967,6 +1975,11 @@ async fn execute(
         LocalSpace::open(data)?.with_limits(limits.clone())
     };
     match cli.command {
+        #[cfg(windows)]
+        Command::WindowsPrivateProfile { profile } => {
+            windows_private_profile::run(&profile)
+                .map_err(|_| "new private profile initialization refused; existing or incomplete directories are never adopted")?;
+        }
         #[cfg(windows)]
         Command::WindowsWebdavExport { install_root, deployment, owner_generation, context, export_name, request } => {
             let outcome = if context {

@@ -132,6 +132,12 @@ pub(super) struct CurrentUserSecurity {
 }
 impl CurrentUserSecurity {
     pub(super) fn new() -> io::Result<Self> {
+        Self::with_inheritance(false)
+    }
+    pub(super) fn directory() -> io::Result<Self> {
+        Self::with_inheritance(true)
+    }
+    fn with_inheritance(directory: bool) -> io::Result<Self> {
         let user = ProcessUser::new()?;
         let mut sid_string = ptr::null_mut();
         // SAFETY: validated user SID is alive and output receives LocalAlloc data.
@@ -151,7 +157,8 @@ impl CurrentUserSecurity {
         let sid = String::from_utf16(unsafe { std::slice::from_raw_parts(sid_string, length) })
             .map_err(|_| invalid("process user SID encoding"))?;
         drop(allocation);
-        let sddl: Vec<u16> = format!("O:{sid}D:P(A;;FA;;;{sid})")
+        let flags = if directory { "OICI" } else { "" };
+        let sddl: Vec<u16> = format!("O:{sid}D:P(A;{flags};FA;;;{sid})")
             .encode_utf16()
             .chain([0])
             .collect();

@@ -146,7 +146,7 @@ pub use windows::{
 pub use windows::{
     current_process_user_sid, verify_windows_stopped_process,
     WindowsExistingDirectory, WindowsPrivateConfig, WindowsPrivateConfigReplacement, WindowsPrivateConfigReplaceFailure,
-    WindowsPrivateOperationLock, WindowsPrivateProgram,
+    WindowsPrivateOperationLock, WindowsPrivateProgram, WindowsPrivateProfile,
     SealedWindowsProtectedArtifact, WindowsFailedArtifactCreation,
     WindowsProtectedArtifactCreateFailure, WindowsProtectedArtifactCreator,
     WindowsProtectedArtifactParent, WindowsProtectedArtifactSealFailure,
