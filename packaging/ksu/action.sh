@@ -4,7 +4,7 @@ MODDIR=${0%/*}
 . "$MODDIR/common.sh" || exit 1
 
 usage() {
-    printf '%s\n' 'Usage: action.sh [status|stop|wait-stopped|run|config|probe-webdav EXPORT]' >&2
+    printf '%s\n' 'Usage: action.sh [status|stop|wait-stopped|run|config|webdav-exports|probe-webdav EXPORT]' >&2
     exit 2
 }
 
@@ -19,6 +19,7 @@ fi
 [ "$#" -le 1 ] || usage
 case "${1-status}" in
     status|stop|wait-stopped) control "${1-status}" ;;
+    webdav-exports) exec /system/bin/sh "$MODDIR/webroot/gateway.sh" ;;
     run) exec /system/bin/sh "$MODDIR/service.sh" ;;
     config)
         load_config || exit 1

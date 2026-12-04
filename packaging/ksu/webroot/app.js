@@ -1077,6 +1077,7 @@ function exportRow(item) {
   const heading = document.createElement("div");
   const name = document.createElement("span");
   const access = document.createElement("span");
+  const scope = document.createElement("div");
   const url = document.createElement("code");
   const probe = document.createElement("button");
   const result = document.createElement("span");
@@ -1084,6 +1085,15 @@ function exportRow(item) {
   access.className = "export-access";
   name.textContent = item.name;
   access.textContent = item.writable ? "配置允许写入（连接测试仅验证读取）" : "只读";
+  scope.className = "export-scope";
+  if (item.space_id === undefined && item.subtree === undefined) {
+    scope.textContent = "导出范围未知";
+  } else {
+    if (!identifier(item.space_id, 32) || (item.subtree !== null && !validRestorePath(item.subtree))) {
+      throw new Error("Invalid export scope");
+    }
+    scope.textContent = `空间 ${item.space_id} · ${item.subtree === null ? "整个工作树" : `子目录 ${item.subtree}`}`;
+  }
   url.textContent = address.href;
   probe.type = "button";
   probe.className = "export-probe";
@@ -1095,7 +1105,7 @@ function exportRow(item) {
   result.textContent = ownerReady ? "连接待测试" : "服务未就绪";
   exportResults.set(item.name, result);
   heading.append(name, access);
-  row.append(heading, url, probe, result);
+  row.append(heading, scope, url, probe, result);
   return { row, probe };
 }
 

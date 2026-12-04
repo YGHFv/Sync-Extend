@@ -52,6 +52,8 @@ pub fn check(path: &Path, describe_webdav: bool) -> Result<serde_json::Value> {
             "exports": listener.exports.iter().map(|export| serde_json::json!({
                 "name": export.name,
                 "url": format!("{}://{}/{}/", runtime.scheme(), listener.address, export.name),
+                "space_id": export.space_id,
+                "subtree": export.subtree,
                 "writable": export.writable,
             })).collect::<Vec<_>>(),
         });

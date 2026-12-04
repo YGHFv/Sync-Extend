@@ -104,6 +104,7 @@ button:disabled { opacity: 0.54; }
 .exports li + li { margin-top: 8px; }
 .exports li { background: var(--surface); border-radius: 9px; padding: 10px 12px; }
 .export-summary { font-weight: 620; }
+.export-scope { margin-top: 4px; overflow-wrap: anywhere; user-select: text; }
 .export-access { color: var(--muted); font-size: 0.875rem; }
 .export-probe { margin-top: 8px; }
 .export-result { display: block; color: var(--muted); font-size: 0.875rem; margin-top: 6px; }
