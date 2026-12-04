@@ -277,7 +277,7 @@ pub fn serve(
             }
             Err(error) => return Err(error.into()),
         };
-        handle_connection(
+        let handled = handle_connection(
             &runtime,
             &limits,
             &mut locks,
@@ -288,7 +288,11 @@ pub fn serve(
             tls.as_ref(),
             #[cfg(target_os = "linux")]
             linux_owner.as_deref(),
-        )?;
+        );
+        if let Some(polling) = &mut polling {
+            polling.observe_after_connection(&shutdown);
+        }
+        handled?;
         requests += 1;
         if requests == runtime.listener.max_requests {
             if scan_interval_secs.is_none() {
@@ -661,6 +665,7 @@ fn dispatch(
     } else {
         None
     };
+    let shared_owner = polling.is_some();
     let mut transient;
     let local = if let Some(polling) = polling {
         polling.local(&authorized.space_id)?
@@ -683,7 +688,11 @@ fn dispatch(
         return Err(503);
     }
     let baseline = local.capture_webdav_baseline().map_err(core_status)?;
-    super::management::observe_local_space(local);
+    if !shared_owner {
+        // A transient owner's original lifetime remains unchanged. Shared
+        // owners observe only after the authenticated response/connection ends.
+        super::management::observe_local_space(local);
+    }
     let entry = find(&baseline, authorized.path.as_ref());
     let Some(preconditions) = evaluate_resource_preconditions(
         runtime,

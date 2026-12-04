@@ -29,6 +29,7 @@ pub(crate) use dashboard::{
     local_dashboard, register_local_dashboard, LocalDashboardRegistration, MAX_LOCAL_DASHBOARD,
 };
 pub use dashboard::{observe_gateway, observe_storage};
+pub(crate) use dashboard::observe_local_space as observe_local_dashboard;
 
 pub fn observe_local_space(local: &mut sync_extend_reconcile::LocalSpace) {
     client::process_restore_preview(local);

@@ -340,6 +340,7 @@ pub use storage_pull_attempt_budget::{
     StoragePullAttemptLedger, StoragePullAttemptPolicy, StoragePullAttemptStatus,
 };
 mod webdav_native;
+mod webdav_snapshot;
 pub use webdav_native::WebDavBudgetLimits;
 pub use webdav_native::{
     WebDavDurableExecution, WebDavDurableExecutionLimits, WebDavNativeAdmission,

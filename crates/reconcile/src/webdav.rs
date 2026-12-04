@@ -86,42 +86,56 @@ impl LocalSpace {
     }
 
     pub fn capture_webdav_baseline(&mut self) -> Result<WebDavBaseline> {
-        self.require_webdav_idle()?;
-        let manifest = self
-            .manifest()?
-            .ok_or(ReconcileError::Invariant("DAV baseline missing"))?;
-        let native = self.observe_webdav_native()?;
-        if manifest.entries.len() != native.len()
-            || manifest.entries.values().any(|entry| {
-                native
-                    .get(&entry.path)
-                    .is_none_or(|seen| seen.kind != entry.kind || seen.content != entry.content)
-            })
-        {
-            return Err(ReconcileError::Unstable);
-        }
-        #[cfg(windows)]
-        let parents = {
-            let mut paths = std::collections::BTreeSet::from([self.worktree.clone()]);
-            paths.extend(
-                manifest
-                    .entries
-                    .values()
-                    .filter(|entry| entry.kind == sync_extend_core_model::EntryKind::Directory)
-                    .map(|entry| self.worktree.join(entry.path.as_str())),
-            );
-            let mut parents = crate::guarded_mutation::directory_chain(&self.worktree)?;
-            for path in paths {
-                parents.push(sync_extend_platform_fs::LockedDirectory::open(&path)?);
+        // Retain all four original root/FD/namespace verification positions.
+        // One pinned SQL generation makes repeated full idle audits redundant;
+        // this phase ends before any later request mutation or lease operation.
+        self.verify_root()?;
+        let baseline = self.journal.with_webdav_baseline_snapshot(
+            &self.space_id, self.limits.max_storage_entries, |manifest| {
+            self.verify_root()?;
+            let first = crate::scan::observe(&self.worktree, &self.limits)?;
+            self.verify_root()?;
+            let native = crate::scan::observe(&self.worktree, &self.limits)?;
+            if first != native {
+                return Err(ReconcileError::Unstable);
             }
-            parents
-        };
-        Ok(WebDavBaseline {
-            manifest,
-            native,
+            self.verify_root()?;
+            if manifest.entries.len() != native.len()
+                || manifest.entries.values().any(|entry| {
+                    native
+                        .get(&entry.path)
+                        .is_none_or(|seen| seen.kind != entry.kind || seen.content != entry.content)
+                })
+            {
+                return Err(ReconcileError::Unstable);
+            }
             #[cfg(windows)]
-            parents,
-        })
+            let parents = {
+                let mut paths = std::collections::BTreeSet::from([self.worktree.clone()]);
+                paths.extend(
+                    manifest
+                        .entries
+                        .values()
+                        .filter(|entry| entry.kind == sync_extend_core_model::EntryKind::Directory)
+                        .map(|entry| self.worktree.join(entry.path.as_str())),
+                );
+                let mut parents = crate::guarded_mutation::directory_chain(&self.worktree)?;
+                for path in paths {
+                    parents.push(sync_extend_platform_fs::LockedDirectory::open(&path)?);
+                }
+                parents
+            };
+            Ok::<_, ReconcileError>(WebDavBaseline {
+                manifest,
+                native,
+                #[cfg(windows)]
+                parents,
+            })
+        })?;
+        // The actual snapshot terminal and any crossed external commit must
+        // succeed before this final namespace check or an HTTP response.
+        self.verify_root()?;
+        Ok(baseline)
     }
 
     pub fn check_webdav_baseline(&self, baseline: &WebDavBaseline) -> Result<()> {

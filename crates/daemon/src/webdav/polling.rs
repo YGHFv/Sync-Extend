@@ -19,6 +19,7 @@ pub(super) struct Polling {
 struct Space {
     local: LocalSpace,
     ready: bool,
+    observation_pending: bool,
     next_scan: Instant,
     #[cfg(target_os = "linux")]
     linux_owned: bool,
@@ -57,6 +58,7 @@ impl Polling {
                 Space {
                     local,
                     ready: interval_secs.is_none(),
+                    observation_pending: false,
                     next_scan: Instant::now(),
                     #[cfg(target_os = "linux")]
                     linux_owned: linux_owner.is_some_and(|owner| owner.owns_metadata_root(path)),
@@ -132,7 +134,39 @@ impl Polling {
         self.spaces
             .get_mut(id)
             .filter(|space| space.ready)
-            .map(|space| &mut space.local)
+            .map(|space| {
+                space.observation_pending = true;
+                &mut space.local
+            })
             .ok_or(503)
+    }
+
+    /// Same retained owner, after the original HTTP connection has returned.
+    /// A bool per configured space cannot grow with requests. The serve loop
+    /// still calls scan_due before its next accept, preserving scan fairness.
+    pub(super) fn observe_after_connection(&mut self, shutdown: &AtomicBool) {
+        for space in self.spaces.values_mut() {
+            if !std::mem::take(&mut space.observation_pending) {
+                continue;
+            }
+            // Preview's existing stop/cancel checks remain authoritative. Do
+            // not start optional dashboard work after stop has been requested.
+            if shutdown.load(Ordering::Acquire)
+                || super::super::management::control_stop_requested()
+            {
+                // Invalidate the existing preview generation and deliver its
+                // bounded pending refusal before skipping optional observation.
+                super::super::management::resources_deferred();
+                continue;
+            }
+            super::super::management::process_restore_preview(&mut space.local);
+            if shutdown.load(Ordering::Acquire)
+                || super::super::management::control_stop_requested()
+            {
+                super::super::management::resources_deferred();
+                continue;
+            }
+            super::super::management::observe_local_dashboard(&space.local);
+        }
     }
 }
