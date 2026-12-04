@@ -25,6 +25,7 @@ $ErrorActionPreference = 'Stop'
 $scopeOptions = @{}
 if ($PSBoundParameters.ContainsKey('WebdavSubtree')) {
     if ($Action -ne 'webdav-enable') { throw '-WebdavSubtree applies to webdav-enable only.' }
+    Assert-SyncExtendWebdavSubtree $WebdavSubtree
     $scopeOptions.WebdavSubtree = $WebdavSubtree
 }
 

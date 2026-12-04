@@ -344,6 +344,20 @@ function Write-SyncExtendBytes {
     }
 }
 
+function Assert-SyncExtendWebdavSubtree([string]$Path) {
+    $parts = $Path.Split('/')
+    if (!$Path.IsNormalized() -or (Get-SyncExtendUtf8ByteCount $Path) -gt 4096 -or $parts.Count -gt 128) {
+        throw 'Use an NFC-normalized portable path relative to the worktree for the WebDAV export.'
+    }
+    foreach ($part in $parts) {
+        if (!$part -or $part -match '[\p{Cc}<>:"\\|?*]' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or
+            (Get-SyncExtendUtf8ByteCount $part) -gt 255 -or $part -in @('.sync-tmp', '.sync-extend', '.git') -or
+            $part.Split('.')[0] -match '^(CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])$') {
+            throw 'The WebDAV export scope contains an invalid or reserved path component.'
+        }
+    }
+}
+
 function New-SyncExtendReadOnlyGateway {
     param([string]$Profile, [string]$DataDirectory, [string]$SpaceId, [int]$Port, [string]$Image,
         [ValidateNotNullOrEmpty()][string]$WebdavSubtree)

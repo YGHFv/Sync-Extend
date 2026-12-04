@@ -16,10 +16,12 @@ $ErrorActionPreference = 'Stop'
 $scopeOptions = @{}
 if ($PSBoundParameters.ContainsKey('WebdavSubtree')) {
     if (!$EnableReadOnlyWebdav) { throw '-WebdavSubtree requires -EnableReadOnlyWebdav.' }
+    Assert-SyncExtendWebdavSubtree $WebdavSubtree
     $scopeOptions.WebdavSubtree = $WebdavSubtree
 }
 
 $root = Resolve-SyncExtendPath $Worktree -Directory
+if ($scopeOptions.Count) { $null = Resolve-SyncExtendPath (Join-Path $root $WebdavSubtree) -Directory }
 $profilePath = Resolve-SyncExtendPath $ProfileDirectory
 $binaryPath = Resolve-SyncExtendPath $Binary -File
 if (Test-Path -LiteralPath $profilePath) { throw 'Choose a new client profile directory.' }
