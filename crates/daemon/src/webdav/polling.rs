@@ -74,13 +74,7 @@ impl Polling {
         })
     }
 
-    pub(super) fn scan_due(
-        &mut self,
-        shutdown: &AtomicBool,
-        #[cfg(target_os = "linux")] linux_owner: Option<
-            &super::super::linux_namespace::LinuxDaemonOwner,
-        >,
-    ) {
+    pub(super) fn service_previews(&mut self, shutdown: &AtomicBool) {
         if shutdown.load(Ordering::Acquire) {
             return;
         }
@@ -88,31 +82,52 @@ impl Polling {
         // or the next scan is distant. Preview registration never restricts
         // the deployment's existing resource initialization or scan range.
         for (id, space) in self.spaces.iter_mut() {
+            if shutdown.load(Ordering::Acquire) {
+                return;
+            }
             if space.ready && super::super::management::restore_preview_space_registered(id) {
                 super::super::management::process_restore_preview(&mut space.local);
             }
         }
+    }
+
+    pub(super) fn resources_ready(&self) -> bool {
+        self.spaces.values().all(|space| space.ready)
+    }
+
+    /// True only after a due scheduling turn (including a publisher refusal).
+    /// An idle check must not reset the serve loop's bounded request counter.
+    pub(super) fn scan_due(
+        &mut self,
+        shutdown: &AtomicBool,
+        #[cfg(target_os = "linux")] linux_owner: Option<
+            &super::super::linux_namespace::LinuxDaemonOwner,
+        >,
+    ) -> bool {
+        if shutdown.load(Ordering::Acquire) {
+            return false;
+        }
         let Some(interval) = self.interval else {
-            return;
+            return false;
         };
         let Some((id, space)) = self
             .spaces
             .iter_mut()
             .min_by_key(|(_, space)| space.next_scan)
         else {
-            return;
+            return false;
         };
         if space.next_scan > Instant::now() {
-            return;
+            return false;
         }
         #[cfg(target_os = "linux")]
         if space.linux_owned && linux_owner.is_none_or(|owner| !owner.publication_ready_for_scan())
         {
             space.next_scan = Instant::now() + interval;
-            return;
+            return true;
         }
-        // Take one due space at a time and skip missed ticks, so even a slow
-        // scan or several due spaces cannot starve pending HTTP requests.
+        // One complete due scan per turn, retaining every original scan gate.
+        // The serve loop bounds queued connections before forcing this turn.
         space.ready = match space.local.scan() {
             Ok(scan) => {
                 super::super::management::observe_local_space(&mut space.local);
@@ -128,6 +143,7 @@ impl Polling {
         };
         space.next_scan = Instant::now() + interval;
         super::super::shutdown::set_resources_ready(self.spaces.values().all(|space| space.ready));
+        true
     }
 
     pub(super) fn local(&mut self, id: &SpaceId) -> Result<&mut LocalSpace, u16> {
@@ -143,7 +159,7 @@ impl Polling {
 
     /// Same retained owner, after the original HTTP connection has returned.
     /// A bool per configured space cannot grow with requests. The serve loop
-    /// still calls scan_due before its next accept, preserving scan fairness.
+    /// bounds ready connections between due scan turns, preserving fairness.
     pub(super) fn observe_after_connection(&mut self, shutdown: &AtomicBool) {
         for space in self.spaces.values_mut() {
             if !std::mem::take(&mut space.observation_pending) {

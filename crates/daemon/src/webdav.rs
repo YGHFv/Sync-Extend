@@ -229,6 +229,10 @@ pub fn serve(
     };
     let mut locks = Locks::default();
     let mut requests = 0u64;
+    // A due scan cannot be postponed by more than four accepted connections.
+    // Checking an idle scan deadline never replenishes this allowance.
+    const MAX_CONNECTIONS_BEFORE_SCAN: u8 = 4;
+    let mut connections_before_scan = 0u8;
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let mut registration = gateway.as_ref().and_then(|active| {
         (tls.is_none()).then_some(())?;
@@ -255,12 +259,24 @@ pub fn serve(
         );
     }
     while !shutdown.load(Ordering::Acquire) {
+        let scan_before_accept = gateway.is_none()
+            || connections_before_scan >= MAX_CONNECTIONS_BEFORE_SCAN
+            || polling
+                .as_ref()
+                .is_some_and(|owner| !owner.resources_ready());
         if let Some(polling) = &mut polling {
-            polling.scan_due(
-                &shutdown,
-                #[cfg(target_os = "linux")]
-                linux_owner.as_deref(),
-            );
+            // Preview servicing also runs without a listener or scan interval,
+            // and on the connection-priority path. It remains this same actor.
+            polling.service_previews(&shutdown);
+            if scan_before_accept
+                && polling.scan_due(
+                    &shutdown,
+                    #[cfg(target_os = "linux")]
+                    linux_owner.as_deref(),
+                )
+            {
+                connections_before_scan = 0;
+            }
             if shutdown.load(Ordering::Acquire) {
                 break;
             }
@@ -272,6 +288,19 @@ pub fn serve(
         let (stream, peer) = match active.listener.accept() {
             Ok(value) => value,
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                // No socket has been taken: service due work immediately. An
+                // accepted socket is always dispatched before any scan/await.
+                if !scan_before_accept {
+                    if let Some(polling) = &mut polling {
+                        if polling.scan_due(
+                            &shutdown,
+                            #[cfg(target_os = "linux")]
+                            linux_owner.as_deref(),
+                        ) {
+                            connections_before_scan = 0;
+                        }
+                    }
+                }
                 std::thread::sleep(Duration::from_millis(25));
                 continue;
             }
@@ -293,6 +322,9 @@ pub fn serve(
             polling.observe_after_connection(&shutdown);
         }
         handled?;
+        connections_before_scan = connections_before_scan
+            .saturating_add(1)
+            .min(MAX_CONNECTIONS_BEFORE_SCAN);
         requests += 1;
         if requests == runtime.listener.max_requests {
             if scan_interval_secs.is_none() {
