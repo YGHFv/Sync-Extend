@@ -968,6 +968,22 @@ impl LockedDirectory {
         &self,
         name: &str,
     ) -> io::Result<FreshExclusiveSqliteFile> {
+        if !matches!(name,"journal.sqlite"|"journal.sqlite-wal"|"journal.sqlite-journal"|"journal.sqlite-shm") {return Err(super::invalid("fresh SQLite acquisition exact component required"));}
+        self.open_existing_exclusive_file(name).map(|acquired|FreshExclusiveSqliteFile{acquired})
+    }
+    pub fn complete_original_history_chain(&self,name:&str,original_key:&str,expected:&[u8],complete:&[u8])->io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        let component=name.strip_prefix("node-history-chain8-").and_then(|s|s.strip_suffix(".frames"));
+        if component.is_none_or(|id|id.len()!=32 || !id.bytes().all(|b|b.is_ascii_hexdigit())) || complete.len()>1024*1024 || !complete.starts_with(expected) || !expected.starts_with(b"SYNC-HISTORY-CHAIN8\n") {return Err(super::invalid("bounded original chain publication shape"));}
+        let file=self.open_existing_exclusive_file(name)?;
+        if file.key()?.to_string()!=original_key || file.exact_bytes(1024*1024)?!=expected {return Err(super::invalid("original chain publication identity or prefix differs"));}
+        let mut pos=expected.len();
+        while pos<complete.len(){let count=file.file.seek_write(&complete[pos..],pos as u64)?;if count==0{return Err(super::invalid("short chain publication write"));}pos+=count;}
+        file.file.sync_all()?;
+        if file.exact_bytes(1024*1024)?!=complete{return Err(super::invalid("original chain publication readback differs"));}
+        Ok(())
+    }
+    fn open_existing_exclusive_file(&self,name:&str)->io::Result<ReacquiredNodeFile>{
         use std::os::windows::io::{AsRawHandle, FromRawHandle};
         use windows_sys::{
             Wdk::{
@@ -986,17 +1002,6 @@ impl LockedDirectory {
                 System::{WindowsProgramming::FILE_OPENED, IO::IO_STATUS_BLOCK},
             },
         };
-        if !matches!(
-            name,
-            "journal.sqlite"
-                | "journal.sqlite-wal"
-                | "journal.sqlite-journal"
-                | "journal.sqlite-shm"
-        ) {
-            return Err(super::invalid(
-                "fresh SQLite acquisition exact component required",
-            ));
-        }
         regular(&self.file, true)?;
         let parent_key = key(&self.file)?;
         let mut encoded: Vec<u16> = name.encode_utf16().collect();
@@ -1057,7 +1062,7 @@ impl LockedDirectory {
             parent_key,
         };
         result.verify()?;
-        Ok(FreshExclusiveSqliteFile { acquired: result })
+        Ok(result)
     }
 }
 

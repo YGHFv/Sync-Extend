@@ -32,7 +32,7 @@ fn signed_receipt(
     let signature = device_key(archive)?.sign(&bytes);
     Ok(serde_json::to_vec(&(bytes, signature.to_bytes().to_vec()))?)
 }
-fn verified_receipt<T: serde::de::DeserializeOwned>(
+pub(super) fn verified_receipt<T: serde::de::DeserializeOwned>(
     archive: &super::super::VerifiedNodeStateArchive,
     domain: &str,
     bytes: &[u8],

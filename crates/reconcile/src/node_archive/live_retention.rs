@@ -821,6 +821,11 @@ pub(super) struct CustodyRetry<'a> {
     pub execution: &'a EntryId,
     pub content: &'a ContentId,
     pub max_object_bytes:u32,
+    pub publication:Option<&'a super::gc_publication::Publication>,
+}
+
+impl RecoveredMetadataReceiptProof {
+    pub(super) fn custody(&self)->Option<&sync_extend_journal::RecoveredGcCustody>{match &self.pair.terminal.2{MetadataReceiptOutcome::GcCustody(step)=>Some(step),_=>None}}
 }
 
 pub(super) fn verify_closed_custody_retry(generations:&[LoadedHistoryGeneration],retained:&BTreeMap<String,ReacquiredFile>,request:&CustodyRetry<'_>)->Result<()> {
@@ -901,7 +906,7 @@ impl VerifiedNodeStateArchive {
             }
         }
         let path=candidate.ok_or(ReconcileError::Invariant("GC retry closed successor absent"))?;
-        let retry=CustodyRetry{predecessor:previous,generation,phase,execution,content,max_object_bytes};
+        let retry=CustodyRetry{predecessor:previous,generation,phase,execution,content,max_object_bytes,publication:None};
         self.open_or_inspect_history_chain8(worktree,data,original_frames,ledger,&path,bounds,ledger_bounds,false,None,None,Some(&retry))?;
         Ok(path)
     }

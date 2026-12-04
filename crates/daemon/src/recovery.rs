@@ -1200,6 +1200,10 @@ fn run_on_archive(descriptor: Descriptor, framed: FramedNodeArchive, action: Act
         }
         Action::PrepareGcQuarantine(request) | Action::QuarantineGcExecution(request) | Action::PrepareGcDisposal(request) | Action::DisposeGcExecution(request) | Action::PrepareGcRestore(request) | Action::RestoreGcExecution(request) => {
             let GcCustodyRequest{execution,content,max_object_bytes}=request;
+            if let Some((closed,step))=archive.finish_interrupted_gc_publication(&descriptor.worktree,&descriptor.data,&descriptor.original_frames,&descriptor.restore_ledger,&descriptor.history_chain,descriptor.generation,descriptor.inspection(),descriptor.ledger(),quarantine_phase,&execution,&content,max_object_bytes)? {
+                let next=descriptor.next(closed.clone())?;
+                return print(&serde_json::json!({"gc_custody":step,"closed_history_chain":closed,"next_descriptor":next,"physical_disposal_executed":step.phase==Phase::Dispose}));
+            }
             let mut local=archive.open_recovered_history_operation(&descriptor.worktree,&descriptor.data,&descriptor.original_frames,&descriptor.restore_ledger,&descriptor.history_chain,descriptor.inspection(),descriptor.ledger(),RecoveredHistoryOperation::GcCustody{execution:&execution,content:&content,max_object_bytes,phase:quarantine_phase})?;
             let step=local.transition_history_gc_custody(&execution,&content,max_object_bytes,quarantine_phase)?;
             let closed=local.close()?;

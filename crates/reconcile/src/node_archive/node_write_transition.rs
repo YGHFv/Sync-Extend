@@ -8657,9 +8657,14 @@ impl FreshRecoveredNodeWalV2Session {
                     "history restart terminal bound",
                 ));
             }
-            evidence.writer().write_all(&super::completion_frames::terminal(
-                &intended, &terminal,
-            )?)?;
+            let suffix=super::completion_frames::terminal(&intended,&terminal)?;
+            if let Some(step)=self.retained_metadata_receipts.first().and_then(live_retention::RecoveredMetadataReceiptProof::custody){
+                gc_publication::record(self,held,&evidence,step,&intended,&suffix)?;
+                crate::fault::checkpoint("gc_chain_closed_before_publication");
+                evidence.writer().write_all(&suffix[..32])?;
+                crate::fault::checkpoint("gc_chain_publication_partial_terminal");
+                evidence.writer().write_all(&suffix[32..])?;
+            }else{evidence.writer().write_all(&suffix)?;}
             evidence.writer().sync_all()?;
             self.retain_history_creation(evidence, 1024 * 1024)?;
             self.verify()?;
@@ -8751,9 +8756,11 @@ impl super::VerifiedNodeStateArchive {
         bounds: sync_extend_journal::NodeInspectionBounds,
         retained: &mut std::collections::BTreeMap<String, ReacquiredFile>,
         aggregate: &mut u64,
+        publication:Option<&gc_publication::Publication>,
     ) -> Result<LoadedHistoryGeneration> {
         let bytes =
             hold_history_chain_object(held, parent, &object, 1024 * 1024, retained, aggregate)?;
+        let bytes=if let Some(proof)=publication{proof.virtual_bytes(&object,&bytes)?}else{bytes};
         let record = history_chain8_records(&bytes)?;
         if object.name != format!("node-history-chain8-{}.frames", record.session)
             || record.archive != *self.digest()
@@ -9257,6 +9264,7 @@ impl super::VerifiedNodeStateArchive {
                 bounds,
                 &mut retained,
                 &mut aggregate,
+                if generations.is_empty(){retry.and_then(|r|r.publication)}else{None},
             )?;
             let record = &generation.record;
             if record.worktree != worktree.to_string_lossy()
@@ -9498,9 +9506,10 @@ impl super::VerifiedNodeStateArchive {
             if name.starts_with("gc-opened-")
                 || name.starts_with("gc-interrupted-")
                 || name.starts_with("gc-disposition-")
+                || name.starts_with("gc-publish-")
             {
                 let metadata = std::fs::symlink_metadata(item.path())?;
-                let maximum = if name.ends_with(".shm") {
+                let maximum = if name.ends_with(".shm") || (name.starts_with("gc-publish-") && name.ends_with(".frames")) {
                     1024 * 1024
                 } else {
                     64 * 1024
@@ -9525,6 +9534,7 @@ impl super::VerifiedNodeStateArchive {
         }
         let pending_move =
             live_retention::prepared_move(&generations, &retained, operation_preflight.as_ref())?;
+        if matches!(operation_preflight,Some(RecoveredHistoryOperation::GcCustody{..})) && (external_count.saturating_add(14)>ledger_bounds.max_records || witness_bytes.saturating_add(2*1024*1024+3*65536)>ledger_bounds.max_content_bytes.min(bounds.capacity.max_logical_bytes)) {return Err(ReconcileError::ResourceLimit("GC successor publication evidence budget"));}
         if pending_move.is_some()
             && (external_count.saturating_add(12) > ledger_bounds.max_records
                 || witness_bytes.saturating_add(1024 * 1024 + 2 * 65536)
@@ -9731,6 +9741,13 @@ impl super::VerifiedNodeStateArchive {
         }
         if let Some(retry)=retry {
             live_retention::verify_closed_custody_retry(&generations,&retained,retry)?;
+            if let Some(proof)=retry.publication {
+                let slot=retained.remove(head_name).ok_or(ReconcileError::Invariant("GC publication held head absent"))?;
+                let current=slot.file.exact_bytes(1024*1024)?;
+                drop(slot);
+                held.complete_original_history_chain(head_name,&head_object.key,&current,&proof.complete)?;
+                sync_extend_cas::sync_directory(parent)?;
+            }
             return Ok(None);
         }
         let total = scope
@@ -10051,6 +10068,9 @@ mod live_retention;
 #[cfg(windows)]
 #[path = "gc_epoch_retry.rs"]
 mod gc_epoch_retry;
+#[cfg(windows)]
+#[path="gc_publication.rs"]
+mod gc_publication;
 #[cfg(windows)]
 pub use live_retention::RecoveredHistoryOperation;
 
