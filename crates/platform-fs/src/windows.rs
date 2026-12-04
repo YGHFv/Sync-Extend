@@ -596,10 +596,15 @@ impl LockedFile {
         Self::open_with_access(path, GENERIC_READ | DELETE)
     }
 
-    /// Acquire the same mutation-excluding lock with the access Windows requires
-    /// for FlushFileBuffers after observing an interrupted materialization.
-    pub fn open_for_verified_flush(path: &Path) -> io::Result<Self> {
+    /// Keep write and delete exclusion while populating or flushing a staged file.
+    /// The caller must bind its retained identity before using the writable handle.
+    pub fn open_for_materialization(path: &Path) -> io::Result<Self> {
         Self::open_with_access(path, GENERIC_READ | GENERIC_WRITE | DELETE)
+    }
+
+    /// Acquire write access for FlushFileBuffers after checking a completed file.
+    pub fn open_for_verified_flush(path: &Path) -> io::Result<Self> {
+        Self::open_for_materialization(path)
     }
 
     fn open_with_access(path: &Path, access: u32) -> io::Result<Self> {

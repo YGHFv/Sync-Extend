@@ -1,8 +1,8 @@
 //! Ordered native C/D effects. Each effect retains exact original handles.
 use super::*;
 use sync_extend_core_model::{
-    tree_native_action_layout::{TreeNativeActionIntent, TreeNativeActionObservation},
     PortablePath,
+    tree_native_action_layout::{TreeNativeActionIntent, TreeNativeActionObservation},
 };
 
 pub struct TreeNativeExecution {
@@ -17,12 +17,16 @@ pub struct TreeNativeExecution {
     marker_key: FileKey,
     marker_bytes: Vec<u8>,
     members: BTreeSet<PathBuf>,
-    resumed_creator: Option<ResumedCreator>,
+    resumed_creator: Option<Creator>,
     _coordination: CasAccessGuard,
 }
 
-enum ResumedCreator {
-    File(LockedFile, FileKey, FileManifest),
+enum Creator {
+    File(OwnedFileCreation, FileKey),
+    Directory(LockedDirectoryMutation, FileKey),
+    RecordedFile(LockedFile, FileKey),
+    RecordedDirectory(LockedDirectoryMutation, FileKey),
+    SealedFile(LockedFile, FileKey, FileManifest),
 }
 
 pub struct TreeNativeObservation {
@@ -668,7 +672,9 @@ impl Journal {
                     I::CompleteStep { .. } => PendingObservationRecovery::CompleteStep,
                     I::MoveOriginal { .. } => PendingObservationRecovery::MoveOriginal,
                     I::PublishEntry { .. } => PendingObservationRecovery::PublishEntry,
-                    I::DisposeEmptyDirectory { .. } => PendingObservationRecovery::DisposeEmptyDirectory,
+                    I::DisposeEmptyDirectory { .. } => {
+                        PendingObservationRecovery::DisposeEmptyDirectory
+                    }
                     I::MaterializeEntry { content, .. } if content.length != 0 => {
                         PendingObservationRecovery::MaterializeEntry
                     }
@@ -920,22 +926,28 @@ impl Journal {
                     PendingObservationRecovery::DisposeEmptyDirectory,
                     I::DisposeEmptyDirectory { path, original, .. },
                 ) => {
-                    let entry = live.remove(path.as_str()).ok_or(invalid(
-                        "tree recovery disposed original directory missing",
-                    ))?;
-                    if entry.0 != EntryKind::Directory || entry.1 != *original || entry.2.is_some() {
+                    let entry = live
+                        .remove(path.as_str())
+                        .ok_or(invalid("tree recovery disposed original directory missing"))?;
+                    if entry.0 != EntryKind::Directory || entry.1 != *original || entry.2.is_some()
+                    {
                         return Err(invalid("tree recovery disposed original binding differs"));
                     }
                 }
                 (
                     PendingObservationRecovery::MaterializeEntry,
                     I::MaterializeEntry {
-                        component, creator, owner_directory, content, step_index, ..
+                        component,
+                        creator,
+                        owner_directory,
+                        content,
+                        step_index,
+                        ..
                     },
                 ) => {
-                    let (name, kind, identity, sealed) = staged.as_mut().ok_or(invalid(
-                        "tree recovery materialization creator missing",
-                    ))?;
+                    let (name, kind, identity, sealed) = staged
+                        .as_mut()
+                        .ok_or(invalid("tree recovery materialization creator missing"))?;
                     if name != component
                         || *kind != EntryKind::File
                         || identity != creator
@@ -1077,10 +1089,10 @@ impl Journal {
             let path = execution.owner_path.join(component);
             execution.members.insert(path.clone());
             let expected = key(identity)?;
-            execution.resumed_creator = Some(if *kind == EntryKind::File {
-                let content = content.as_ref().ok_or(invalid(
-                    "tree recovery unsealed staged file cannot resume writer",
-                ))?;
+            execution.resumed_creator = Some(if let Some(content) = content {
+                if *kind != EntryKind::File {
+                    return Err(invalid("tree recovery sealed creator is not a file"));
+                }
                 let file = if materialized_step.is_some() {
                     LockedFile::open_for_verified_flush(&path)?
                 } else {
@@ -1094,15 +1106,57 @@ impl Journal {
                     verify_step_metadata(step, file.reader())?;
                     file.reader().sync_all()?;
                 }
-                ResumedCreator::File(file, expected, content.clone())
+                Creator::SealedFile(file, expected, content.clone())
             } else {
-                // A Created observation retains identity, not the original
-                // live directory creator. No sealing phase has consumed that
-                // writer before PublishEntry, so recovery cannot reopen it as
-                // publication authority merely because its slot is empty.
-                return Err(invalid(
-                    "tree recovery unsealed staged directory cannot resume writer",
-                ));
+                // Only a committed Created observation can supply this identity.
+                // Reopen for the same unattempted successor under its original owner.
+                if pending_observation_recovery.is_some() {
+                    return Err(invalid(
+                        "tree recovery recorded creator has an attempted successor",
+                    ));
+                }
+                match progress.layout.next_intent() {
+                    Some(I::MaterializeEntry {
+                        owner_directory,
+                        component: name,
+                        creator,
+                        ..
+                    }) if *kind == EntryKind::File
+                        && name == component
+                        && creator == identity
+                        && *owner_directory == native(execution.directory_key) =>
+                    {
+                        let held = LockedFile::open_for_materialization(&path)?;
+                        if held.key()? != expected
+                            || !held.matches_path(&path)?
+                            || held.reader().metadata()?.len() != 0
+                        {
+                            return Err(invalid("tree recovery recorded empty file differs"));
+                        }
+                        Creator::RecordedFile(held, expected)
+                    }
+                    Some(I::PublishEntry {
+                        owner_directory,
+                        component: name,
+                        creator,
+                        kind: EntryKind::Directory,
+                        ..
+                    }) if *kind == EntryKind::Directory
+                        && name == component
+                        && creator == identity
+                        && *owner_directory == native(execution.directory_key) =>
+                    {
+                        let held = LockedDirectoryMutation::open(&path)?;
+                        if held.key()? != expected
+                            || !held.matches_path(&path)?
+                            || fs::read_dir(&path)?.next().is_some()
+                        {
+                            return Err(invalid("tree recovery recorded empty directory differs"));
+                        }
+                        Creator::RecordedDirectory(held, expected)
+                    }
+                    _ => return Err(invalid("tree recovery recorded creator successor differs")),
+                }
             });
         }
         if let Some(recovery) = pending_observation_recovery {
@@ -1158,7 +1212,9 @@ impl Journal {
                 (
                     PendingObservationRecovery::DisposeEmptyDirectory,
                     I::DisposeEmptyDirectory { original, .. },
-                ) => O::EmptyDirectoryAbsent { original: original.clone() },
+                ) => O::EmptyDirectoryAbsent {
+                    original: original.clone(),
+                },
                 (
                     PendingObservationRecovery::CompleteStep,
                     I::CompleteStep {
@@ -1209,7 +1265,13 @@ impl Journal {
                 return Err(invalid("tree recovery durable attempt differs"));
             }
             self.tree_owner_observed_in_transaction(attempt, observation, max, || {
-                if let I::DisposeEmptyDirectory { path, parent, original, .. } = intent.as_ref() {
+                if let I::DisposeEmptyDirectory {
+                    path,
+                    parent,
+                    original,
+                    ..
+                } = intent.as_ref()
+                {
                     let held_parent = execution.parent(path, parent)?;
                     absent(&execution.scope.root.join(path.as_str()))?;
                     held_parent.confirm_absent_original(key(original)?)?;
@@ -1333,17 +1395,7 @@ impl Journal {
     ) -> Result<TreeNativeObservation> {
         use TreeNativeActionIntent as I;
         use TreeNativeActionObservation as O;
-        enum Creator {
-            File(OwnedFileCreation, FileKey),
-            SealedFile(LockedFile, FileKey, FileManifest),
-            Directory(LockedDirectoryMutation, FileKey),
-        }
-        let mut creator = execution
-            .resumed_creator
-            .take()
-            .map(|creator| match creator {
-                ResumedCreator::File(file, key, content) => Creator::SealedFile(file, key, content),
-            });
+        let mut creator = execution.resumed_creator.take();
         loop {
             let mut published_handoff = None;
             execution.verify()?;
@@ -1386,7 +1438,9 @@ impl Journal {
                 })?;
             let creator_file = match creator.as_ref() {
                 Some(Creator::File(file, _)) => Some(file.reader()),
-                Some(Creator::SealedFile(file, _, _)) => Some(file.reader()),
+                Some(Creator::SealedFile(file, _, _) | Creator::RecordedFile(file, _)) => {
+                    Some(file.reader())
+                }
                 _ => None,
             };
             inspect_policy(&TreeNativeExecutionFileView {
@@ -1485,19 +1539,30 @@ impl Journal {
                 }
                 I::MaterializeEntry {
                     creator: expected,
+                    component,
                     content,
                     step_index,
                     ..
                 } => {
-                    let Some(Creator::File(file, key)) = &mut creator else {
-                        return Err(invalid(
-                            "tree executor materialization original writer absent",
-                        ));
+                    let (mut writer, key) = match &creator {
+                        Some(Creator::File(file, key)) => {
+                            file.original_creation()?.verify()?;
+                            (file.reader(), key)
+                        }
+                        Some(Creator::RecordedFile(file, key))
+                            if file.matches_path(&execution.owner_path.join(component))? =>
+                        {
+                            (file.reader(), key)
+                        }
+                        _ => {
+                            return Err(invalid(
+                                "tree executor materialization bound writer absent",
+                            ));
+                        }
                     };
-                    if native(*key) != *expected || file.reader().metadata()?.len() != 0 {
+                    if native(*key) != *expected || writer.metadata()?.len() != 0 {
                         return Err(invalid("tree executor materialization creator differs"));
                     }
-                    file.original_creation()?.verify()?;
                     let parent = self
                         .database_path
                         .parent()
@@ -1517,14 +1582,20 @@ impl Journal {
                         {
                             return Err(invalid("tree executor CAS chunk differs"));
                         }
-                        file.writer().write_all(&bytes)?;
+                        writer.write_all(&bytes)?;
                     }
-                    file.writer().sync_all()?;
-                    verify_content(file.reader(), content)?;
+                    writer.sync_all()?;
+                    verify_content(writer, content)?;
                     if let Some(metadata) = expected_metadata(*step_index) {
-                        crate::portable_file_metadata::apply(file.reader(), metadata)?;
+                        crate::portable_file_metadata::apply(writer, metadata)?;
                     }
-                    file.writer().sync_all()?;
+                    writer.sync_all()?;
+                    creator = match creator.take() {
+                        Some(Creator::RecordedFile(file, key)) => {
+                            Some(Creator::SealedFile(file, key, content.clone()))
+                        }
+                        original => original,
+                    };
                     checkpoint_index(
                         "after_tree_entry_materialized",
                         progress
@@ -1582,11 +1653,21 @@ impl Journal {
                             file.rename_no_replace(&destination)?;
                             (*key, Some(content))
                         }
-                        Creator::Directory(directory, key) if *kind == EntryKind::Directory => {
+                        Creator::Directory(directory, key)
+                        | Creator::RecordedDirectory(directory, key)
+                            if *kind == EntryKind::Directory =>
+                        {
                             if native(*key) != *expected {
                                 return Err(invalid("tree publish directory fullID differs"));
                             }
-                            directory.original_creation()?.verify()?;
+                            if matches!(original, Creator::Directory(..)) {
+                                directory.original_creation()?.verify()?;
+                            }
+                            if !directory.matches_path(&execution.owner_path.join(component))? {
+                                return Err(invalid(
+                                    "tree publish recorded directory slot differs",
+                                ));
+                            }
                             if fs::read_dir(execution.owner_path.join(component))?
                                 .next()
                                 .is_some()
@@ -1740,7 +1821,8 @@ impl Journal {
                                 }
                             }
                         }
-                        Creator::Directory(directory, key) => {
+                        Creator::Directory(directory, key)
+                        | Creator::RecordedDirectory(directory, key) => {
                             let path = match &intent {
                                 I::CreateEntry { component, .. } => {
                                     execution.owner_path.join(component)
@@ -1755,27 +1837,41 @@ impl Journal {
                                     "tree observed original directory creator changed",
                                 ));
                             }
-                            directory.original_creation()?.verify()?;
+                            if matches!(creator, Creator::Directory(..)) {
+                                directory.original_creation()?.verify()?;
+                            } else if fs::read_dir(&path)?.next().is_some() {
+                                return Err(invalid(
+                                    "tree recovered directory acquired foreign member",
+                                ));
+                            }
+                        }
+                        Creator::RecordedFile(..) => {
+                            return Err(invalid("tree recovered file lacks materialization"));
                         }
                         Creator::SealedFile(file, key, content) => {
-                            if file.key()? != *key {
+                            let (slot, step_index) = match &intent {
+                                I::MaterializeEntry {
+                                    component,
+                                    step_index,
+                                    ..
+                                } => (execution.owner_path.join(component), step_index),
+                                I::PublishEntry {
+                                    path, step_index, ..
+                                } => (execution.scope.root.join(path.as_str()), step_index),
+                                _ => return Err(invalid("tree recovered sealed creator phase")),
+                            };
+                            if file.key()? != *key || !file.matches_path(&slot)? {
                                 return Err(invalid("tree recovered sealed creator differs"));
                             }
                             verify_content(file.reader(), content)?;
-                            if let I::PublishEntry { step_index, .. } = &intent {
-                                if let Some(metadata) = expected_metadata(*step_index) {
-                                    let observed =
-                                        crate::portable_file_metadata::capture(file.reader())?
-                                            .ok_or_else(|| {
-                                                invalid(
-                                                    "tree observed portable metadata unavailable",
-                                                )
-                                            })?;
-                                    if !metadata.matches_observed(&observed) {
-                                        return Err(invalid(
-                                            "tree observed portable metadata differs",
-                                        ));
-                                    }
+                            if let Some(metadata) = expected_metadata(*step_index) {
+                                let observed =
+                                    crate::portable_file_metadata::capture(file.reader())?
+                                        .ok_or_else(|| {
+                                            invalid("tree observed portable metadata unavailable")
+                                        })?;
+                                if !metadata.matches_observed(&observed) {
+                                    return Err(invalid("tree observed portable metadata differs"));
                                 }
                             }
                         }
