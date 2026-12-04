@@ -265,6 +265,7 @@ impl VerifiedNodeStateArchive {
             record_digest: ContentId::hash(&[]),
             manifest,
             bounds,
+            inspection,
             data: None,
             worktree: None,
             directories: BTreeMap::new(),
@@ -287,6 +288,9 @@ impl VerifiedNodeStateArchive {
             history_pending: BTreeMap::new(),
             execution_deadline: Some(deadline),
             pending_forwarded: None,
+            original_recovery: None,
+            original_pending_journal: None,
+            original_resume_plan: None,
         };
         let mut missing_sidecars = Vec::new();
         let mut resumed_intent = None;

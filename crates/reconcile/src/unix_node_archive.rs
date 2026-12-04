@@ -22,7 +22,7 @@ mod completion_frames;
 mod generation_budget;
 mod reacquire;
 pub use reacquire::{ClosedPendingUnixPage, ReacquiredOriginalUnixNode, UnixGenerationReacquireFailure, ClosedReacquiredUnixGeneration};
-pub use reacquire::{AdmittedOrdinaryUnixNode, PendingOrdinaryUnixAdoption};
+pub use reacquire::{AdmittedOrdinaryUnixNode, PendingOrdinaryUnixAdoption, PendingOriginalRecovery};
 pub use reacquire::{OriginalUnixForwardedOutcome, OriginalUnixForwardedRequest};
 pub use reacquire::{OriginalUnixRootFileOutcome, OriginalUnixRootFileRequest};
 pub use reacquire::{ClosedOriginalUnixNodeSnapshotPruning, PrunedOriginalUnixNode, UnixNodeSnapshotPruningFailure};

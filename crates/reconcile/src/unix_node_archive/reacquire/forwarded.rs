@@ -500,14 +500,14 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         }
         self.observe_forwarded_native()?;
         let journal=self.journal.as_mut().expect("same Journal");
-        let prepared=match source {
+        let mut prepared=match source {
             NativeStepSource::Forwarded { envelope,index,origin,forwarder } => PreparedNativeStep::Forwarded(
                 journal.prepare_forwarded_file_step(envelope,origin,forwarder,limits.max_storage_entries,index)?),
             NativeStepSource::Original { envelope,index,origin } => PreparedNativeStep::Original(
                 journal.prepare_received_original_step(envelope,origin,index,limits.max_storage_entries)?),
         };
         let manifest = prepared.manifest().clone();
-        let intent = prepared.durable_intent_bytes().to_vec();
+        let mut intent = prepared.durable_intent_bytes().to_vec();
         let intent_slot = Slot::new(
             true,
             &[&format!(
@@ -538,11 +538,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 },
             };
         let intent_role=if original_domain { "original_intent" } else { "forwarded_intent" };
+        let (plan_slot, native_slot) = super::original_durable::names(self.record.generation, self.record.turns);
         let mut extra = vec![
             object(
                 intent_role,
                 intent_slot.parts.join("/"),
-                intent.len() as u64,
+                if original_domain { 4096 } else { intent.len() as u64 },
                 Some(ContentId::hash(&intent)),
             ),
             object(
@@ -552,6 +553,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 Some(ContentId::hash(&[])),
             ),
         ];
+        if original_domain {
+            for (role, slot) in [("original_native_plan", &plan_slot), ("original_native_witness", &native_slot)] {
+                extra.push(object(role, slot.parts.join("/"), super::original_durable::LIMIT as u64,
+                    Some(ContentId::hash(&[]))));
+            }
+        }
         if let Change::Put { entry } = &op.payload.change {
             extra.push(object(
                 if directory {
@@ -636,8 +643,27 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             ));
         }
         self.require_next_close_budget(&planned_record, &extra, 1)?;
+        let durable = if let PreparedNativeStep::Original(original) = &prepared {
+            // The SQL projection retains the authenticated complete page ID;
+            // use that same ID for this separate signed native-domain plan.
+            let sql = original.recovery_plan_bytes()?;
+            let request = original.request_id()?;
+            let mut absences = vec![plan_slot.clone(), native_slot.clone(), intent_slot.clone(), receipt_slot.clone()];
+            if replacing { absences.push(retained.clone()); }
+            else { absences.push(to.clone()); }
+            if let Some(existing) = self.original_resume_plan.take() {
+                self.verify_resumed_durable_inputs(&existing, &request, &sql, limits, &planned_record, &extra)?;
+                Some(existing)
+            } else { Some(self.prepare_durable_original(&request, sql, limits, &absences, &planned_record, &extra)?) }
+        } else { None };
         self.poisoned = true;
-        self.create(&intent_slot, &intent)?;
+        if let Some(durable) = &durable {
+            if !self.observed.contains_key(&plan_slot) {
+                self.create(&plan_slot, durable.bytes())?;
+                self.record.objects.push(self.describe_created(&plan_slot, "original_native_plan", durable.bytes())?);
+            }
+            crate::fault::checkpoint("unix_original_plan_durable_before_native");
+        } else { self.create(&intent_slot, &intent)?; }
         for (reference, data) in chunks {
             self.import_stream_chunk(reference, data)?;
         }
@@ -701,6 +727,32 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                     self.update_forwarded_file_record(from, &to)?;
                 }
             }
+        }
+        if let Some(durable) = &durable {
+            // The same actual native FDs remain held. A failure before this
+            // complete witness is durable remains explicitly unsupported.
+            crate::fault::checkpoint("unix_original_native_effect_before_witness");
+            let old_manifest = std::mem::replace(&mut self.manifest, manifest.clone());
+            let observed = self.observe_forwarded_native();
+            self.manifest = old_manifest;
+            observed?;
+            let native = self.complete_durable_original(durable, &self.record)?;
+            self.create(&native_slot, &native)?;
+            self.record.objects.push(self.describe_created(&native_slot, "original_native_witness", &native)?);
+            crate::fault::checkpoint("unix_original_native_witness_durable_before_sql");
+            let PreparedNativeStep::Original(original) = prepared else { unreachable!("same original plan") };
+            let mut journal = self.journal.take().expect("same original Journal");
+            let bound = if let Some(plan) = self.created.get(&plan_slot) {
+                journal.bind_received_original_witness(original, plan, durable.bytes(), &self.created[&native_slot], &native)
+            } else {
+                journal.bind_received_original_recovered_plan(original, self.root(true), &self.observed[&plan_slot],
+                    plan_slot.name(), durable.bytes(), &self.created[&native_slot], &native)
+            };
+            self.journal = Some(journal);
+            let original = bound?;
+            intent = original.durable_intent_bytes().to_vec();
+            self.create(&intent_slot, &intent)?;
+            prepared = PreparedNativeStep::Original(original);
         }
         let mut record = self.record.clone();
         record

@@ -32,6 +32,8 @@ pub(super) fn operation_ranges(operations: &[Operation]) -> Result<Vec<OriginalU
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OriginalUnixTransitionInput {
     OriginalReceivedStep { request: ContentId, index: u32, expected: SnapshotId, root: SnapshotId },
+    OriginalReceivedStepV2 { request: ContentId, index: u32, expected: SnapshotId, root: SnapshotId,
+        plan: ContentId, native: ContentId },
     Local {
         expected: Option<SnapshotId>,
         root: SnapshotId,
@@ -145,7 +147,8 @@ pub(super) fn verify_transition_input(connection: &rusqlite::Connection, space: 
                 Ok(operation)
             };
             match &record.input {
-                OriginalUnixTransitionInput::OriginalReceivedStep { request, index, expected, root } => {
+                OriginalUnixTransitionInput::OriginalReceivedStep { request, index, expected, root }
+                | OriginalUnixTransitionInput::OriginalReceivedStepV2 { request, index, expected, root, .. } => {
                     super::original::verify_transition(connection, record, intent, request, *index, expected, root)?;
                 }
                 OriginalUnixTransitionInput::Local { expected, root, operations, timestamp, retention } => {

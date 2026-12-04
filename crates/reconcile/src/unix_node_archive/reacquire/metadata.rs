@@ -141,7 +141,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
     /// generation carrying new ordered receipts must have a complete chain;
     /// the actual current rows are already independently audited by reopen.
     pub(super) fn verify_metadata_lineage(&mut self) -> Result<()> {
-        let inputs = ordered_inputs(&self.record, &|slot, maximum| self.held_metadata_bytes(slot, maximum))?;
+        let inputs = ordered_inputs(self.archive, &self.record, &|slot, maximum| self.held_metadata_bytes(slot, maximum))?;
         for (record, intent) in inputs {
             self.journal.as_mut().unwrap().verify_original_transition_input(&record, &intent)?;
         }
@@ -164,7 +164,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
 }
 // Descriptions are validated against retained originals by both callers; this
 // collector grants no native/SQL owner, only bounded inputs for the same audit.
-pub(in crate::unix_node_archive) fn ordered_inputs(record: &budget::Record,
+pub(in crate::unix_node_archive) fn ordered_inputs(archive: &VerifiedNodeStateArchive, record: &budget::Record,
     read: &impl Fn(&Slot, usize) -> Result<Vec<u8>>)
     -> Result<Vec<(OriginalUnixTransitionRecord, Vec<u8>)>> {
         let mut inputs = Vec::new();
@@ -201,13 +201,18 @@ pub(in crate::unix_node_archive) fn ordered_inputs(record: &budget::Record,
                 let (role, name) = match record.input {
                     OriginalUnixTransitionInput::Local { .. } => ("local_intent", format!("unix-local-{}-{turn}.intent", prior.generation)),
                     OriginalUnixTransitionInput::ForwardedSubtree { .. } | OriginalUnixTransitionInput::ForwardedFileStep { .. } | OriginalUnixTransitionInput::ForwardedFile { .. } | OriginalUnixTransitionInput::ForwardedPut { .. } => ("forwarded_intent", format!("unix-forwarded-{}-{turn}.intent", prior.generation)),
-                    OriginalUnixTransitionInput::OriginalReceivedStep { .. } => ("original_intent", format!("unix-original-{}-{turn}.intent", prior.generation)),
+                    OriginalUnixTransitionInput::OriginalReceivedStep { .. }
+                    | OriginalUnixTransitionInput::OriginalReceivedStepV2 { .. } => ("original_intent", format!("unix-original-{}-{turn}.intent", prior.generation)),
                     OriginalUnixTransitionInput::Receive { .. } => ("metadata_intent", format!("unix-metadata-{}-{turn}.intent", prior.generation)),
                 };
                 if !current.objects.iter().any(|object| object.role == role && object.path == name) {
                     return Err(ReconcileError::Invariant("Unix ordered original intent member absent"));
                 }
                 let intent = read(&Slot::new(true, &[&name]), 4096)?;
+                if let OriginalUnixTransitionInput::OriginalReceivedStepV2 { request, plan, native, expected, .. } = &record.input {
+                    super::original_durable::verify_lineage(archive, current, prior, &record,
+                        request, expected, plan, native, turn, read)?;
+                }
                 inputs.push((record.clone(), intent));
                 frontier = record.after;
             }

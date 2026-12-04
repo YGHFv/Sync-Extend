@@ -57,6 +57,11 @@ pub enum Action {
         #[arg(long)]
         request: ContentId,
     },
+    /// Resume this page_request_id from its signed original native plan/witness.
+    ResumeOriginalPage {
+        #[arg(long)]
+        request: ContentId,
+    },
     /// Apply or resume one exact signed forwarded page through its prepared native owner.
     ForwardPage {
         #[arg(long)]
@@ -552,6 +557,18 @@ fn native(
                 let closed=completed.closed;
                 Ok((closed.actual_closed_descriptors(),Generation { number:closed.generation(),record:closed.path().to_path_buf(),digest:closed.digest().clone() },
                     Some(json!({"state":"applied","page_request_id":request,"signature_domain":"original","receipt":completed.receipt}))))
+            }
+            Action::ResumeOriginalPage { request } => {
+                let generation = descriptor.generation.as_ref().ok_or("original recovery requires its exact closed predecessor generation")?;
+                entered_native = true;
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                let pending = archive.resume_received_original_page_until(&namespace, &descriptor.data, &descriptor.worktree,
+                    generation.number, &generation.digest, &request, descriptor.inspection.bounds(), descriptor.restore.bounds(), limits, deadline)
+                    .map_err(resume_failure)?;
+                let completed = pending.resume().map_err(resume_failure)?;
+                let closed = completed.closed;
+                Ok((closed.actual_closed_descriptors(), Generation { number: closed.generation(), record: closed.path().to_path_buf(), digest: closed.digest().clone() },
+                    Some(json!({"state":"applied","page_request_id":request,"signature_domain":"original","resumed_original":true,"receipt":completed.receipt}))))
             }
             Action::ForwardPage { .. } => {
                 let generation = descriptor

@@ -20,11 +20,359 @@ pub struct PreparedOriginalUnixMaterialization {
     transition: ordered::OriginalUnixTransitionRecord,
 }
 impl PreparedOriginalUnixMaterialization {
+    pub fn request_id(&self) -> Result<ContentId> {
+        self.envelope.signed_page.page.request_id()
+            .map_err(|_| JournalError::Invariant("original prepared exact page request"))
+    }
     pub fn manifest(&self) -> &Manifest {
         &self.manifest
     }
     pub fn durable_intent_bytes(&self) -> &[u8] {
         &self.intent
+    }
+
+    /// A bounded description of the complete deterministic SQL transition.
+    /// This serialization contains no live session binding or writer authority.
+    pub fn recovery_plan_bytes(&self) -> Result<Vec<u8>> {
+        let mut transition = self.transition.clone();
+        transition.after = self.after.clone();
+        let bytes = serde_json::to_vec(&RecoveryPlan {
+            tag: "sync-extend.original-unix-received-plan.v2".into(),
+            intent: self.intent.clone(), transition,
+            envelope: self.envelope.clone(), index: self.index,
+            baseline: self.baseline.clone(), manifest: self.manifest.clone(),
+        })?;
+        if bytes.len() > 1024 * 1024 {
+            return Err(JournalError::Invariant("original complete recovery projection byte bound"));
+        }
+        Ok(bytes)
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RecoveryPlan {
+    tag: String,
+    intent: Vec<u8>,
+    transition: ordered::OriginalUnixTransitionRecord,
+    envelope: OriginalPageEnvelope,
+    index: usize,
+    baseline: Manifest,
+    manifest: Manifest,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WitnessedIntent {
+    tag: String,
+    plan: ContentId,
+    native: ContentId,
+    original: Vec<u8>,
+}
+
+#[derive(Deserialize)]
+struct NativeKey { device: u64, inode: u64, uid: u32 }
+#[derive(Deserialize)]
+struct NativeRecordBinding {
+    generation: u32, turns: u32, space: sync_extend_core_model::SpaceId,
+    namespace: NativeKey, data: NativeKey, database: [NativeKey; 5],
+    root: SnapshotId, rows: ContentId,
+}
+#[derive(Deserialize)]
+struct NativeBeforeBinding { domain: String, request: ContentId, before: NativeRecordBinding, sql: Vec<u8> }
+#[derive(Deserialize)]
+struct NativeAfterBinding { domain: String, plan: ContentId, after: NativeRecordBinding }
+
+fn signed_native_body(encoded: &[u8], public: &[u8; 32]) -> Result<Vec<u8>> {
+    if encoded.is_empty() || encoded.len() > 1024 * 1024 {
+        return Err(JournalError::Invariant("original signed native recovery envelope bound"));
+    }
+    let (body, signature): (Vec<u8>, Vec<u8>) = serde_json::from_slice(encoded)?;
+    if body.is_empty() || body.len() > 384 * 1024 || signature.len() != 64
+        || serde_json::to_vec(&(body.as_slice(), signature.as_slice()))? != encoded {
+        return Err(JournalError::Invariant("original signed native canonical body bound"));
+    }
+    let key = ed25519_dalek::VerifyingKey::from_bytes(public)
+        .map_err(|_| JournalError::Invariant("original signed native receiver key"))?;
+    let signature = ed25519_dalek::Signature::from_slice(&signature)
+        .map_err(|_| JournalError::Invariant("original signed native signature format"))?;
+    key.verify_strict(&body, &signature)
+        .map_err(|_| JournalError::Invariant("original signed native receiver signature differs"))?;
+    Ok(body)
+}
+
+/// Bounded, internally consistent SQL description. This value contains no
+/// session, connection, file creator or permission to execute a transition.
+/// A signed native plan and freshly acquired actual IO remain prerequisites.
+pub struct OriginalUnixMaterializationRecovery {
+    plan: RecoveryPlan,
+}
+
+/// Holds actual recovered IO behind the one original transition described by
+/// the signed native completion. It has no generic writer or receive method.
+pub struct PendingOriginalUnixMaterializationJournal<'namespace> {
+    original: Option<OriginalUnixRestoredJournal<'namespace>>,
+    projection: OriginalUnixMaterializationRecovery,
+}
+
+pub enum OriginalUnixRecoveryIntent<'owner, 'namespace> {
+    Created(&'owner SealedUnixNativeFile<'namespace>),
+    Observed { member: &'owner sync_extend_platform_fs::ObservedUnixNativeFile<'namespace>, relative: &'owner str },
+}
+
+impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
+    pub fn reopen_received_original_until(
+        io: sync_extend_platform_fs::FreshUnixNativeSqliteIo<'namespace>,
+        projection: OriginalUnixMaterializationRecovery, bounds: NodeInspectionBounds,
+        deadline: Instant,
+    ) -> std::result::Result<PendingOriginalUnixMaterializationJournal<'namespace>, OriginalUnixRestoredJournalFailure<'namespace>> {
+        let original = Self::open_original_binding(io, None,
+            Some((&projection.plan.transition.before, &projection.plan.baseline.root()
+                .expect("decoded original projection has validated roots"))),
+            &projection.plan.transition.space, bounds, Some(deadline), None, Some(&projection))?;
+        Ok(PendingOriginalUnixMaterializationJournal { original: Some(original), projection })
+    }
+}
+
+impl<'namespace> PendingOriginalUnixMaterializationJournal<'namespace> {
+    pub fn envelope(&self) -> &OriginalPageEnvelope { &self.projection.plan.envelope }
+
+    pub fn verify(&mut self) -> Result<()> { self.original.as_mut().expect("pending actual Journal").verify() }
+    pub fn device(&mut self) -> Result<sync_extend_core_model::DeviceId> {
+        self.original.as_mut().expect("pending actual Journal").original_metadata_device()
+    }
+    pub fn verify_transition_input(&mut self, transition: &ordered::OriginalUnixTransitionRecord, intent: &[u8]) -> Result<()> {
+        self.original.as_mut().expect("pending actual Journal").verify_original_transition_input(transition, intent)
+    }
+    pub fn verify_archive_source(&mut self, source: &ContentId, image: &ContentId) -> Result<()> {
+        self.original.as_mut().expect("pending actual Journal").verify_original_archive_source(source, image)
+    }
+
+    pub fn finish_witnessed_step<'owner>(&'owner mut self,
+        root: &sync_extend_platform_fs::OriginalUnixNativeRoot<'_>,
+        plan: &sync_extend_platform_fs::ObservedUnixNativeFile<'_>, plan_name: &str, plan_hash: &ContentId,
+        native: &sync_extend_platform_fs::ObservedUnixNativeFile<'_>, native_name: &str, native_hash: &ContentId,
+        intent: OriginalUnixRecoveryIntent<'_, '_>, maximum_entries: usize,
+    ) -> Result<local_commit::OriginalUnixCommittedLocal<'owner, 'namespace>> {
+        let projection_bytes = serde_json::to_vec(&self.projection.plan)?;
+        let expected_intent = self.projection.witnessed_intent_bytes(plan_hash, native_hash)?;
+        let transition = self.projection.witnessed_transition(plan_hash, native_hash)?;
+        let owner = self.original.as_mut().expect("same pending actual Journal");
+        owner.verify()?;
+        let loan = owner.io.as_ref().expect("same original IO").session_loan()?;
+        let plan_bytes = plan.read_bounded()?;
+        let native_bytes = native.read_bounded()?;
+        let (exact_plan, exact_native, exact_intent) = self.projection.verify_signed_native(&plan_bytes, &native_bytes)?;
+        if plan_name != exact_plan || native_name != exact_native {
+            return Err(JournalError::Invariant("original recovery exact signed native metadata slots"));
+        }
+        for (member, name, digest) in [(plan, plan_name, plan_hash), (native, native_name, native_hash)] {
+            loan.verify_retention_member(root, member, name)?;
+            let bytes = member.read_bounded()?;
+            if bytes.is_empty() || bytes.len() > 1024 * 1024 || ContentId::hash(&bytes) != *digest {
+                return Err(JournalError::Invariant("original recovery actual native description differs"));
+            }
+        }
+        match intent {
+            OriginalUnixRecoveryIntent::Created(member) => loan.verify_durable_intent(member, &expected_intent)?,
+            OriginalUnixRecoveryIntent::Observed { member, relative } => {
+                if relative != exact_intent { return Err(JournalError::Invariant("original recovery exact canonical intent slot")); }
+                loan.verify_recovered_description(root, member, relative, &expected_intent)?;
+            },
+        }
+        if local_commit::rows_digest(&owner.expected) == self.projection.plan.transition.before {
+            let mut prepared = owner.prepare_received_original_step(&self.projection.plan.envelope,
+                &self.projection.plan.envelope.source.public_key, 0, maximum_entries)?;
+            if prepared.recovery_plan_bytes()? != projection_bytes {
+                return Err(JournalError::Invariant("original recovery complete before planner differs"));
+            }
+            prepared.intent = expected_intent;
+            prepared.transition = transition;
+            return owner.commit_received_original_checked(prepared);
+        }
+        if local_commit::rows_digest(&owner.expected) != self.projection.plan.transition.after
+            || owner.next_local_turn != transition.turn || owner.completed_transition.is_some() {
+            return Err(JournalError::Invariant("original recovery complete SQL after differs"));
+        }
+        owner.poisoned = true;
+        let call = OriginalInspectionCall::begin(&mut owner.journal.as_mut().expect("same original Journal").connection,
+            owner.bounds)?;
+        let result = ordered::verify_transition_input(&call.connection, &owner.space, owner.bounds,
+            &transition, &expected_intent);
+        call.finish(result)?;
+        let receipt = serde_json::to_vec(&transition)?;
+        if receipt.len() > ordered::MAX_RECEIPT_BYTES {
+            return Err(JournalError::Invariant("original recovered ordered receipt bound"));
+        }
+        owner.completed_transition = Some(receipt);
+        owner.next_local_turn += 1;
+        owner.poisoned = false;
+        Ok(local_commit::OriginalUnixCommittedLocal { owner,
+            root: self.projection.plan.manifest.root()?, rows: self.projection.plan.transition.after.clone(),
+            turn: self.projection.plan.transition.turn + 1, finished: false })
+    }
+
+    /// Only the actual ordered creator ACK clears the pending gate. Decoded
+    /// descriptions alone cannot expose the ordinary fixed writer methods.
+    pub fn into_completed(mut self) -> std::result::Result<OriginalUnixRestoredJournal<'namespace>, (JournalError, Self)> {
+        let checked = (|| -> Result<()> {
+            let original = self.original.as_mut().expect("same pending original");
+            original.verify()?;
+            if original.completed_transition.is_some()
+                || original.next_local_turn != self.projection.plan.transition.turn + 1
+                || local_commit::rows_digest(&original.expected) != self.projection.plan.transition.after {
+                return Err(JournalError::Invariant("original recovery actual ordered creator acknowledgment required"));
+            }
+            Ok(())
+        })();
+        if let Err(error) = checked { return Err((error, self)); }
+        Ok(self.original.take().expect("completed actual original"))
+    }
+
+    pub fn close_retaining(mut self) -> std::result::Result<sync_extend_platform_fs::ClosedUnixOriginalResources,
+        OriginalUnixRestoredJournalFailure<'namespace>> {
+        self.original.take().expect("same pending original").close_retaining()
+    }
+}
+impl Drop for PendingOriginalUnixMaterializationJournal<'_> {
+    fn drop(&mut self) {
+        if let Some(original) = self.original.take() { let _ = Box::leak(Box::new(original)); }
+    }
+}
+impl OriginalUnixMaterializationRecovery {
+    fn verify_signed_native(&self, plan: &[u8], native: &[u8]) -> Result<(String, String, String)> {
+        let public = &self.plan.envelope.receiver.public_key;
+        let before: NativeBeforeBinding = serde_json::from_slice(&signed_native_body(plan, public)?)?;
+        let after: NativeAfterBinding = serde_json::from_slice(&signed_native_body(native, public)?)?;
+        let keys_match = |record: &NativeRecordBinding| {
+            let keys = std::iter::once(&record.namespace).chain(std::iter::once(&record.data)).chain(record.database.iter())
+                .map(|key| (key.device, key.inode, key.uid)).collect::<Vec<_>>();
+            keys.as_slice() == self.plan.transition.keys.as_slice()
+                && record.rows == self.plan.transition.before && record.root == self.plan.baseline.root().expect("decoded root")
+                && record.space == self.plan.transition.space
+        };
+        if before.domain != "sync-extend.original-native-before.v2"
+            || after.domain != "sync-extend.original-native-complete.v2" || after.plan != ContentId::hash(plan)
+            || before.request != self.request()? || before.sql != serde_json::to_vec(&self.plan)?
+            || !keys_match(&before.before) || !keys_match(&after.after)
+            || before.before.generation != after.after.generation || before.before.turns != after.after.turns {
+            return Err(JournalError::Invariant("original signed native complete SQL/keys/domain binding differs"));
+        }
+        let prefix = format!("unix-original-{}-{}", before.before.generation, before.before.turns);
+        Ok((format!("{prefix}.plan.v2"), format!("{prefix}.native.v2"), format!("{prefix}.intent")))
+    }
+    pub(super) fn local_turn(&self) -> u32 { self.plan.transition.turn }
+
+    pub(super) fn verify_opened_frontier(&self, original: &OriginalUnixRestoredJournal<'_>,
+        before: &ContentId, root: &SnapshotId, actual: &ContentId, manifest: &Manifest) -> Result<()> {
+        let keys = original.io.as_ref().ok_or(JournalError::Invariant("recovery original IO absent"))?
+            .session_loan()?.observed_keys()?.map(|key| (key.device, key.inode, key.uid));
+        if *before != self.plan.transition.before || *root != self.plan.baseline.root()?
+            || self.plan.transition.space != original.space || keys != self.plan.transition.keys
+            || !(*actual == self.plan.transition.before && *manifest == self.plan.baseline
+                || *actual == self.plan.transition.after && *manifest == self.plan.manifest) {
+            return Err(JournalError::Invariant("original recovery exact complete SQL before/after and actual seven keys"));
+        }
+        Ok(())
+    }
+
+    pub(super) fn verify_opened_original(&self, original: &mut OriginalUnixRestoredJournal<'_>) -> Result<()> {
+        if original.original_retained_envelope(&self.request()?)? != self.plan.envelope {
+            return Err(JournalError::Invariant("original recovery retained signed inbox differs"));
+        }
+        if local_commit::rows_digest(&original.expected) == self.plan.transition.after {
+            let call = OriginalInspectionCall::begin(&mut original.journal.as_mut()
+                .expect("same original Journal").connection, original.bounds)?;
+            let result = observe_materialized(&call.connection, &self.plan.envelope, &self.plan.manifest);
+            call.finish(result)?;
+        }
+        original.verify()
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<Self> {
+        if bytes.is_empty() || bytes.len() > 1024 * 1024 {
+            return Err(JournalError::Invariant("original recovery complete projection bound"));
+        }
+        let plan: RecoveryPlan = serde_json::from_slice(bytes)?;
+        let described: Intent = serde_json::from_slice(&plan.intent)?;
+        let page = &plan.envelope.signed_page.page;
+        let request = page.request_id().map_err(|_| JournalError::Invariant("original recovery request"))?;
+        let expected = plan.baseline.root()?;
+        let root = plan.manifest.root()?;
+        let input_matches = matches!(&plan.transition.input,
+            ordered::OriginalUnixTransitionInput::OriginalReceivedStep { request: id, index: 0, expected: from, root: to }
+                if *id == request && *from == expected && *to == root);
+        let (input, size) = crate::backup_image::native_history_persistence::bounded_digest(
+            &(&plan.envelope, &plan.baseline, &plan.manifest), 32 * 1024 * 1024)?;
+        if plan.tag != "sync-extend.original-unix-received-plan.v2" || plan.index != 0
+            || page.operations.len() != 1 || !input_matches || plan.intent.len() > 4096
+            || plan.transition.tag != "sync-extend.original-unix-ordered-transition.v2"
+            || plan.transition.space != page.space_id || plan.transition.turn >= 128
+            || described.tag != "sync-extend.original-unix-received-materialization.v1"
+            || described.keys != plan.transition.keys || described.turn != plan.transition.turn
+            || described.before != plan.transition.before || described.after != plan.transition.after
+            || described.request != request || described.index != 0
+            || described.input != input || described.bytes != size
+            || plan.transition.intent != ContentId::hash(&plan.intent)
+            || projected(&plan.envelope, &plan.baseline, 0)? != plan.manifest
+            || serde_json::to_vec(&plan)? != bytes {
+            return Err(JournalError::Invariant("original recovery deterministic complete projection differs"));
+        }
+        Ok(Self { plan })
+    }
+
+    pub fn request(&self) -> Result<ContentId> {
+        self.plan.envelope.signed_page.page.request_id()
+            .map_err(|_| JournalError::Invariant("original recovery exact request"))
+    }
+    pub fn before_rows(&self) -> &ContentId { &self.plan.transition.before }
+    pub fn after_rows(&self) -> &ContentId { &self.plan.transition.after }
+    pub fn before_manifest(&self) -> &Manifest { &self.plan.baseline }
+    pub fn after_manifest(&self) -> &Manifest { &self.plan.manifest }
+
+    pub fn witnessed_intent_bytes(&self, plan: &ContentId, native: &ContentId) -> Result<Vec<u8>> {
+        let bytes = serde_json::to_vec(&WitnessedIntent {
+            tag: "sync-extend.original-unix-witnessed-materialization.v2".into(),
+            plan: plan.clone(), native: native.clone(), original: self.plan.intent.clone(),
+        })?;
+        if bytes.len() > 4096 { return Err(JournalError::Invariant("original recovery witnessed intent bound")); }
+        Ok(bytes)
+    }
+
+    fn witnessed_transition(&self, plan: &ContentId, native: &ContentId)
+        -> Result<ordered::OriginalUnixTransitionRecord> {
+        let mut transition = self.plan.transition.clone();
+        transition.input = ordered::OriginalUnixTransitionInput::OriginalReceivedStepV2 {
+            request: self.request()?, index: 0, expected: self.plan.baseline.root()?,
+            root: self.plan.manifest.root()?, plan: plan.clone(), native: native.clone(),
+        };
+        transition.intent = ContentId::hash(&self.witnessed_intent_bytes(plan, native)?);
+        Ok(transition)
+    }
+
+    pub fn verify_transition(&self, actual: &ordered::OriginalUnixTransitionRecord,
+        plan: &ContentId, native: &ContentId) -> Result<()> {
+        if serde_json::to_vec(actual)? != serde_json::to_vec(&self.witnessed_transition(plan, native)?)? {
+            return Err(JournalError::Invariant("original recovery ordered complete after frontier differs"));
+        }
+        Ok(())
+    }
+}
+
+fn legacy_intent<'a>(intent: &'a [u8], record: &ordered::OriginalUnixTransitionRecord)
+    -> Result<std::borrow::Cow<'a, [u8]>> {
+    match &record.input {
+        ordered::OriginalUnixTransitionInput::OriginalReceivedStepV2 { plan, native, .. } => {
+            let wrapped: WitnessedIntent = serde_json::from_slice(intent)?;
+            if wrapped.tag != "sync-extend.original-unix-witnessed-materialization.v2"
+                || wrapped.plan != *plan || wrapped.native != *native || wrapped.original.len() > 4096 {
+                return Err(JournalError::Invariant("original v2 exact native/plan intent binding"));
+            }
+            Ok(std::borrow::Cow::Owned(wrapped.original))
+        }
+        ordered::OriginalUnixTransitionInput::OriginalReceivedStep { .. } =>
+            Ok(std::borrow::Cow::Borrowed(intent)),
+        _ => Err(JournalError::Invariant("original recovery refuses other signature domain")),
     }
 }
 
@@ -339,6 +687,67 @@ fn apply_sql(
 }
 
 impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
+    /// Bind the already prepared deterministic SQL transition to two actual
+    /// durable creator files. Hashes alone cannot supply this session's FDs.
+    pub fn bind_received_original_witness(
+        &mut self,
+        mut prepared: PreparedOriginalUnixMaterialization,
+        plan: &SealedUnixNativeFile<'_>, plan_bytes: &[u8],
+        native: &SealedUnixNativeFile<'_>, native_bytes: &[u8],
+    ) -> Result<PreparedOriginalUnixMaterialization> {
+        self.verify()?;
+        if plan_bytes.is_empty() || native_bytes.is_empty()
+            || plan_bytes.len() > 1024 * 1024 || native_bytes.len() > 1024 * 1024 {
+            return Err(JournalError::Invariant("original complete durable plan/native byte bounds"));
+        }
+        let loan = self.io.as_ref().expect("same original IO").session_loan()?;
+        loan.verify_binding(&prepared.binding)?;
+        loan.verify_durable_intent(plan, plan_bytes)?;
+        loan.verify_durable_intent(native, native_bytes)?;
+        self.bind_received_original_hashes(prepared, plan_bytes, native_bytes)
+    }
+
+    pub fn bind_received_original_recovered_plan(
+        &mut self, prepared: PreparedOriginalUnixMaterialization,
+        root: &sync_extend_platform_fs::OriginalUnixNativeRoot<'_>,
+        plan: &sync_extend_platform_fs::ObservedUnixNativeFile<'_>, plan_name: &str, plan_bytes: &[u8],
+        native: &SealedUnixNativeFile<'_>, native_bytes: &[u8],
+    ) -> Result<PreparedOriginalUnixMaterialization> {
+        self.verify()?;
+        if native_bytes.is_empty() || native_bytes.len() > 1024 * 1024 {
+            return Err(JournalError::Invariant("original recovered native witness byte bound"));
+        }
+        let loan = self.io.as_ref().expect("same original IO").session_loan()?;
+        loan.verify_binding(&prepared.binding)?;
+        loan.verify_recovered_description(root, plan, plan_name, plan_bytes)?;
+        loan.verify_durable_intent(native, native_bytes)?;
+        self.bind_received_original_hashes(prepared, plan_bytes, native_bytes)
+    }
+
+    fn bind_received_original_hashes(&mut self, mut prepared: PreparedOriginalUnixMaterialization,
+        plan_bytes: &[u8], native_bytes: &[u8]) -> Result<PreparedOriginalUnixMaterialization> {
+        let projection = OriginalUnixMaterializationRecovery::decode(&prepared.recovery_plan_bytes()?)?;
+        projection.verify_signed_native(plan_bytes, native_bytes)?;
+        let plan = ContentId::hash(plan_bytes);
+        let native = ContentId::hash(native_bytes);
+        let request = prepared.envelope.signed_page.page.request_id()
+            .map_err(|_| JournalError::Invariant("original v2 exact request"))?;
+        let intent = serde_json::to_vec(&WitnessedIntent {
+            tag: "sync-extend.original-unix-witnessed-materialization.v2".into(),
+            plan: plan.clone(), native: native.clone(), original: prepared.intent,
+        })?;
+        if intent.len() > 4096 {
+            return Err(JournalError::Invariant("original v2 witnessed intent byte bound"));
+        }
+        prepared.transition = self.reserve_transition(
+            ordered::OriginalUnixTransitionInput::OriginalReceivedStepV2 {
+                request, index: prepared.index as u32,
+                expected: prepared.baseline.root()?, root: prepared.manifest.root()?, plan, native,
+            }, &intent)?;
+        prepared.intent = intent;
+        Ok(prepared)
+    }
+
     pub fn original_retained_envelope(
         &mut self,
         request: &ContentId,
@@ -521,6 +930,14 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         let loan = self.io.as_ref().expect("same original IO").session_loan()?;
         loan.verify_binding(&prepared.binding)?;
         loan.verify_durable_intent(intent, &prepared.intent)?;
+        self.commit_received_original_checked(prepared)
+    }
+
+    fn commit_received_original_checked<'owner>(&'owner mut self,
+        prepared: PreparedOriginalUnixMaterialization,
+    ) -> Result<local_commit::OriginalUnixCommittedLocal<'owner, 'namespace>> {
+        self.verify()?;
+        self.io.as_ref().expect("same original IO").session_loan()?.verify_binding(&prepared.binding)?;
         if self.next_local_turn != prepared.turn
             || local_commit::rows_digest(&self.expected) != prepared.before
         {
@@ -622,7 +1039,8 @@ pub(super) fn verify_transition(
     expected: &SnapshotId,
     root: &SnapshotId,
 ) -> Result<()> {
-    let described: Intent = serde_json::from_slice(intent)?;
+    let legacy = legacy_intent(intent, record)?;
+    let described: Intent = serde_json::from_slice(&legacy)?;
     if described.tag != "sync-extend.original-unix-received-materialization.v1"
         || described.keys != record.keys
         || described.turn != record.turn

@@ -28,6 +28,8 @@ mod collections;
 mod forwarded_chunks;
 mod forwarded;
 mod original;
+mod original_durable;
+pub use original_durable::PendingOriginalRecovery;
 pub use original::ClosedOriginalUnixPage;
 mod forwarded_subtree;
 mod forwarded_request;
@@ -44,6 +46,7 @@ pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     record_digest: ContentId,
     manifest: Manifest,
     bounds: UnixNodeRestoreBounds,
+    inspection: NodeInspectionBounds,
     data: Option<OriginalUnixNativeRoot<'namespace>>,
     worktree: Option<OriginalUnixNativeRoot<'namespace>>,
     directories: BTreeMap<Slot, AcquiredUnixChildDirectory<'namespace>>,
@@ -67,6 +70,9 @@ pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     history_pending: BTreeMap<ContentId, sync_extend_journal::OriginalUnixRetainedMember<'namespace>>,
     execution_deadline: Option<std::time::Instant>,
     pending_forwarded: Option<PendingForwardedPage>,
+    original_recovery: Option<original_durable::PendingDescription>,
+    original_pending_journal: Option<sync_extend_journal::PendingOriginalUnixMaterializationJournal<'namespace>>,
+    original_resume_plan: Option<original_durable::PreparedDurableOriginal>,
 }
 pub struct UnixGenerationReacquireFailure<'archive, 'namespace> {
     pub error: ReconcileError,
@@ -139,7 +145,8 @@ fn io(error: std::io::Error) -> ReconcileError { ReconcileError::Io(error) }
 fn slot(object: &budget::Object) -> Result<Slot> {
     let data = match object.role.as_str() {
         "data_directory" | "data_file" | "data_lock" | "restore_intent" | "local_intent"
-        | "generation_record" | "original_intent" | "forwarded_intent" | "metadata_intent" | "ordered_receipt"
+        | "generation_record" | "original_intent" | "original_native_plan" | "original_native_witness"
+        | "forwarded_intent" | "metadata_intent" | "ordered_receipt"
         | "forwarded_subtree_plan" | "forwarded_subtree_native" | "adoption_intent" | "adoption_progress" => true,
         "work_directory" | "work_file" | "work_lock" => false,
         _ => {
@@ -222,7 +229,7 @@ impl VerifiedNodeStateArchive {
         UnixGenerationReacquireFailure<'archive, 'namespace>,
     > {
         self.reacquire_unix_generation_for_create(
-            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, None, None,
+            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, None, None, None,
         )
     }
 
@@ -243,7 +250,7 @@ impl VerifiedNodeStateArchive {
         UnixGenerationReacquireFailure<'archive, 'namespace>,
     > {
         self.reacquire_unix_generation_for_create(
-            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, Some(deadline), None,
+            namespace, data, worktree, generation, expected_record, inspection, bounds, None, None, Some(deadline), None, None,
         )
     }
 
@@ -253,7 +260,7 @@ impl VerifiedNodeStateArchive {
         generation: u32, frame: &ContentId, inspection: NodeInspectionBounds, bounds: UnixNodeRestoreBounds,
         deadline: std::time::Instant, request: &sync_extend_journal::UnixRetirementRequest,
     ) -> std::result::Result<ReacquiredOriginalUnixNode<'archive, 'namespace>, UnixGenerationReacquireFailure<'archive, 'namespace>> {
-        self.reacquire_unix_generation_for_create(namespace, data, worktree, generation, frame, inspection, bounds, None, None, Some(deadline), Some(request))
+        self.reacquire_unix_generation_for_create(namespace, data, worktree, generation, frame, inspection, bounds, None, None, Some(deadline), Some(request), None)
     }
 
     fn reacquire_unix_generation_for_create<'archive, 'namespace>(
@@ -269,6 +276,7 @@ impl VerifiedNodeStateArchive {
         request: Option<&OriginalUnixRootFileRequest<'_>>,
         execution_deadline: Option<std::time::Instant>,
         retirement: Option<&sync_extend_journal::UnixRetirementRequest>,
+        original_recovery: Option<(&ContentId, &sync_extend_core_model::limits::LocalLimits)>,
     ) -> std::result::Result<
         ReacquiredOriginalUnixNode<'archive, 'namespace>,
         UnixGenerationReacquireFailure<'archive, 'namespace>,
@@ -374,6 +382,7 @@ impl VerifiedNodeStateArchive {
             record_digest: expected_record.clone(),
             manifest,
             bounds,
+            inspection,
             data: Some(data),
             worktree: None,
             directories: BTreeMap::new(),
@@ -396,6 +405,9 @@ impl VerifiedNodeStateArchive {
             history_pending: BTreeMap::new(),
             execution_deadline,
             pending_forwarded,
+            original_recovery: None,
+            original_pending_journal: None,
+            original_resume_plan: None,
         };
         let checked = (|| -> Result<()> {
             node.check_execution()?;
@@ -406,6 +418,12 @@ impl VerifiedNodeStateArchive {
                 return Err(ReconcileError::Invariant(
                     "original Unix generation worktree differs",
                 ));
+            }
+            // Decode a signed recovery description before choosing directory
+            // ancestry. It grants no writer: every selected inode is acquired
+            // below and both real writer locks/CAS owner precede SQLite IO.
+            if let Some((request, limits)) = original_recovery {
+                node.original_recovery = Some(node.load_pending_original(request, limits)?);
             }
             // Acquire actual directory ancestry before any writable member.
             let mut directories: Vec<_> = node
@@ -495,6 +513,7 @@ impl VerifiedNodeStateArchive {
             // Recheck after both actual writer locks and the actual CAS owner
             // are exclusive, before acquiring/opening any SQLite IO member.
             require_current_generation(node.root(true), generation, node.execution_deadline)?;
+            node.require_original_description_membership()?;
             let mut absent_cas = Vec::new();
             for object in node
                 .record
@@ -509,6 +528,7 @@ impl VerifiedNodeStateArchive {
                 let maximum = usize::try_from(object.bytes)
                     .map_err(|_| ReconcileError::ResourceLimit("observed Unix member capacity"))?
                     .max(1);
+                if !node.observed.contains_key(&slot) {
                 let observed = if parent.parts.is_empty() {
                     node.root(slot.data)
                         .observe_file(slot.name(), maximum, slot.data)
@@ -529,6 +549,7 @@ impl VerifiedNodeStateArchive {
                     result => result?,
                 };
                 node.observed.insert(slot.clone(), observed);
+                }
                 let observed = &node.observed[&slot];
                 let same = observed.key()? == object.original.described()
                     && observed.parent_key()? == object.parent.described()
@@ -553,6 +574,7 @@ impl VerifiedNodeStateArchive {
                 }
             }
             node.verify_predecessors(&archive_root)?;
+            if let Some(pending) = &node.original_recovery { node.verify_pending_original_listings(pending)?; }
             for (index, name) in [
                 "journal.sqlite",
                 "journal.sqlite-wal",
@@ -592,6 +614,17 @@ impl VerifiedNodeStateArchive {
                 node.io_failures.push(f);
                 ReconcileError::Io(error)
             })?;
+            if node.original_recovery.as_ref().is_some_and(|pending| pending.native_hash.is_some()) {
+                let projection = sync_extend_journal::OriginalUnixMaterializationRecovery::decode(
+                    &node.original_recovery.as_ref().unwrap().prepared.sql_bytes())?;
+                let pending = OriginalUnixRestoredJournal::reopen_received_original_until(native_io, projection, inspection,
+                    node.execution_deadline.expect("original recovery requires finite deadline"))
+                    .map_err(|failure| { let (error, failure) = failure.into_error_pair();
+                        node.journal_failures.push(failure); ReconcileError::Journal(error) })?;
+                node.original_pending_journal = Some(pending);
+                node.verify_pending_original_base(inspection)?;
+                return node.check_execution();
+            }
             let journal = match (node.execution_deadline, retirement) {
                 (Some(end), Some(request)) => OriginalUnixRestoredJournal::reopen_retirement_until(native_io, &node.record.rows, &node.record.root, self.space(), inspection, end, request, expected_record),
                 (Some(end), None) => OriginalUnixRestoredJournal::reopen_original_until(
@@ -798,6 +831,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             ));
         }
         require_current_generation(self.root(true), self.record.generation, self.execution_deadline)?;
+        self.require_original_description_membership()?;
         self.verify_original_graph()?;
         self.journal.as_mut().ok_or(ReconcileError::Invariant("original reacquired Journal absent"))?.verify()?;
         self.check_execution()?;
@@ -838,7 +872,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         Ok(())
     }
     fn has_retained_originals(&self) -> bool {
-        self.data.is_some() || self.worktree.is_some() || self.journal.is_some() || self.record_file.is_some() || self.frame.is_some()
+        self.data.is_some() || self.worktree.is_some() || self.journal.is_some() || self.original_pending_journal.is_some() || self.record_file.is_some() || self.frame.is_some()
             || !self.directories.is_empty() || !self.observed.is_empty() || !self.locks.is_empty() || !self.pending.is_empty()
             || !self.created.is_empty() || !self.creations.is_empty()
             || !self.history_pending.is_empty() || self.history.as_ref().is_some_and(|h| h.has_retained_originals())
@@ -888,6 +922,13 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                     close.note_error(std::io::Error::other(error));
                     self.journal_failures.push(failure);
                 }
+            }
+        }
+        if let Some(journal) = self.original_pending_journal.take() {
+            match journal.close_retaining() {
+                Ok(closed) => close.append_result(Ok(closed)),
+                Err(failure) => { let (error, failure) = failure.into_error_pair();
+                    close.note_error(std::io::Error::other(error)); self.journal_failures.push(failure); }
             }
         }
         for failure in previous_journal {
@@ -1004,6 +1045,7 @@ impl Drop for ReacquiredOriginalUnixNode<'_, '_> {
             };
         }
         keep!(journal);
+        keep!(original_pending_journal);
         keep!(data);
         keep!(worktree);
         keep!(record_file);

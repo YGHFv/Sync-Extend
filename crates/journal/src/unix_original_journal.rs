@@ -18,7 +18,8 @@ mod local_commit;
 mod metadata;
 mod forwarded;
 mod original;
-pub use original::PreparedOriginalUnixMaterialization;
+pub use original::{PreparedOriginalUnixMaterialization, OriginalUnixMaterializationRecovery,
+    PendingOriginalUnixMaterializationJournal, OriginalUnixRecoveryIntent};
 mod forwarded_plan;
 mod ordered;
 pub use metadata::{PreparedOriginalUnixMetadataReceive, OriginalUnixCommittedReceive};
@@ -377,7 +378,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
-        Self::open_original_binding(io, Some(image), None, space, bounds, None, None)
+        Self::open_original_binding(io, Some(image), None, space, bounds, None, None, None)
     }
 
     /// Retain one invocation deadline across opening and every subsequent
@@ -389,7 +390,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         bounds: NodeInspectionBounds,
         deadline: Instant,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
-        Self::open_original_binding(io, Some(image), None, space, bounds, Some(deadline), None)
+        Self::open_original_binding(io, Some(image), None, space, bounds, Some(deadline), None, None)
     }
 
     fn execution_scope(&self) -> Option<crate::backup_image::inspection_deadline::Scope> {
@@ -425,6 +426,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
             bounds,
             None,
             None,
+            None,
         )
     }
 
@@ -439,7 +441,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         deadline: Instant,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
         Self::open_original_binding(
-            io, None, Some((expected_rows, expected_root)), space, bounds, Some(deadline), None,
+            io, None, Some((expected_rows, expected_root)), space, bounds, Some(deadline), None, None,
         )
     }
 
@@ -449,7 +451,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         expected_root: &sync_extend_core_model::SnapshotId, space: &SpaceId, bounds: NodeInspectionBounds,
         deadline: Instant, request: &crate::UnixRetirementRequest, frame: &sync_extend_core_model::ContentId,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
-        Self::open_original_binding(io, None, Some((expected_rows, expected_root)), space, bounds, Some(deadline), Some((request, frame)))
+        Self::open_original_binding(io, None, Some((expected_rows, expected_root)), space, bounds, Some(deadline), Some((request, frame)), None)
     }
 
     pub fn has_interrupted_retirement(&self) -> bool { self.recovery.is_some() }
@@ -464,7 +466,7 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
         space: &SpaceId,
         bounds: NodeInspectionBounds,
         execution_deadline: Option<Instant>,
-        retirement: Option<(&crate::UnixRetirementRequest, &sync_extend_core_model::ContentId)>,
+        retirement: Option<(&crate::UnixRetirementRequest, &sync_extend_core_model::ContentId)>, materialization: Option<&OriginalUnixMaterializationRecovery>,
     ) -> std::result::Result<Self, OriginalUnixRestoredJournalFailure<'namespace>> {
         let mut original = Self {
             journal: None,
@@ -594,19 +596,25 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
                     Some(_) => local_commit::rows_digest_until(&actual.rows)?,
                     None => local_commit::rows_digest(&actual.rows),
                 };
-                if digest != *expected_rows {
+                let current = actual.current.ok_or(JournalError::Invariant(
+                    "original Unix generation requires a current manifest",
+                ))?;
+                if let Some(plan) = materialization {
+                    plan.verify_opened_frontier(&original, expected_rows, expected_root, &digest, &current)?;
+                } else if digest != *expected_rows {
                     let (request, frame) = retirement.ok_or(JournalError::Invariant("reacquired Unix complete rows differ from closed generation"))?;
                     original.recovery = Some(original.retirement_prefix(request, frame, expected_rows, &actual.rows)?);
                 }
                 original.expected = actual.rows;
-                let current = actual.current.ok_or(JournalError::Invariant(
-                    "original Unix generation requires a current manifest",
-                ))?;
-                if current.root()? != *expected_root {
+                if materialization.is_none() && current.root()? != *expected_root {
                     return Err(JournalError::Invariant(
                         "reacquired Unix manifest frontier differs",
                     ));
                 }
+            }
+            if let Some(plan) = materialization {
+                original.next_local_turn = plan.local_turn();
+                plan.verify_opened_original(&mut original)?;
             }
             original.verify()?;
             original.check_execution()

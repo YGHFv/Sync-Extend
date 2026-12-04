@@ -1880,6 +1880,7 @@ pub use unix_node_archive::{
     ClosedPendingUnixPage, OriginalUnixForwardedOutcome, OriginalUnixForwardedRequest,
     AdmittedOrdinaryUnixNode,
     PendingOrdinaryUnixAdoption,
+    PendingOriginalRecovery,
 };
 
 #[cfg(any(windows, target_os = "linux"))]

@@ -342,6 +342,30 @@ impl OriginalUnixSqliteSessionLoan<'_, '_> {
         }
         self.verify()
     }
+
+    /// Revalidate and synchronize an existing bounded recovery description.
+    /// This remains a readonly observation: no O_EXCL creator or native write
+    /// capability is manufactured from its pathname, key, or matching bytes.
+    pub fn verify_recovered_description(
+        &self, root: &super::OriginalUnixNativeRoot<'_>,
+        member: &super::ObservedUnixNativeFile<'_>, relative: &str, expected: &[u8],
+    ) -> io::Result<()> {
+        if expected.is_empty() || expected.len() > 1024 * 1024 {
+            return Err(refuse("original recovery description byte bound"));
+        }
+        self.verify_retention_member(root, member, relative)?;
+        if member.read_bounded()? != expected {
+            return Err(refuse("original recovery description bytes differ"));
+        }
+        member.original.as_ref().ok_or_else(|| refuse("original recovery observation closed"))?.sync_all()?;
+        member.parent.as_ref().ok_or_else(|| refuse("original recovery parent closed"))?
+            .directories.last().ok_or_else(|| refuse("original recovery parent absent"))?.file.sync_all()?;
+        self.verify_retention_member(root, member, relative)?;
+        if member.read_bounded()? != expected {
+            return Err(refuse("original recovery synchronized description changed"));
+        }
+        self.verify()
+    }
 }
 
 pub struct FreshUnixNativeSqliteIoFailure<'namespace> {
