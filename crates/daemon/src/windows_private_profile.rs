@@ -5,6 +5,11 @@ use sync_extend_platform_fs::WindowsPrivateProfile;
 
 pub fn run(profile: &Path) -> Result<(), Box<dyn std::error::Error>> {
     let started = Instant::now();
+    // The only variable stdout field is an ordinary validated path. Refuse it
+    // before CREATE so both fixed JSON lines remain below the bridge's 8KiB cap.
+    if profile.to_str().is_none_or(|path| path.len() > 4096) {
+        return Err("bounded Unicode private profile path required".into());
+    }
     let guard = WindowsPrivateProfile::create(profile).map_err(|failure| failure.retain_and_report())?;
     let operation = (|| -> Result<(), Box<dyn std::error::Error>> {
         let key = guard.key()?;
