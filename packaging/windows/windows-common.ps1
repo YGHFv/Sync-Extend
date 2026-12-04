@@ -250,6 +250,16 @@ function Complete-SyncExtendClientHelper($State) {
 function Invoke-SyncExtendJson {
     param([string]$Image, [string[]]$Arguments, [int]$TimeoutMs = 12000)
 
+    Invoke-SyncExtendOutput $Image $Arguments -TimeoutMs $TimeoutMs
+}
+
+function Invoke-SyncExtendOutput {
+    param([string]$Image, [string[]]$Arguments, [int]$TimeoutMs = 12000, [switch]$WebdavCredential)
+
+    if ($WebdavCredential -and ($Arguments.Count -ne 5 -or $Arguments[0] -cne 'webdav-credential-show' -or
+        $Arguments[1] -cne '--config' -or $Arguments[3] -cne '--username')) {
+        throw 'Only the explicit local WebDAV credential command can return a password.'
+    }
     $child = New-SyncExtendProcess $Image $Arguments -Capture
     $state = @{
         process = $child; stdout = $null; stderr = $null; command = $Arguments[0]
@@ -275,7 +285,12 @@ function Invoke-SyncExtendJson {
         $text = $state.stdout.GetAwaiter().GetResult()
         $null = $state.stderr.GetAwaiter().GetResult()
         if ((Get-SyncExtendUtf8ByteCount $text) -gt 1100000) { throw 'The local response exceeds its size limit.' }
-        $result = ConvertFrom-SyncExtendJson $text
+        if ($WebdavCredential) {
+            # Capture directly in memory. Never forward stdout/stderr to the host,
+            # an exception message, a diagnostic object or a temporary file.
+            if ($text -cnotmatch '\A[0-9a-f]{64}\r?\n\z') { throw 'The local WebDAV credential response is invalid.' }
+            $result = $text.TrimEnd("`r", "`n")
+        } else { $result = ConvertFrom-SyncExtendJson $text }
     } catch { Add-SyncExtendClientHelperFailure $state $_ }
     finally {
         if (!$state.process_exit_verified) {
@@ -310,7 +325,9 @@ function Invoke-SyncExtendJson {
                 try { throw 'The original client helper resources remain unverified.' }
                 catch { Add-SyncExtendClientHelperFailure $state $_ }
             }
-            $state.FirstFailure.Exception.Data['SyncExtendOriginalHelperState'] = $state
+            # Retain unfinished original resources privately for cleanup, but a
+            # credential command's capture task must never enter an error report.
+            if (!$WebdavCredential) { $state.FirstFailure.Exception.Data['SyncExtendOriginalHelperState'] = $state }
         }
     }
     if ($state.FirstFailure) {
@@ -318,6 +335,109 @@ function Invoke-SyncExtendJson {
         throw $state.FirstFailure
     }
     return $result
+}
+
+function Get-SyncExtendWebdavTarget {
+    param([string]$Image, [string]$GatewayConfig, [string]$Export, [string]$Username)
+
+    if ($Export -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z') { throw 'Select an exact configured WebDAV export.' }
+    $config = Resolve-SyncExtendPath $GatewayConfig -File
+    $digest = (Get-FileHash -LiteralPath $config -Algorithm SHA256).Hash
+    $check = Invoke-SyncExtendJson $Image @('webdav-check', '--config', $config)
+    if ($check.configuration_valid -cne $true -or $check.enabled -cne $true -or
+        $check.credential_file_checked -cne $true -or $check.listener_id -cnotmatch '\A[0-9a-f]{32}\z' -or
+        $check.scheme -cnotin @('http', 'https') -or @($check.exports | Where-Object { $_.name -ceq $Export }).Count -ne 1) {
+        throw 'The enabled local WebDAV export cannot be verified.'
+    }
+    $accounts = @($check.accounts | Where-Object { @($_.exports) -ccontains $Export })
+    if (!$Username -and $accounts.Count) { $Username = $accounts[0].username }
+    if ($Username -cnotmatch '\A[A-Za-z0-9_-]{1,64}\z' -or
+        @($accounts | Where-Object { $_.username -ceq $Username }).Count -ne 1) {
+        throw 'Select an account authorized for this exact WebDAV export.'
+    }
+    $endpoint = $null
+    $address = $null
+    if (![Net.IPEndPoint]::TryParse([string]$check.address, [ref]$endpoint) -or
+        ![Net.IPAddress]::TryParse($endpoint.Address.ToString(), [ref]$address) -or
+        ![Net.IPAddress]::IsLoopback($address) -or $endpoint.Port -lt 1 -or
+        ($address.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetworkV6 -and $address.ScopeId -ne 0)) {
+        throw 'Use a literal loopback WebDAV endpoint.'
+    }
+    $url = [uri]("{0}://{1}/{2}/" -f $check.scheme, $endpoint, $Export)
+    $target = [pscustomobject]@{ config = $config; config_sha256 = $digest; image = $Image;
+        listener_id = $check.listener_id; username = $Username; accounts = @($accounts.username);
+        export = $Export; url = $url.AbsoluteUri }
+    Confirm-SyncExtendWebdavTarget $target
+    return $target
+}
+
+function Confirm-SyncExtendWebdavTarget($Target) {
+    if (!$Target -or !$Target.config_sha256 -or
+        (Get-FileHash -LiteralPath (Resolve-SyncExtendPath $Target.config -File) -Algorithm SHA256).Hash -cne $Target.config_sha256) {
+        throw 'The selected WebDAV configuration changed. Refresh and select the export again.'
+    }
+}
+
+function Get-SyncExtendWebdavCredential($Target) {
+    Confirm-SyncExtendWebdavTarget $Target
+    $password = Invoke-SyncExtendOutput $Target.image @('webdav-credential-show', '--config', $Target.config,
+        '--username', $Target.username) -WebdavCredential
+    try { Confirm-SyncExtendWebdavTarget $Target; return $password }
+    finally { $password = $null }
+}
+
+function Test-SyncExtendWebdavTarget($Target) {
+    Confirm-SyncExtendWebdavTarget $Target
+    $handler = [Net.Http.HttpClientHandler]::new()
+    # No proxy, redirects, default Windows credentials or certificate bypass.
+    # HTTPS uses the system trust store and exact literal loopback hostname.
+    $handler.UseProxy = $false
+    $handler.AllowAutoRedirect = $false
+    $handler.MaxResponseHeadersLength = 4
+    $client = [Net.Http.HttpClient]::new($handler)
+    $client.Timeout = [TimeSpan]::FromSeconds(5)
+    $request = [Net.Http.HttpRequestMessage]::new([Net.Http.HttpMethod]::Options, $Target.url)
+    $request.Version = [Version]::new(1, 1)
+    $request.VersionPolicy = [Net.Http.HttpVersionPolicy]::RequestVersionExact
+    $response = $null
+    $clear = $null
+    $password = $null
+    try {
+        $password = Get-SyncExtendWebdavCredential $Target
+        $clear = [Text.Encoding]::ASCII.GetBytes($Target.username + ':' + $password)
+        $request.Headers.Authorization = [Net.Http.Headers.AuthenticationHeaderValue]::new('Basic', [Convert]::ToBase64String($clear))
+        $response = $client.SendAsync($request, [Net.Http.HttpCompletionOption]::ResponseHeadersRead).GetAwaiter().GetResult()
+        Confirm-SyncExtendWebdavTarget $Target
+        $dav = if ($response.Headers.Contains('DAV')) { ($response.Headers.GetValues('DAV') -join ',').Split(',').Trim() } else { @() }
+        if ([int]$response.StatusCode -ne 200 -or $dav -cnotcontains '1' -or $dav -cnotcontains '2') {
+            throw 'The selected WebDAV export did not pass its authenticated connection test.'
+        }
+        return [pscustomobject]@{ authenticated = $true; export_accessible = $true; url = $Target.url;
+            username = $Target.username; export = $Target.export; remote_backup_complete = $false }
+    } catch { throw 'The selected WebDAV export did not pass its authenticated connection test. Check the service, account and trusted certificate.' }
+    finally {
+        $password = $null
+        if ($clear) { [Array]::Clear($clear, 0, $clear.Length) }
+        if ($response) { $response.Dispose() }
+        $request.Dispose()
+        $client.Dispose()
+        $handler.Dispose()
+    }
+}
+
+function Get-SyncExtendWebdavMappingPath($Target) {
+    Confirm-SyncExtendWebdavTarget $Target
+    $uri = [uri]$Target.url
+    # The Windows redirector's IPv6 literal alias changes the TLS hostname.
+    # Keep IPv6 available to native DAV clients without inventing an alias.
+    $address = $null
+    if (![Net.IPAddress]::TryParse($uri.DnsSafeHost, [ref]$address) -or
+        ![Net.IPAddress]::IsLoopback($address) -or
+        $address.AddressFamily -ne [Net.Sockets.AddressFamily]::InterNetwork) {
+        throw 'The Windows drive wizard requires a literal IPv4 loopback listener. Use the IPv6 URL in a native WebDAV application.'
+    }
+    $tls = if ($uri.Scheme -ceq 'https') { '@SSL' } else { '' }
+    return ('\\{0}{1}@{2}\DavWWWRoot\{3}' -f $address, $tls, $uri.Port, $Target.export)
 }
 
 function Write-SyncExtendJson {

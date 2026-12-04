@@ -342,6 +342,8 @@ function Set-ClientPendingRestore($Pending) {
         $gatewayButton.Enabled = $false
     }
     $stopButton.Enabled = $false
+    $testButton.Enabled = $false
+    $connectionButton.Enabled = $false
     $summary.Text = $view.Summary
     $tabs.SelectedTab = $restorePage
     Set-ClientRestoreBusy $script:busy
@@ -625,6 +627,7 @@ function Clear-Client {
     Clear-ClientRestore
     $stopButton.Enabled = $false
     $testButton.Enabled = $false
+    $connectionButton.Enabled = $false
     if ($Managed) {
         $gatewayButton.Enabled = $false
         $startButton.Enabled = $false
@@ -701,10 +704,8 @@ function Update-Client {
             Add-ClientRow 'Status' @('WebDAV 配置', '尚未配置本机网关')
         }
         $testButton.Enabled = [bool]($script:gatewayPath -and $script:gatewayEnabled -and $current.webdav -and
-            $current.resources_ready -and $current.webdav.scheme -ceq 'http')
-        if ($current.webdav.scheme -ceq 'https') {
-            Add-ClientRow 'Status' @('HTTPS 连接测试', '请在已信任证书的本机应用中测试此导出')
-        }
+            $current.resources_ready)
+        $connectionButton.Enabled = $testButton.Enabled
         $stopButton.Enabled = $view.StopAllowed
         if ($Managed) {
             $gatewayButton.Text = if ($script:gatewayEnabled) { '关闭 WebDAV' } else { '开启只读 WebDAV' }
@@ -758,6 +759,206 @@ $stopButton = Add-ClientButton '停止本机服务' {
         $summary.Text = '停止请求被拒绝或未确认。请刷新当前属主状态后重试。'
     } finally { $script:busy = $false }
 }
+function Get-ClientSelectedWebdavTarget([string]$Username) {
+    if (!$script:current -or !$script:gatewayEnabled -or !$script:current.resources_ready -or
+        $lists['WebDAV'].SelectedIndices.Count -ne 1) {
+        $tabs.SelectedTab = $lists['WebDAV'].Parent
+        throw '请先在 WebDAV 页选中一个已就绪的导出。'
+    }
+    $null = Confirm-SyncExtendManagementBinding $script:clientConfigurationBinding
+    $selected = $script:current.webdav.exports[$lists['WebDAV'].SelectedIndices[0]]
+    $target = Get-SyncExtendWebdavTarget $binaryPath $script:gatewayPath $selected.name $Username
+    if ($target.url -cne $selected.url) { throw '配置和运行中的导出不一致。请刷新状态。' }
+    return $target
+}
+
+function New-ClientWebdavDialog($Target) {
+    $dialog = [Windows.Forms.Form]::new()
+    $dialog.Name = 'WebdavConnectionDialog'
+    $dialog.Text = 'WebDAV 连接与本机凭据'
+    $dialog.StartPosition = 'CenterParent'
+    $dialog.Size = [Drawing.Size]::new(700, 440)
+    $dialog.MinimumSize = $dialog.Size
+    $dialog.Font = $form.Font
+    $panel = [Windows.Forms.TableLayoutPanel]::new()
+    $panel.Dock = 'Fill'
+    $panel.Padding = [Windows.Forms.Padding]::new(18)
+    $panel.ColumnCount = 2
+    $panel.RowCount = 7
+    [void]$panel.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute', 100))
+    [void]$panel.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
+    foreach ($height in @(38, 38, 38, 42, 42, 50)) {
+        [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', $height))
+    }
+    [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent', 100))
+    $dialog.Controls.Add($panel)
+    $fields = @{}
+    foreach ($entry in @(@('地址', 'Url', $Target.url), @('账号', 'Username', $Target.username), @('密码', 'Password', ''))) {
+        $row = $fields.Count
+        $label = [Windows.Forms.Label]::new()
+        $label.Text = $entry[0]
+        $label.Dock = 'Fill'
+        $label.TextAlign = 'MiddleLeft'
+        $panel.Controls.Add($label, 0, $row)
+        $field = if ($entry[1] -ceq 'Username') { [Windows.Forms.ComboBox]::new() } else { [Windows.Forms.TextBox]::new() }
+        $field.Name = 'Webdav' + $entry[1]
+        if ($entry[1] -ceq 'Username') {
+            $field.DropDownStyle = 'DropDownList'
+            $field.Items.AddRange([object[]]$Target.accounts)
+            $field.SelectedItem = $Target.username
+        } else { $field.Text = $entry[2]; $field.ReadOnly = $true }
+        $field.Dock = 'Fill'
+        $fields[$entry[1]] = $field
+        $panel.Controls.Add($field, 1, $row)
+    }
+    $fields.Password.UseSystemPasswordChar = $true
+    $fields.Password.ShortcutsEnabled = $false
+    $show = [Windows.Forms.CheckBox]::new()
+    $show.Name = 'WebdavShowPassword'
+    $show.Text = '显示密码（离开此窗口后自动清除）'
+    $show.Dock = 'Fill'
+    $show.Enabled = $false
+    $panel.Controls.Add($show, 1, 3)
+    $buttons = [Windows.Forms.FlowLayoutPanel]::new()
+    $buttons.Dock = 'Fill'
+    $panel.Controls.Add($buttons, 0, 4)
+    $panel.SetColumnSpan($buttons, 2)
+    foreach ($item in @(@('CopyUrl', '复制地址'), @('CopyUsername', '复制账号'), @('LoadPassword', '读取本机密码'), @('Map', '映射系统盘符'))) {
+        $button = [Windows.Forms.Button]::new()
+        $button.Name = 'Webdav' + $item[0]
+        $button.Text = $item[1]
+        $button.AutoSize = $true
+        $buttons.Controls.Add($button)
+        $fields[$item[0]] = $button
+    }
+    $note = [Windows.Forms.Label]::new()
+    $note.Name = 'WebdavConnectionNote'
+    $note.Dock = 'Fill'
+    $note.Text = '密码仅供当前 Windows 用户查看；默认遮盖，不复制到剪贴板。连接测试仅确认本机认证读取，远端备份状态需另行确认。'
+    $panel.Controls.Add($note, 0, 5)
+    $panel.SetColumnSpan($note, 2)
+    $mapping = [Windows.Forms.FlowLayoutPanel]::new()
+    $mapping.Dock = 'Fill'
+    $mapping.WrapContents = $false
+    $drive = [Windows.Forms.ComboBox]::new()
+    $drive.Name = 'WebdavMappingDrive'
+    $drive.DropDownStyle = 'DropDownList'
+    $drive.Width = 80
+    foreach ($letter in 90..68) {
+        $name = [string][char]$letter
+        if (!(Get-PSDrive -Name $name -ErrorAction SilentlyContinue)) { [void]$drive.Items.Add($name) }
+    }
+    if ($drive.Items.Count) { $drive.SelectedIndex = 0 }
+    $mapping.Controls.Add($drive)
+    $mappingNote = [Windows.Forms.Label]::new()
+    $mappingNote.Text = '仅当前用户会话；需 Windows WebClient。密码在独立向导中输入。'
+    $mappingNote.Width = 475
+    $mappingNote.Height = 50
+    $mapping.Controls.Add($mappingNote)
+    $panel.Controls.Add($mapping, 0, 6)
+    $panel.SetColumnSpan($mapping, 2)
+    $fields.Map.Enabled = $drive.Items.Count -gt 0
+    return @{ Form = $dialog; Fields = $fields; Show = $show; Drive = $drive; Note = $note }
+}
+
+function Set-ClientWebdavDialogActions($view, $Target, [string]$MappingScript) {
+    $view.Form.Tag = @{ View = $view; Target = $Target; MappingScript = $MappingScript }
+    $view.Fields.Username.Add_SelectedIndexChanged({
+        param($sender, $event)
+        $state = $sender.FindForm().Tag
+        $view = $state.View; $Target = $state.Target
+        $password = $view.Fields.Password; $show = $view.Show; $note = $view.Note
+        $password.Clear()
+        $show.Checked = $false
+        $show.Enabled = $false
+        try {
+            Confirm-SyncExtendWebdavTarget $Target
+            $selection = Get-SyncExtendWebdavTarget $Target.image $Target.config $Target.export ([string]$view.Fields.Username.SelectedItem)
+            $Target.username = $selection.username
+        } catch { $note.Text = '账号选择无法验证。请关闭窗口并刷新当前导出。'; $view.Fields.LoadPassword.Enabled = $false; $view.Fields.Map.Enabled = $false }
+    })
+    $view.Fields.CopyUrl.Add_Click({
+        param($sender, $event)
+        $state = $sender.FindForm().Tag; $Target = $state.Target; $note = $state.View.Note
+        try { Confirm-SyncExtendWebdavTarget $Target; [Windows.Forms.Clipboard]::SetText($Target.url) }
+        catch { $note.Text = '无法复制地址。请关闭窗口并刷新当前导出。' }
+    })
+    $view.Fields.CopyUsername.Add_Click({
+        param($sender, $event)
+        $state = $sender.FindForm().Tag; $Target = $state.Target; $note = $state.View.Note
+        try { Confirm-SyncExtendWebdavTarget $Target; [Windows.Forms.Clipboard]::SetText($Target.username) }
+        catch { $note.Text = '无法复制账号。请关闭窗口并刷新当前导出。' }
+    })
+    $view.Fields.LoadPassword.Add_Click({
+        param($sender, $event)
+        $state = $sender.FindForm().Tag; $Target = $state.Target; $view = $state.View
+        $password = $view.Fields.Password; $show = $view.Show; $note = $view.Note
+        $password.Clear()
+        $show.Checked = $false
+        $show.Enabled = $false
+        try {
+            $password.Text = Get-SyncExtendWebdavCredential $Target
+            $show.Enabled = $true
+            $note.Text = '本机密码已读取并遮盖。勾选“显示密码”可查看；离开窗口后清除。'
+        } catch { $note.Text = '无法读取此账号的本机凭据。请关闭窗口，核对当前 Windows 用户与导出配置。' }
+    })
+    $view.Show.Add_CheckedChanged({
+        param($sender, $event)
+        $sender.FindForm().Tag.View.Fields.Password.UseSystemPasswordChar = !$sender.Checked
+    })
+    $clear = {
+        param($sender, $event)
+        $sender.Tag.View.Show.Checked = $false
+        $sender.Tag.View.Show.Enabled = $false
+        $sender.Tag.View.Fields.Password.Clear()
+        $sender.Tag.View.Note.Text = '离开窗口后已清除本机密码。再次查看请点击“读取本机密码”。'
+    }
+    $view.Form.Add_Deactivate($clear)
+    $view.Form.Add_FormClosed($clear)
+    $view.Fields.Map.Add_Click({
+        param($sender, $event)
+        $state = $sender.FindForm().Tag; $Target = $state.Target; $view = $state.View
+        $drive = $view.Drive; $note = $view.Note
+        try {
+            Confirm-SyncExtendWebdavTarget $Target
+            $null = Get-SyncExtendWebdavMappingPath $Target
+            if (!$drive.SelectedItem -or (Get-PSDrive -Name ([string]$drive.SelectedItem) -ErrorAction SilentlyContinue)) {
+                throw 'Choose an unused drive letter.'
+            }
+            $info = [Diagnostics.ProcessStartInfo]::new()
+            $info.FileName = [Environment]::ProcessPath
+            $info.UseShellExecute = $true
+            foreach ($argument in @('-NoLogo', '-NoProfile', '-NoExit', '-File', $state.MappingScript,
+                '-GatewayConfig', $Target.config, '-Username', $Target.username, '-Export', $Target.export,
+                '-DriveLetter', [string]$drive.SelectedItem, '-Binary', $Target.image)) { $info.ArgumentList.Add($argument) }
+            $process = [Diagnostics.Process]::Start($info)
+            $process.Dispose()
+            $note.Text = '映射向导已打开。认证测试及映射是否成功，请以该窗口的实际结果为准。'
+        } catch { $note.Text = '无法打开映射向导。请使用 IPv4 回环导出和空闲盘符，并检查 Windows WebClient。IPv6 导出可使用上方地址连接。' }
+    })
+}
+
+function Show-ClientWebdavConnection($Target) {
+    $view = New-ClientWebdavDialog $Target
+    Set-ClientWebdavDialogActions $view $Target (Join-Path $PSScriptRoot 'map-webdav.ps1')
+    try { [void]$view.Form.ShowDialog($form) }
+    finally {
+        $view.Show.Checked = $false
+        $view.Fields.Password.Clear()
+        $view.Form.Dispose()
+    }
+}
+
+$connectionButton = Add-ClientButton 'WebDAV 连接与凭据' {
+    if ($script:busy -or !$script:current) { return }
+    try {
+        $target = Get-ClientSelectedWebdavTarget
+        $script:busy = $true
+        Show-ClientWebdavConnection $target
+    } catch { $summary.Text = '请在 WebDAV 页选择已就绪且配置一致的导出，再查看连接与本机凭据。' }
+    finally { $script:busy = $false }
+}
+$connectionButton.Enabled = $false
 $testButton = Add-ClientButton '测试选中 WebDAV 导出' {
     if ($script:busy -or !$script:current) { return }
     $list = $lists['WebDAV']
@@ -767,14 +968,8 @@ $testButton = Add-ClientButton '测试选中 WebDAV 导出' {
         return
     }
     try {
-        $selected = $script:current.webdav.exports[$list.SelectedIndices[0]]
-        $gateway = Invoke-SyncExtendJson $binaryPath @('webdav-check', '--config', $script:gatewayPath)
-        $account = $gateway.accounts | Where-Object { $_.exports -contains $selected.name } | Select-Object -First 1
-        if (!$account) { throw 'No configured account can access this export.' }
-        $result = Invoke-SyncExtendJson $binaryPath @('webdav-connection-test', '--config', $script:gatewayPath,
-            '--username', $account.username, '--export', $selected.name)
-        if ($result.url -cne $selected.url) { throw 'The running export differs from this configuration.' }
-        if ($result.remote_backup_complete -cne $false -or $result.export_accessible -cne $true) { throw 'The connection result cannot be verified.' }
+        $target = Get-ClientSelectedWebdavTarget
+        $result = Test-SyncExtendWebdavTarget $target
         $summary.Text = "已验证本机认证账号：$($result.username)`r`n$($result.url)；远端备份状态尚未确认。"
     } catch { $summary.Text = '此导出没有通过认证连接测试。请刷新状态并检查账号、配置和活动监听。' }
 }
@@ -879,7 +1074,7 @@ function Test-ClientProtectedBlocked {
 }
 function Set-ClientProtectedFence([bool]$Active) {
     if ($Active) {
-        foreach ($control in @($stopButton, $gatewayButton, $startButton, $testButton)) {
+        foreach ($control in @($stopButton, $gatewayButton, $startButton, $testButton, $connectionButton)) {
             if ($control) { $control.Enabled = $false }
         }
     }
