@@ -3788,6 +3788,13 @@ struct RecoveredWalV2Record {
     shm: ContentId,
 }
 fn recovered_wal_v2_records(bytes: &[u8]) -> Result<Vec<RecoveredWalV2Record>> {
+    let result = recovered_wal_v2_prefix(bytes)?;
+    if result.len() != 4 {
+        return Err(ReconcileError::Invariant("WAL2 actual closed terminal required"));
+    }
+    Ok(result)
+}
+fn recovered_wal_v2_prefix(bytes: &[u8]) -> Result<Vec<RecoveredWalV2Record>> {
     const HEADER: &[u8] = b"SYNC-RECOVERED-WAL2\n";
     if !bytes.starts_with(HEADER) || bytes.len() > 256 * 1024 {
         return Err(ReconcileError::Invariant("WAL2 exact bounded header"));
@@ -3883,11 +3890,6 @@ fn recovered_wal_v2_records(bytes: &[u8]) -> Result<Vec<RecoveredWalV2Record>> {
         offset += 136 + size;
         previous = ContentId::hash(&bytes[offset - 136 - size..offset]);
         result.push(record);
-    }
-    if result.len() != 4 {
-        return Err(ReconcileError::Invariant(
-            "WAL2 actual closed terminal required",
-        ));
     }
     Ok(result)
 }
@@ -10087,6 +10089,8 @@ mod gc_epoch_retry;
 #[cfg(windows)]
 #[path="gc_publication.rs"]
 mod gc_publication;
+#[path="gc_session_commit.rs"]
+mod gc_session_commit;
 #[cfg(windows)]
 pub use live_retention::RecoveredHistoryOperation;
 

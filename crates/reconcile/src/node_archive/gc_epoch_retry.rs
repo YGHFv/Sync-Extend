@@ -79,6 +79,33 @@ fn witness_name(parent: &SpaceId, fresh: &SpaceId) -> String {
     format!("gc-opened-{parent}-{fresh}.json")
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn verify_session_commit_intent(archive:&super::super::VerifiedNodeStateArchive,dir:&LockedDirectory,parent:&HistoryChain8Record,fresh:&SpaceId,phase:sync_extend_journal::RecoveredGcCustodyPhase,execution:&sync_extend_core_model::EntryId,content:&ContentId,max_bytes:u32)->Result<()> {
+    let invalid=||ReconcileError::Invariant("GC session commit original epoch or request differs");
+    let file=dir.reacquire_existing_node_read_file(&witness_name(&parent.session,fresh))?;
+    let witness:EpochWitness=verified_receipt(archive,"recovered-gc-epoch-v1",&file.exact_bytes(64*1024)?)?;
+    if witness.version!=2 || witness.parent!=parent.session || witness.archive!=parent.archive || witness.fresh!=*fresh || witness.keys!=parent.native_keys || witness.main!=parent.main || witness.prior_shm!=parent.shm || witness.step.phase!=phase || witness.step.execution.execution_id!=*execution || witness.step.execution.authorization.mark.content_id!=*content || witness.step.execution.authorization.mark.observation.length>max_bytes {return Err(invalid());}
+    let (intent,tail)=witness.epoch_records.ok_or_else(invalid)?;
+    for (index,name) in artifact_names(fresh).into_iter().enumerate(){
+        let file=dir.reacquire_existing_node_read_file(&name)?;
+        if file.key()?.to_string()!=witness.originals[index].0{return Err(invalid());}
+        let bytes=file.exact_bytes(65536)?;
+        match index{
+            0 if ContentId::hash(&bytes)==witness.originals[index].1=>(),
+            1=>{
+                let records=recovered_wal_v2_prefix(&bytes)?;
+                let [r]=records.as_slice() else{return Err(invalid())};
+                let header=b"SYNC-RECOVERED-WAL2\n".len();
+                let length=u32::from_le_bytes(bytes[header..header+4].try_into().unwrap()) as usize;
+                if bytes.get(..header+4+length).is_none_or(|i|ContentId::hash(i)!=witness.originals[index].1) || r.main!=parent.main || r.rows!=parent.rows || r.archive!=parent.archive || r.fresh!=*fresh || r.previous!=parent.session || r.keys!=parent.native_keys || r.shm!=witness.opened_shm || r.worktree!=parent.worktree || r.data!=parent.data {return Err(invalid());}
+            },
+            2 if bytes.strip_prefix(intent.as_slice())==Some(&tail) && ContentId::hash(&intent)==witness.originals[index].1=>(),
+            _=>return Err(invalid())
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn deletion_witness(
     archive: &super::super::VerifiedNodeStateArchive,
     parent: &HistoryChain8Record,
