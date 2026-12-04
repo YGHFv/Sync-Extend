@@ -642,7 +642,16 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 "Unix forwarded complete native membership",
             ));
         }
-        self.require_next_close_budget(&planned_record, &extra, 1)?;
+        // A plan-only recovery already retains this exact plan member. Its
+        // signed finite additions still include the original reservation for
+        // deterministic replay validation, but the future inventory must count
+        // that slot once. Keep the actual node inventory and signed input intact.
+        let mut budget_record = planned_record.clone();
+        if original_domain && self.original_resume_plan.is_some() {
+            budget_record.objects.retain(|member| !(member.role == "original_native_plan"
+                && member.path == plan_slot.parts.join("/")));
+        }
+        self.require_next_close_budget(&budget_record, &extra, 1)?;
         let durable = if let PreparedNativeStep::Original(original) = &prepared {
             // The SQL projection retains the authenticated complete page ID;
             // use that same ID for this separate signed native-domain plan.
