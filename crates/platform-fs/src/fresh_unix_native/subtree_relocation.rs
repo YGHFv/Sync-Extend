@@ -17,6 +17,7 @@ use std::{
     os::fd::AsRawFd,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Instant,
 };
 mod file_root;
 
@@ -127,6 +128,7 @@ impl<'n> OriginalUnixSubtree<'n> {
                 maximum_members,
                 maximum_parent_fds,
                 None,
+                None,
             ),
             Err(error) => Err(OriginalUnixSubtreeFailure {
                 error,
@@ -150,12 +152,35 @@ impl<'n> OriginalUnixSubtree<'n> {
                 maximum_members,
                 maximum_parent_fds,
                 None,
+                None,
             ),
             Err(error) => Err(OriginalUnixSubtreeFailure {
                 error,
                 renamed: false,
                 original: self,
             }),
+        }
+    }
+    /// Finite absent-destination complete-directory admission. This consumes
+    /// actual member owners; a key/path description never constructs this batch.
+    pub fn admit_to_root_until(
+        self, target: &OriginalUnixNativeRoot<'n>, name: &str,
+        maximum_members: usize, maximum_parent_fds: usize, deadline: Instant,
+    ) -> Result<AdmittedOriginalUnixSubtree<'n>, OriginalUnixSubtreeFailure<'n>> {
+        match target.relocation_parent() {
+            Ok((namespace, parent)) => self.admit(namespace, parent, name,
+                maximum_members, maximum_parent_fds, None, Some(deadline)),
+            Err(error) => Err(OriginalUnixSubtreeFailure { error, renamed: false, original: self }),
+        }
+    }
+    pub fn admit_to_directory_until(
+        self, target: &AcquiredUnixChildDirectory<'n>, name: &str,
+        maximum_members: usize, maximum_parent_fds: usize, deadline: Instant,
+    ) -> Result<AdmittedOriginalUnixSubtree<'n>, OriginalUnixSubtreeFailure<'n>> {
+        match target.relocation_parent() {
+            Ok((namespace, parent)) => self.admit(namespace, parent, name,
+                maximum_members, maximum_parent_fds, None, Some(deadline)),
+            Err(error) => Err(OriginalUnixSubtreeFailure { error, renamed: false, original: self }),
         }
     }
     fn admit(
@@ -166,6 +191,7 @@ impl<'n> OriginalUnixSubtree<'n> {
         maximum_members: usize,
         maximum_parent_fds: usize,
         occupied: Option<&Members<'n>>,
+        deadline: Option<Instant>,
     ) -> Result<AdmittedOriginalUnixSubtree<'n>, OriginalUnixSubtreeFailure<'n>> {
         let prepared = match self.prepare(
             namespace,
@@ -174,6 +200,7 @@ impl<'n> OriginalUnixSubtree<'n> {
             maximum_members,
             maximum_parent_fds,
             occupied,
+            deadline,
         ) {
             Ok(value) => value,
             Err(mut failure) => {
@@ -221,6 +248,7 @@ impl<'n> OriginalUnixSubtree<'n> {
                         .as_ref()
                         .unwrap(),
                 ),
+                None,
             ),
             Err(error) => Err(OriginalUnixSubtreeFailure {
                 error,
@@ -253,6 +281,7 @@ impl<'n> OriginalUnixSubtree<'n> {
                         .as_ref()
                         .unwrap(),
                 ),
+                None,
             ),
             Err(error) => Err(OriginalUnixSubtreeFailure {
                 error,
@@ -341,6 +370,7 @@ impl<'n> AdmittedOriginalUnixSubtree<'n> {
             .prepared
             .as_ref()
             .ok_or_else(|| refuse("admitted subtree plan absent"))?;
+        check_deadline(prepared.deadline)?;
         if prepared.file_root.is_some() {
             return file_root::binding(members, prepared, &self.namespace, target);
         }
@@ -358,6 +388,7 @@ impl<'n> AdmittedOriginalUnixSubtree<'n> {
             .zip(&prepared.parents)
             .zip(&prepared.listings)
         {
+            check_deadline(prepared.deadline)?;
             directory.verify()?;
             descriptors += directory.original.original.directories.len();
             directories.push(OriginalUnixSubtreeDirectoryBinding {
@@ -368,6 +399,7 @@ impl<'n> AdmittedOriginalUnixSubtree<'n> {
             });
         }
         for (file, parent) in members.observed.iter().zip(&prepared.observed_parents) {
+            check_deadline(prepared.deadline)?;
             file.verify()?;
             let actual = super::super::observe_fd(
                 file.original
@@ -392,6 +424,7 @@ impl<'n> AdmittedOriginalUnixSubtree<'n> {
             });
         }
         for (file, parent) in members.sealed.iter().zip(&prepared.sealed_parents) {
+            check_deadline(prepared.deadline)?;
             file.verify()?;
             let actual = file.captured;
             files.push(OriginalUnixSubtreeFileBinding {
@@ -412,6 +445,7 @@ impl<'n> AdmittedOriginalUnixSubtree<'n> {
                 fresh: true,
             });
         }
+        check_deadline(prepared.deadline)?;
         Ok(OriginalUnixSubtreeBinding {
             namespace: described_key(self.namespace.key()?),
             directories,
@@ -552,6 +586,7 @@ struct PreparedParent {
     destination: Option<CString>,
 }
 struct Prepared {
+    deadline: Option<Instant>,
     file_root: Option<file_root::FileRoot>,
     parents: Vec<PreparedParent>,
     observed_parents: Vec<usize>,
@@ -597,6 +632,12 @@ impl Prepared {
         )
     }
 }
+fn check_deadline(deadline: Option<Instant>) -> io::Result<()> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "original subtree deadline"));
+    }
+    Ok(())
+}
 fn reserve<T>(values: &mut Vec<T>, count: usize) -> io::Result<()> {
     values
         .try_reserve_exact(count)
@@ -630,7 +671,9 @@ impl OriginalUnixSubtree<'_> {
         maximum_members: usize,
         maximum_parent_fds: usize,
         occupied: Option<&Members<'_>>,
+        deadline: Option<Instant>,
     ) -> Result<Prepared, PrefixFailure> {
+        check_deadline(deadline)?;
         let members = self
             .members
             .as_ref()
@@ -642,6 +685,9 @@ impl OriginalUnixSubtree<'_> {
             .and_then(|n| n.checked_add(members.sealed.len()))
             .ok_or_else(|| refuse("subtree member overflow"))?;
         if members.directories.is_empty() {
+            if deadline.is_some() {
+                return Err(refuse("finite subtree admission requires actual directory root").into());
+            }
             return file_root::prepare(members, namespace, target, name, maximum_members,
                 maximum_parent_fds, occupied);
         }
@@ -714,6 +760,7 @@ impl OriginalUnixSubtree<'_> {
             .and_then(|count| count.checked_add(1)) // one actual enumeration cursor
             .ok_or_else(|| refuse("subtree FD reservation overflow"))?;
         for (index, directory) in members.directories.iter().enumerate() {
+            check_deadline(deadline)?;
             directory.verify()?;
             let original = &directory.original.original;
             if !directory.namespace.same_original(namespace)
@@ -740,6 +787,7 @@ impl OriginalUnixSubtree<'_> {
             return Err(refuse("complete original subtree parent FD budget").into());
         }
         for (index, directory) in members.directories.iter().enumerate().skip(1) {
+            check_deadline(deadline)?;
             let parent = directory
                 .path()
                 .parent()
@@ -757,6 +805,7 @@ impl OriginalUnixSubtree<'_> {
         reserve(&mut sealed_parents, members.sealed.len())?;
         let mut uses = vec![1usize; members.directories.len()];
         for file in &members.observed {
+            check_deadline(deadline)?;
             file.verify()?;
             if !file.namespace.same_original(namespace)
                 || mount_identity::mount_id(
@@ -786,6 +835,7 @@ impl OriginalUnixSubtree<'_> {
             uses[index] += 1;
         }
         for file in &members.sealed {
+            check_deadline(deadline)?;
             file.verify()?;
             if !file.original.namespace.same_original(namespace)
                 || mount_identity::mount_id(file.original.original.file.as_raw_fd())?
@@ -808,6 +858,7 @@ impl OriginalUnixSubtree<'_> {
             uses[index] += 1;
         }
         for (index, directory) in members.directories.iter().enumerate() {
+            check_deadline(deadline)?;
             if Arc::strong_count(&directory.original.original) != uses[index]
                 || Arc::weak_count(&directory.original.original) != 0
                 || directory.observed_child_names(maximum_members)?
@@ -820,6 +871,7 @@ impl OriginalUnixSubtree<'_> {
             }
         }
         let mut prepared = Prepared {
+            deadline,
             file_root: None,
             parents: Vec::new(),
             observed_parents,
@@ -842,6 +894,7 @@ impl OriginalUnixSubtree<'_> {
         reserve(&mut prepared.parents, members.directories.len())?;
         let acquired = (|| -> io::Result<()> {
             for directory in &members.directories {
+                check_deadline(deadline)?;
                 let original = &directory.original.original;
                 let relative = original
                     .path
@@ -860,6 +913,7 @@ impl OriginalUnixSubtree<'_> {
                 reserve(&mut parent.old_prefix, root_index)?;
                 prepared.parents.push(parent);
                 for ancestor in &target.directories {
+                    check_deadline(deadline)?;
                     prepared
                         .parents
                         .last_mut()
@@ -876,14 +930,17 @@ impl OriginalUnixSubtree<'_> {
             // Recheck the actual inputs after all fallible acquisitions. No
             // callback or external action runs during the detached interval.
             for (directory, names) in members.directories.iter().zip(&prepared.listings) {
+                check_deadline(deadline)?;
                 if directory.observed_child_names(maximum_members)? != *names {
                     return Err(refuse("original subtree changed during admission"));
                 }
             }
             for file in &members.observed {
+                check_deadline(deadline)?;
                 file.verify()?;
             }
             for file in &members.sealed {
+                check_deadline(deadline)?;
                 file.verify()?;
             }
             target.verify()?;
@@ -993,6 +1050,7 @@ impl<'n> OriginalUnixSubtree<'n> {
             maximum_members,
             maximum_parent_fds,
             None,
+            None,
         ) {
             Ok(value) => value,
             Err(mut failure) => {
@@ -1019,6 +1077,7 @@ impl<'n> OriginalUnixSubtree<'n> {
         // Admission may precede a durable intent. Revalidate the exact held
         // scope immediately before the no-callback detached/native interval.
         let verify = (|| -> io::Result<()> {
+            check_deadline(prepared.deadline)?;
             let members = self.members.as_ref().unwrap();
             if prepared.parents.len() != members.directories.len()
                 || prepared
@@ -1034,6 +1093,7 @@ impl<'n> OriginalUnixSubtree<'n> {
                 .zip(&prepared.listings)
                 .enumerate()
             {
+                check_deadline(prepared.deadline)?;
                 if Arc::strong_count(&directory.original.original) != prepared.uses[index]
                     || Arc::weak_count(&directory.original.original) != 0
                     || directory.observed_child_names(maximum_members)? != *names
@@ -1042,13 +1102,16 @@ impl<'n> OriginalUnixSubtree<'n> {
                 }
             }
             for file in &members.observed {
+                check_deadline(prepared.deadline)?;
                 file.verify()?;
             }
             for file in &members.sealed {
+                check_deadline(prepared.deadline)?;
                 file.verify()?;
             }
             target.verify()?;
             namespace.verify_current()?;
+            check_deadline(prepared.deadline)?;
             Ok(())
         })();
         if let Err(error) = verify {
@@ -1075,6 +1138,14 @@ impl<'n> OriginalUnixSubtree<'n> {
         let to = prepared.parents[0].path.clone();
         let original =
             members.directories[0].original.original.directories[prepared.root_index].key;
+        // Last fallible deadline gate after every allocation, before any
+        // parent alias is detached. Expiry retains all actual original owners
+        // and explicitly closes the acquired provisional ancestor prefixes.
+        if let Err(error) = check_deadline(prepared.deadline) {
+            let mut failure = prepared.close_prefixes(Some(error)).unwrap_err();
+            self.close_failures.append(&mut failure.terminal);
+            return Err(OriginalUnixSubtreeFailure { error: failure.error, renamed: false, original: self });
+        }
         let mut guard = DetachedOriginalParents {
             original: Some(self),
             sealed: detached,
@@ -1164,19 +1235,24 @@ impl<'n> OriginalUnixSubtree<'n> {
                 .ok_or_else(|| refuse("retained subtree target parent absent"))?
                 .file
                 .sync_all()?;
+            check_deadline(prepared.deadline)?;
             for (directory, names) in members.directories.iter().zip(&prepared.listings) {
+                check_deadline(prepared.deadline)?;
                 if directory.observed_child_names(maximum_members)? != *names {
                     return Err(refuse("original subtree changed during native relocation"));
                 }
             }
             for file in &members.observed {
+                check_deadline(prepared.deadline)?;
                 file.verify()?;
             }
             for file in &members.sealed {
+                check_deadline(prepared.deadline)?;
                 file.verify()?;
             }
             target.verify()?;
             namespace.verify_current()?;
+            check_deadline(prepared.deadline)?;
             Ok(())
         })();
         match prepared.close_prefixes(checked.err()) {

@@ -44,4 +44,4 @@ pub use capture::{
 };
 
 pub use reacquire::ClosedOriginalUnixPage;
-pub use reacquire::PreparedOriginalPrefixNative;
+pub use reacquire::{PreparedOriginalPrefixNative, PreparedOriginalSubtreeNative};

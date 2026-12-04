@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 mod ready;
 #[path = "original_prefix.rs"]
 mod prefix;
+#[path = "original_subtree.rs"]
+mod subtree;
+pub use subtree::PreparedOriginalSubtreeNative;
+pub(super) use subtree::{PendingSubtreeDescription, SubtreePlanOnly, verify_subtree_lineage};
 pub use prefix::PreparedOriginalPrefixNative;
 pub(super) use prefix::verify_prefix_lineage;
 pub(super) use prefix::PendingPrefixDescription;
@@ -112,6 +116,8 @@ impl VerifiedNodeStateArchive {
 impl<'a, 'n> PendingOriginalRecovery<'a, 'n> {
     pub fn resume(mut self) -> std::result::Result<super::original::ClosedOriginalUnixPage, UnixGenerationReacquireFailure<'a, 'n>> {
         let mut node = self.original.take().expect("same retained original recovery");
+        if node.original_subtree.is_some() { return node.resume_pending_subtree(&self.limits); }
+        if node.original_subtree_plan_only.is_some() { return node.prepare_received_original_subtree_native(&self.request, &self.limits)?.apply(); }
         if node.original_prefix.is_some() { return node.resume_pending_prefix(&self.limits); }
         if node.original_prefix_plan_only.is_some() { return node.prepare_received_original_prefix_native(&self.request, &self.limits)?.apply(); }
         let result = (|| -> Result<()> {
@@ -210,7 +216,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         for name in self.root(true).read_only_child_names(budget::MAX_OBJECTS)? {
             self.check_execution()?;
             if !name.starts_with("unix-original-") { continue; }
-            let role = if name.starts_with("unix-original-prefix-") && name.ends_with(".plan.v4") { "original_prefix_plan" }
+            let role = if name.starts_with("unix-original-subtree-") && name.ends_with(".plan.v5") { "original_subtree_plan" }
+                else if name.starts_with("unix-original-subtree-") && name.ends_with(".ready.v5") { "original_subtree_ready" }
+                else if name.starts_with("unix-original-subtree-") && name.ends_with(".native.v5") { "original_subtree_native" }
+                else if name.starts_with("unix-original-subtree-") && name.ends_with(".intent.v5") { "original_subtree_intent" }
+                else if name.starts_with("unix-original-subtree-") && name.ends_with(".progress.v5") { "original_subtree_progress" }
+                else if name.starts_with("unix-original-prefix-") && name.ends_with(".plan.v4") { "original_prefix_plan" }
                 else if name.starts_with("unix-original-prefix-") && name.ends_with(".ready.v4") { "original_prefix_ready" }
                 else if name.starts_with("unix-original-prefix-") && name.ends_with(".native.v4") { "original_prefix_native" }
                 else if name.starts_with("unix-original-prefix-") && name.ends_with(".intent.v4") { "original_prefix_intent" }

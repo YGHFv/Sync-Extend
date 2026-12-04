@@ -290,6 +290,9 @@ impl VerifiedNodeStateArchive {
             original_prefix: None,
             original_prefix_journal: None,
             original_prefix_plan_only: None,
+            original_subtree: None,
+            original_subtree_journal: None,
+            original_subtree_plan_only: None,
         };
         let mut missing_sidecars = Vec::new();
         let mut resumed_intent = None;

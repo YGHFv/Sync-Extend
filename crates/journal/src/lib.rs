@@ -122,6 +122,7 @@ mod unix_original_journal;
 #[cfg(target_os = "linux")]
 pub use unix_original_journal::{
     PreparedOriginalUnixMaterialization, OriginalUnixMaterializationRecovery, PendingOriginalUnixMaterializationJournal,
+    OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal,
     OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, PreparedOriginalUnixPrefixStep, PendingOriginalUnixPrefixJournal,
     OriginalUnixRecoveryIntent, OriginalUnixCommittedReceive, OriginalUnixForwardedSubtreePlan, OriginalUnixTransitionInput,
     OriginalUnixTransitionRecord, PreparedOriginalUnixForwardedOperation, PreparedOriginalUnixMetadataReceive,

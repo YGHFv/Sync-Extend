@@ -10,6 +10,9 @@ use sync_extend_platform_fs::{OriginalUnixSqliteSessionBinding, SealedUnixNative
 #[path = "original_prefix.rs"]
 pub(super) mod prefix;
 pub use prefix::{OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, PreparedOriginalUnixPrefixStep, PendingOriginalUnixPrefixJournal};
+#[path = "original_subtree.rs"]
+pub(super) mod subtree;
+pub use subtree::{OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal};
 
 pub struct PreparedOriginalUnixMaterialization {
     binding: OriginalUnixSqliteSessionBinding,
@@ -593,6 +596,19 @@ fn apply_sql(
         );
         return call.finish(result);
     }
+    let tx = Transaction::new_unchecked(&journal.connection, TransactionBehavior::Immediate)?;
+    let result = apply_sql_in_transaction(&tx, envelope, index, baseline, manifest, bounds, charge)?;
+    tx.commit()?;
+    Ok(result)
+}
+
+/// Shared original proof and mutation body. The caller owns the one actual
+/// transaction; this function cannot commit a partial original page.
+fn apply_sql_in_transaction(
+    tx: &rusqlite::Connection, envelope: &OriginalPageEnvelope, index: usize,
+    baseline: &Manifest, manifest: &Manifest, bounds: NodeInspectionBounds,
+    mut charge: Option<&mut planner::PlannerCharge>,
+) -> Result<(SnapshotId, ContentId)> {
     if projected(envelope, baseline, index)? != *manifest {
         return Err(JournalError::Invariant(
             "original native exact target projection",
@@ -605,8 +621,7 @@ fn apply_sql(
         .request_id()
         .map_err(|_| JournalError::Invariant("original native request identity"))?;
     let root = manifest.root()?;
-    journal.require_unpruned_root(&root)?;
-    let tx = Transaction::new_unchecked(&journal.connection, TransactionBehavior::Immediate)?;
+    crate::snapshot_pruning::require_unpruned(tx, &root)?;
     let view = JournalReadView {
         connection: &tx,
         dav_read_charge_cache: None,
@@ -721,7 +736,6 @@ fn apply_sql(
         ));
     }
     let rows = local_commit::rows_digest(&after.rows);
-    tx.commit()?;
     Ok((root, rows))
 }
 

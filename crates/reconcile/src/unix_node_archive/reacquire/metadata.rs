@@ -212,6 +212,7 @@ pub(in crate::unix_node_archive) fn ordered_inputs(archive: &VerifiedNodeStateAr
                     return Err(ReconcileError::Invariant("Unix ordered exact turn frontier"));
                 }
                 let (role, name) = match record.input {
+                    OriginalUnixTransitionInput::OriginalReceivedSubtreeV5 { .. } => ("original_subtree_intent", format!("unix-original-subtree-{}-{turn}.intent.v5", prior.generation)),
                     OriginalUnixTransitionInput::OriginalReceivedPrefixV4 { .. } => ("original_prefix_intent", format!("unix-original-prefix-{}-{turn}.intent.v4", prior.generation)),
                     OriginalUnixTransitionInput::Local { .. } => ("local_intent", format!("unix-local-{}-{turn}.intent", prior.generation)),
                     OriginalUnixTransitionInput::ForwardedSubtree { .. } | OriginalUnixTransitionInput::ForwardedFileStep { .. } | OriginalUnixTransitionInput::ForwardedFile { .. } | OriginalUnixTransitionInput::ForwardedPut { .. } => ("forwarded_intent", format!("unix-forwarded-{}-{turn}.intent", prior.generation)),
@@ -226,6 +227,13 @@ pub(in crate::unix_node_archive) fn ordered_inputs(archive: &VerifiedNodeStateAr
                 if let OriginalUnixTransitionInput::OriginalReceivedStepV2 { request, plan, native, expected, .. } = &record.input {
                     super::original_durable::verify_lineage(archive, current, prior, &record,
                         request, expected, plan, native, turn, read)?;
+                }
+                if matches!(&record.input, OriginalUnixTransitionInput::OriginalReceivedSubtreeV5 { .. }) {
+                    let predecessor = current.objects.iter().find(|object| object.role == "generation_record"
+                        && object.path == format!("unix-generation-{:04}.frames", prior.generation))
+                        .and_then(|object| object.digest.as_ref())
+                        .ok_or(ReconcileError::Invariant("original subtree retained exact closed predecessor"))?;
+                    super::original_durable::verify_subtree_lineage(archive, current, prior, predecessor, &record, turn, read)?;
                 }
                 if matches!(&record.input, OriginalUnixTransitionInput::OriginalReceivedPrefixV4 { .. }) {
                     let predecessor = current.objects.iter().find(|object| object.role == "generation_record"

@@ -51,6 +51,62 @@ pub(super) struct HeldSlots {
 }
 
 impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
+    /// Select the complete detached tree against an already authenticated full
+    /// final manifest. This is separate from current_collection_slots: staged
+    /// originals have not yet become current and cannot pass as ordinary rows.
+    pub(super) fn staged_original_collection_slots(
+        &self, staging: &Slot, target: &Slot,
+        manifest: &sync_extend_core_model::Manifest,
+        limits: &sync_extend_core_model::limits::LocalLimits,
+    ) -> Result<HeldSlots> {
+        self.check_execution()?;
+        if staging.data || target.data || staging.parts.len() != 2
+            || staging.parts[0] != ".sync-extend" || target.parts.is_empty()
+            || self.manifest.entries.values().any(|entry| {
+                let slot = Slot::new(false, &entry.path.as_str().split('/').collect::<Vec<_>>());
+                within(&slot, target)
+            }) {
+            return Err(ReconcileError::Invariant("original staged subtree separate absent root"));
+        }
+        let mut expected_directories = std::collections::BTreeSet::new();
+        let mut expected_files = std::collections::BTreeSet::new();
+        for entry in manifest.entries.values() {
+            self.check_execution()?;
+            let slot = Slot::new(false, &entry.path.as_str().split('/').collect::<Vec<_>>());
+            if !within(&slot, target) { continue; }
+            let prepared = rebased(&slot, target, staging);
+            match entry.kind {
+                sync_extend_core_model::EntryKind::Directory if entry.metadata.is_none() => {
+                    expected_directories.insert(prepared);
+                }
+                sync_extend_core_model::EntryKind::File if entry.content.as_ref().is_some_and(|c| c.length > 0) => {
+                    expected_files.insert(prepared);
+                }
+                _ => return Err(ReconcileError::Invariant("original staged subtree supported complete members")),
+            }
+        }
+        let mut slots = HeldSlots {
+            directories: self.directories.keys().filter(|s| within(s, staging)).cloned().collect(),
+            observed: self.observed.keys().filter(|s| within(s, staging)).cloned().collect(),
+            sealed: self.created.keys().filter(|s| within(s, staging)).cloned().collect(),
+        };
+        slots.directories.sort_by_key(|s| s.parts.len());
+        let actual_directories: std::collections::BTreeSet<_> = slots.directories.iter().cloned().collect();
+        let actual_files: std::collections::BTreeSet<_> = slots.observed.iter().chain(&slots.sealed).cloned().collect();
+        let count = slots.directories.len().checked_add(slots.observed.len())
+            .and_then(|n| n.checked_add(slots.sealed.len()))
+            .ok_or(ReconcileError::ResourceLimit("original staged subtree member overflow"))?;
+        if !expected_directories.contains(staging) || expected_files.is_empty()
+            || expected_directories != actual_directories || expected_files != actual_files
+            || count != actual_directories.len() + actual_files.len()
+            || slots.directories.first() != Some(staging)
+            || count > limits.max_scan_entries.min(limits.max_storage_entries).min(128) {
+            return Err(ReconcileError::Invariant("original staged subtree complete signed final membership"));
+        }
+        // The platform admission independently proves complete native direct
+        // listings, Arc::ptr_eq ancestry, link counts and unknown extra aliases.
+        Ok(slots)
+    }
     fn original_root_parent_descriptors(&self, slot: &Slot) -> Result<usize> {
         if let Some(file)=self.observed.get(slot) { return Ok(file.held_ancestor_descriptors()?); }
         Ok(self.created.get(slot).ok_or(ReconcileError::Invariant("actual retained file root absent"))?.held_ancestor_descriptors()?)
@@ -118,6 +174,35 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         limits: &sync_extend_core_model::limits::LocalLimits,
         policy: &sync_extend_core_model::deployment::DeploymentCollectionLimits,
     ) -> Result<AdmittedOriginalUnixSubtree<'n>> {
+        self.admit_collection_members_with_deadline(slots, from, to, occupied, limits, policy.max_entries, policy.max_handles, None)
+    }
+    pub(super) fn admit_original_staged_collection_until(
+        &mut self, slots: &HeldSlots, from: &Slot, to: &Slot,
+        limits: &sync_extend_core_model::limits::LocalLimits,
+        deadline: std::time::Instant,
+    ) -> Result<AdmittedOriginalUnixSubtree<'n>> {
+        if slots.directories.first() != Some(from) {
+            return Err(ReconcileError::Invariant("finite original subtree actual root required"));
+        }
+        self.admit_collection_members_with_deadline(slots, from, to, None, limits,
+            limits.max_scan_entries.min(limits.max_storage_entries).min(128),
+            limits.max_storage_entries.min(262144), Some(deadline))
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn admit_collection_members_with_deadline(
+        &mut self, slots: &HeldSlots, from: &Slot, to: &Slot,
+        occupied: Option<&AdmittedOriginalUnixSubtree<'n>>,
+        limits: &sync_extend_core_model::limits::LocalLimits,
+        maximum_entries: usize, maximum_handles: usize,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<AdmittedOriginalUnixSubtree<'n>> {
+        self.check_execution()?;
+        if occupied.is_some() && deadline.is_some() {
+            return Err(ReconcileError::Invariant("finite original staged collection requires absent target"));
+        }
+        if deadline.is_some_and(|limit| std::time::Instant::now() >= limit) {
+            return Err(ReconcileError::ResourceLimit("original subtree admission deadline"));
+        }
         let mut directories = Vec::new();
         let mut observed = Vec::new();
         let mut sealed = Vec::new();
@@ -174,7 +259,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         if admitted_descriptors
             .checked_add(occupied_descriptors)
             .and_then(|count| count.checked_add(4))
-            .is_none_or(|count| count > policy.max_handles)
+            .is_none_or(|count| count > maximum_handles)
         {
             return Err(ReconcileError::ResourceLimit(
                 "complete simultaneous collection batches before descriptor duplication",
@@ -206,31 +291,35 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             .bounds
             .maximum_creations
             .min(limits.max_storage_entries)
-            .min(policy.max_entries)
+            .min(maximum_entries)
             .min(4096);
-        let handles = policy.max_handles.min(262144);
-        let admitted = match (to.parts.len() == 1, occupied) {
-            (true, None) => batch.admit_to_root(self.root(false), to.name(), members, handles),
-            (false, None) => batch.admit_to_directory(
+        let handles = maximum_handles.min(262144);
+        let admitted = match (to.parts.len() == 1, occupied, deadline) {
+            (true, None, Some(deadline)) => batch.admit_to_root_until(self.root(false), to.name(), members, handles, deadline),
+            (false, None, Some(deadline)) => batch.admit_to_directory_until(
+                &self.directories[&to.parent()], to.name(), members, handles, deadline),
+            (true, None, None) => batch.admit_to_root(self.root(false), to.name(), members, handles),
+            (false, None, None) => batch.admit_to_directory(
                 &self.directories[&to.parent()],
                 to.name(),
                 members,
                 handles,
             ),
-            (true, Some(old)) => batch.admit_to_root_after_retaining(
+            (true, Some(old), None) => batch.admit_to_root_after_retaining(
                 self.root(false),
                 to.name(),
                 old,
                 members,
                 handles,
             ),
-            (false, Some(old)) => batch.admit_to_directory_after_retaining(
+            (false, Some(old), None) => batch.admit_to_directory_after_retaining(
                 &self.directories[&to.parent()],
                 to.name(),
                 old,
                 members,
                 handles,
             ),
+            (_, Some(_), Some(_)) => unreachable!("finite staged admission never supplies occupied destination"),
         };
         admitted.map_err(|failure| {
             if failure.original.has_uncertain_terminal() {

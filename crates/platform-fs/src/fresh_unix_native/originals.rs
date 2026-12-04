@@ -419,6 +419,19 @@ impl<'namespace> OriginalUnixNativeRoot<'namespace> {
 }
 
 impl<'namespace> AcquiredUnixChildDirectory<'namespace> {
+    /// Readonly description of these actual retained ancestor FDs. The value
+    /// cannot acquire a directory, duplicate its custody, or issue a creator.
+    pub fn describe_subtree_ancestors(&self) -> io::Result<Vec<super::OriginalUnixSubtreeAncestorBinding>> {
+        self.verify()?;
+        let described = self.original.original.directories.iter().map(|ancestor|
+            super::OriginalUnixSubtreeAncestorBinding {
+                identity: (ancestor.key.device, ancestor.key.inode, ancestor.key.uid),
+                mount: ancestor.mount_id,
+                component: ancestor.component.as_ref().map(|component| component.as_bytes().to_vec()),
+            }).collect();
+        self.verify()?;
+        Ok(described)
+    }
     pub fn held_ancestor_descriptors(&self) -> io::Result<usize> {
         self.verify()?;
         Ok(self.original.original.directories.len())

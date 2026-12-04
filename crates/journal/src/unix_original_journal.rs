@@ -25,7 +25,8 @@ trait OriginalRecoveryFrontier {
         manifest: &sync_extend_core_model::Manifest) -> Result<()>;
     fn verify_opened_original(&self, original: &mut OriginalUnixRestoredJournal<'_>) -> Result<()>;
 }
-pub use original::{PreparedOriginalUnixMaterialization, OriginalUnixMaterializationRecovery,
+pub use original::{OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal,
+    PreparedOriginalUnixMaterialization, OriginalUnixMaterializationRecovery,
     PendingOriginalUnixMaterializationJournal, OriginalUnixRecoveryIntent,
     OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, PreparedOriginalUnixPrefixStep, PendingOriginalUnixPrefixJournal};
 mod forwarded_plan;

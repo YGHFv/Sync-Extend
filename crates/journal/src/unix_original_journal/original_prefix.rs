@@ -68,7 +68,7 @@ fn verify_witnesses(described: &Description, index: usize, plan: &[u8], ready: &
     Ok((ph, rh, nh))
 }
 
-fn verify_member(loan: &sync_extend_platform_fs::OriginalUnixSqliteSessionLoan<'_, '_>,
+pub(super) fn verify_member(loan: &sync_extend_platform_fs::OriginalUnixSqliteSessionLoan<'_, '_>,
     root: &sync_extend_platform_fs::OriginalUnixNativeRoot<'_>, member: OriginalUnixRecoveryIntent<'_, '_>,
     expected: &[u8]) -> Result<()> {
     match member {
@@ -187,7 +187,7 @@ fn validate_shape(envelope: &OriginalPageEnvelope, baseline: &Manifest,
     Ok(manifests)
 }
 
-fn observe_prefix(connection: &rusqlite::Connection, envelope: &OriginalPageEnvelope,
+pub(super) fn observe_prefix(connection: &rusqlite::Connection, envelope: &OriginalPageEnvelope,
     manifest: &Manifest, count: usize) -> Result<()> {
     let page = &envelope.signed_page.page;
     if count > page.operations.len() || page.operations.len() < 2 {

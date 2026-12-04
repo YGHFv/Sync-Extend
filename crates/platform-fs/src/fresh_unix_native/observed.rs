@@ -211,6 +211,26 @@ impl<'n> AcquiredUnixChildDirectory<'n> {
     }
 }
 impl ObservedUnixNativeFile<'_> {
+    /// Describe the current regular member through this actual retained FD.
+    /// This readonly value grants no creator, parent or relocation authority.
+    /// The caller supplies its own already authenticated directory membership;
+    /// `parent` is intentionally absent from this standalone observation.
+    pub fn describe_subtree_member(&self) -> io::Result<super::OriginalUnixSubtreeFileBinding> {
+        self.verify()?;
+        let actual = observe_fd(self.original.as_ref()
+            .ok_or_else(|| refuse("original subtree observed file absent"))?.as_raw_fd())?;
+        let parent = self.parent.as_ref().ok_or_else(|| refuse("original subtree observed parent absent"))?;
+        let path = parent.path.join(OsStr::new(self.component.to_str()
+            .map_err(|_| refuse("original subtree UTF8 observed component"))?));
+        let described = super::OriginalUnixSubtreeFileBinding {
+            path, identity: (actual.key.device, actual.key.inode, actual.key.uid), parent: None,
+            bytes: actual.bytes, mode: actual.mode, links: actual.links,
+            modified: (actual.modified_seconds, actual.modified_nanoseconds),
+            changed: (actual.changed_seconds, actual.changed_nanoseconds), fresh: false,
+        };
+        self.verify()?;
+        Ok(described)
+    }
     /// Synchronize this retained original and its actual original parent. No
     /// bytes are written and no creator is obtained. Errors preserve custody.
     pub fn sync_original_and_parent_until(&self, deadline: std::time::Instant) -> io::Result<()> {

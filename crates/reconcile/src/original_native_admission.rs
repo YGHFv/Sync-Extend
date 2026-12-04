@@ -43,6 +43,10 @@ impl PreparedOriginalNativePage {
         if !(2..=128).contains(&operations.len()) {
             return Err(ReconcileError::Invariant("original prefix complete operation bound"));
         }
+        if matches!(&operations[0].operation.payload.change, Change::Put { entry } if entry.kind == EntryKind::Directory) {
+            sync_extend_journal::OriginalUnixSubtreeDescription::validate_page(&self.envelope, &self.baseline)?;
+            return Ok(());
+        }
         let mut ids = std::collections::BTreeSet::new();
         let mut paths = std::collections::BTreeSet::new();
         for signed in operations {

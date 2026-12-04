@@ -1,6 +1,6 @@
 //! Original-domain inbox application through the same actual FD mutation owner.
-//! This first protocol accepts one complete signed operation. Multi-operation
-//! pages and nonempty subtree groups need their own original prefix contract.
+//! Singleton, distinct-file prefix and fresh complete subtree pages dispatch
+//! into their separate bounded original protocols and retain their own tags.
 use super::*;
 use sync_extend_core_model::{Change, EntryKind, PROTOCOL_VERSION};
 use sync_extend_journal::OriginalPageEnvelope;
@@ -24,12 +24,13 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         let page_count = self.journal.as_mut().ok_or(ReconcileError::Invariant("original actual Journal absent"))
             .and_then(|journal| journal.original_retained_envelope(request).map(|envelope| {
                 let page = &envelope.signed_page.page;
-                (page.operations.len(), page.operations.last().is_some_and(|signed|
+                (page.operations.len(), matches!(page.operations.first().map(|s| &s.operation.payload.change), Some(Change::Put { entry }) if entry.kind == EntryKind::Directory), page.operations.last().is_some_and(|signed|
                     applied_vector.get(&page.origin_device) >= signed.operation.payload.origin_seq))
             }).map_err(Into::into));
         match page_count {
-            Ok((count, true)) if count > 1 => return self.close_materialized_original_page(request),
-            Ok((count, false)) if count > 1 => return self.prepare_received_original_prefix_native(request, limits)?.apply(),
+            Ok((count, _, true)) if count > 1 => return self.close_materialized_original_page(request),
+            Ok((count, true, false)) if count > 1 => return self.prepare_received_original_subtree_native(request, limits)?.apply(),
+            Ok((count, false, false)) if count > 1 => return self.prepare_received_original_prefix_native(request, limits)?.apply(),
             Ok(_) => {},
             Err(error) => return Err(UnixGenerationReacquireFailure { error, original: Some(self), original_close: None }),
         }

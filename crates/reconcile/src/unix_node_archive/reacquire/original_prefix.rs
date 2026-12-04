@@ -313,7 +313,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             limits.validate()?; self.verify()?;
             if self.pending_forwarded.is_some() || self.original_recovery.is_some()
                 || self.original_resume_plan.is_some() || self.original_pending_journal.is_some()
-                || self.original_prefix.is_some() || self.original_prefix_journal.is_some() {
+                || self.original_prefix.is_some() || self.original_prefix_journal.is_some()
+                || self.original_subtree.is_some() || self.original_subtree_journal.is_some() || self.original_subtree_plan_only.is_some() {
                 return Err(ReconcileError::Invariant("original prefix excludes other pending domains"));
             }
             let envelope = self.journal.as_mut().expect("same actual Journal").original_retained_envelope(request)?;
@@ -822,7 +823,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         })();
         match result { Ok(()) => Ok(pending), Err(error) => Err((error, pending)) }
     }
-    fn prefix_actual_member<'member>(&'member self, slot: &'member Slot) -> Result<sync_extend_journal::OriginalUnixRecoveryIntent<'member, 'n>> {
+    pub(in crate::unix_node_archive::reacquire) fn prefix_actual_member<'member>(&'member self, slot: &'member Slot) -> Result<sync_extend_journal::OriginalUnixRecoveryIntent<'member, 'n>> {
         if let Some(file) = self.created.get(slot) { Ok(sync_extend_journal::OriginalUnixRecoveryIntent::Created(file)) }
         else if let Some(file) = self.observed.get(slot) { Ok(sync_extend_journal::OriginalUnixRecoveryIntent::Observed { member: file, relative: slot.name() }) }
         else { Err(ReconcileError::Invariant("original prefix actual metadata FD absent")) }
@@ -871,7 +872,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         self.original_prefix_journal.as_mut().unwrap().verify()?;
         self.check_execution()
     }
-    fn prefix_metadata_object(&self, slot: &Slot, role: &str, bytes: &[u8]) -> Result<budget::Object> {
+    pub(in crate::unix_node_archive::reacquire) fn prefix_metadata_object(&self, slot: &Slot, role: &str, bytes: &[u8]) -> Result<budget::Object> {
         if let Some(file) = self.observed.get(slot) { description_object(slot, role, file, bytes) }
         else { self.describe_created(slot, role, bytes) }
     }

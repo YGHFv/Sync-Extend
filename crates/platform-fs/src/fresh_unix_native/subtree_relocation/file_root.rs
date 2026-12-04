@@ -154,6 +154,7 @@ pub(super) fn prepare(
         }
     };
     Ok(Prepared {
+        deadline: None,
         file_root: Some(FileRoot {
             before,
             source,
