@@ -12,6 +12,8 @@ mod easytier;
 mod ksu_gateway_config;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod ksu_export_config;
+#[cfg(windows)]
+mod windows_export_config;
 #[cfg(target_os = "linux")]
 mod linux_namespace;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -77,6 +79,22 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect or explicitly edit an existing export of a stopped same-user managed install.
+    #[cfg(windows)]
+    WindowsWebdavExport {
+        #[arg(long)]
+        install_root: PathBuf,
+        #[arg(long)]
+        deployment: PathBuf,
+        #[arg(long)]
+        owner_generation: String,
+        #[arg(long, conflicts_with = "request", required_unless_present = "request")]
+        context: bool,
+        #[arg(long, requires = "context")]
+        export_name: Option<String>,
+        #[arg(long)]
+        request: Option<PathBuf>,
+    },
     /// Inspect or explicitly toggle one stopped, fixed-path KernelSU gateway.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     KsuWebdavToggle {
@@ -1949,6 +1967,16 @@ async fn execute(
         LocalSpace::open(data)?.with_limits(limits.clone())
     };
     match cli.command {
+        #[cfg(windows)]
+        Command::WindowsWebdavExport { install_root, deployment, owner_generation, context, export_name, request } => {
+            let outcome = if context {
+                windows_export_config::context(&install_root, &deployment, &owner_generation, export_name.as_deref())
+            } else {
+                windows_export_config::apply(&install_root, &deployment, &owner_generation,
+                    request.as_deref().ok_or("explicit private managed export request required")?)
+            }.map_err(|_| "stopped managed export operation refused; reload its context before retrying")?;
+            print(&outcome)?;
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Command::KsuWebdavExport { context, export_name, request_hex } => {
             print(&if context { ksu_export_config::context(export_name.as_deref().ok_or("existing export name required")?)? }

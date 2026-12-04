@@ -21,6 +21,10 @@ mod gc_quarantine;
 #[cfg(windows)]
 mod guarded_mutation;
 mod identity;
+#[cfg(windows)]
+mod windows_stopped_space;
+#[cfg(windows)]
+pub use windows_stopped_space::WindowsStoppedSpace;
 mod join;
 mod metadata_cycle;
 pub use metadata_cycle::PeerMetadataCycle;

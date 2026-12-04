@@ -11,6 +11,9 @@ use std::{
 
 const MAX_BYTES: usize = 1024 * 1024 * 1024;
 
+#[path = "private_config_windows.rs"]
+pub(super) mod private_config;
+
 fn component(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name.len() > 255
@@ -28,10 +31,18 @@ fn component(name: &str) -> io::Result<()> {
 struct Parent {
     path: PathBuf,
     ancestors: Vec<(PathBuf, LockedDirectory, FileKey)>,
+    // Only the dedicated existing-input protocol opts into verified sole-SID
+    // inherited descendants of a retained protected private root.
+    private_root: Option<PathBuf>,
 }
 impl Parent {
     fn open_retaining(
         path: &Path,
+    ) -> Result<Self, crate::WindowsOriginalResourceOpenFailure> {
+        Self::open_retaining_under(path, None)
+    }
+    fn open_retaining_under(
+        path: &Path, private_root: Option<&Path>,
     ) -> Result<Self, crate::WindowsOriginalResourceOpenFailure> {
         let mut ancestors = Vec::<(PathBuf, LockedDirectory, Option<FileKey>)>::new();
         let mut failed_opens = Vec::new();
@@ -61,8 +72,25 @@ impl Parent {
                 }
                 *native_key = Some(directory.key()?);
             }
-            ancestors.first().ok_or_else(|| invalid("actual deployment parent absent"))?
-                .1.require_current_user_private()
+            if let Some(root) = private_root {
+                if !root.is_absolute() || !path.starts_with(root) {
+                    return Err(invalid("existing private parent left its protected root"));
+                }
+                let mut found = false;
+                for (name, directory, _) in &ancestors {
+                    if name == root { directory.require_current_user_private()?; found = true; }
+                    else if name.starts_with(root) {
+                        if directory.require_current_user_private().is_err() {
+                            current_user_file::verify_current_user_private_inherited_directory(&directory.file)?;
+                        }
+                    }
+                }
+                if !found { return Err(invalid("protected existing-input root absent from retained ancestry")); }
+                Ok(())
+            } else {
+                ancestors.first().ok_or_else(|| invalid("actual deployment parent absent"))?
+                    .1.require_current_user_private()
+            }
         })();
         if let Err(error) = observed {
             let mut close = crate::WindowsOriginalCloseAttempt::new();
@@ -79,6 +107,7 @@ impl Parent {
         }
         Ok(Self {
             path: path.to_path_buf(),
+            private_root: private_root.map(Path::to_path_buf),
             ancestors: ancestors.into_iter().map(|(path, directory, key)| {
                 (path, directory, key.expect("successful actual deployment parent key"))
             }).collect(),
@@ -96,7 +125,15 @@ impl Parent {
                 return Err(invalid("retained deployment ancestor changed"));
             }
         }
-        self.directory()?.require_current_user_private()
+        if let Some(root) = &self.private_root {
+            for (path, directory, _) in &self.ancestors {
+                if path == root { directory.require_current_user_private()?; }
+                else if path.starts_with(root) && directory.require_current_user_private().is_err() {
+                    current_user_file::verify_current_user_private_inherited_directory(&directory.file)?;
+                }
+            }
+            Ok(())
+        } else { self.directory()?.require_current_user_private() }
     }
 }
 

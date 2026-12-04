@@ -222,6 +222,28 @@ impl std::fmt::Debug for StoppedCaptureJournalOpenFailure {
 }
 
 impl Journal {
+    /// Re-audit the original stopped source slots while their read-excluding
+    /// HANDLEs and the caller's real writer/parent guards remain held.
+    #[cfg(windows)]
+    pub fn verify_stopped_capture_originals(&self) -> crate::Result<()> {
+        if !self.stopped_capture_existing_only || self.original_stopped_capture_files.is_empty() {
+            return Err(JournalError::Invariant("actual stopped capture source required"));
+        }
+        for (path, original) in &self.original_stopped_capture_files {
+            original.verify_single_link()?;
+            if !sync_extend_platform_fs::regular_file_matches_path(original.reader(), path)? {
+                return Err(JournalError::Invariant("original stopped source slot changed"));
+            }
+        }
+        for path in &self.original_stopped_capture_absent {
+            match std::fs::symlink_metadata(path) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                _ => return Err(JournalError::Invariant("absent stopped source sidecar changed")),
+            }
+        }
+        Ok(())
+    }
+
     /// Read the existing stopped Windows source without CREATE, migrations, or
     /// a named SHM. The caller retains the original writer/root capture locks.
     /// Every ordinary CAS session also requires its sentinel to exist already.

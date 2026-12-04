@@ -759,6 +759,182 @@ $stopButton = Add-ClientButton '停止本机服务' {
         $summary.Text = '停止请求被拒绝或未确认。请刷新当前属主状态后重试。'
     } finally { $script:busy = $false }
 }
+# Requests use an existing bounded private file at both launcher boundaries.
+# Always await the original invocation before removing its request file.
+function Set-ClientExportAuthority($Context) {
+    $e = $script:exportEditor
+    $e.Context = $Context
+    $e.Save.Enabled = [bool]($Context -and !$e.Worker)
+}
+function Start-ClientExportWorker([bool]$Apply) {
+    $e = $script:exportEditor
+    if ($e.Worker) { return }
+    $parameters = @{ Action = 'webdav-export-context'; InstallRoot = $InstallRoot; Deployment = $deploymentPath }
+    $requestPath = $null
+    $worker = [Management.Automation.PowerShell]::Create()
+    try {
+        if ($Apply) {
+            if (!$e.Context) { throw 'Reload the stopped context before saving.' }
+            $null = $e.Accounts.EndEdit()
+            $request = ConvertFrom-Json ($e.Context.request | ConvertTo-Json -Depth 24 -Compress) -AsHashtable
+            $request.path = $e.Path.Text
+            if ($request.path) { Assert-SyncExtendWebdavSubtree $request.path }
+            $request.writable = $e.Writable.Checked
+            $request.accounts = @(foreach ($row in $e.Accounts.Rows) {
+                @{ username = [string]$row.Cells[0].Value; access = [bool]$row.Cells[1].Value; writable = [bool]$row.Cells[2].Value }
+            })
+            $bytes = Get-SyncExtendUtf8Bytes ($request | ConvertTo-Json -Depth 24 -Compress)
+            if ($bytes.Length -gt 32768) { throw 'The export edit request exceeds its bound.' }
+            $requestPath = Join-Path (Resolve-SyncExtendPath $InstallRoot -Directory) ('.export-request-' + [Guid]::NewGuid().ToString('N') + '.json')
+            Write-SyncExtendBytes $requestPath $bytes
+            $parameters.Action = 'webdav-export-apply'
+            $parameters.ExportRequest = $requestPath
+            $parameters.OwnerGeneration = $request.binding.owner_generation
+        } elseif ($e.Select.SelectedItem) { $parameters.ExportName = [string]$e.Select.SelectedItem }
+        Set-ClientExportAuthority $null
+        $null = $worker.AddCommand((Join-Path $PSScriptRoot 'manage-user.ps1'))
+        foreach ($key in $parameters.Keys) { $null = $worker.AddParameter($key, $parameters[$key]) }
+        $e.Worker = @{ Instance = $worker; Handle = $worker.BeginInvoke(); Apply = $Apply; RequestPath = $requestPath }
+        $e.Form.UseWaitCursor = $true
+        $e.Select.Enabled = $false; $e.Load.Enabled = $false; $e.Path.Enabled = $false
+        $e.Writable.Enabled = $false; $e.Accounts.Enabled = $false
+        $e.Note.Text = if ($Apply) { '正在保存；服务保持停止。等待原始配置操作结束，不要启动服务。' } else { '正在验证已停止的安装实例、目录身份与当前配置…' }
+    } catch {
+        $worker.Dispose()
+        if ($requestPath -and [IO.File]::Exists($requestPath)) { Remove-Item -LiteralPath $requestPath -Force }
+        Set-ClientExportAuthority $null
+        $e.Note.Text = '请求未完成。请重新读取当前配置；没有自动启动或回滚。'
+    }
+}
+function Complete-ClientExportWorker {
+    $e = $script:exportEditor; $w = $e.Worker
+    if (!$w -or !$w.Handle.IsCompleted) { return }
+    $result = $null; $failed = $false
+    try {
+        $output = $w.Instance.EndInvoke($w.Handle)
+        if ($w.Instance.HadErrors -or $output.Count -ne 1) { throw 'The original export helper did not return one result.' }
+        $result = $output[0]
+    } catch { $failed = $true }
+    finally {
+        $w.Instance.Dispose(); $e.Worker = $null
+        if ($w.RequestPath -and [IO.File]::Exists($w.RequestPath)) { Remove-Item -LiteralPath $w.RequestPath -Force }
+        $e.Form.UseWaitCursor = $false; $e.Load.Enabled = $true; $e.Select.Enabled = $true
+        $e.Path.Enabled = $true; $e.Writable.Enabled = $true; $e.Accounts.Enabled = $true
+    }
+    Set-ClientExportAuthority $null
+    if ($failed -or !$result.original_resources_closed) {
+        $e.Note.Text = '操作未确认；配置可能已改变。服务未自动启动。请重新读取当前配置，再决定下一步。'
+        return
+    }
+    if ($w.Apply) {
+        # Earlier cards describe the historical process, never the saved values.
+        $lists['WebDAV'].Items.Clear(); $script:current = $null
+        $connectionButton.Enabled = $false; $testButton.Enabled = $false
+        $e.Path.Text = ''; $e.Accounts.Rows.Clear(); $e.Current.Text = '当前值：请重新读取'
+        if ($result.update_confirmed -and $result.configuration_changed -and !$result.may_have_committed) {
+            $e.Note.Text = '配置已保存，服务仍停止。关闭此窗口后手动启动，再刷新并测试；旧导出列表已清除。'
+            $summary.Text = '导出配置已保存；请手动启动服务，再刷新并测试。'
+            $startButton.Enabled = $true
+        } else { $e.Note.Text = '保存未确认，配置可能已改变。请先重新读取当前配置，不要直接重试或启动。' }
+        return
+    }
+    if (!$result.owner_stopped -or !$result.request -or !$result.requires_explicit_restart) {
+        $e.Note.Text = '当前停止证明不可用；请检查服务状态后重新读取。'; return
+    }
+    $e.Populating = $true
+    try {
+        $e.Select.Items.Clear()
+        foreach ($name in $result.export_names) { [void]$e.Select.Items.Add([string]$name) }
+        $e.Select.SelectedItem = [string]$result.request.export_name
+        $shownPath = if ($result.request.path) { $result.request.path } else { '（工作树根目录）' }
+        $e.Current.Text = "当前值：$shownPath  /  " + $(if ($result.request.writable) { '导出允许写入' } else { '导出只读' })
+        $e.Path.Text = [string]$result.request.path; $e.Writable.Checked = [bool]$result.request.writable
+        $e.Accounts.Rows.Clear()
+        foreach ($account in $result.request.accounts) {
+            [void]$e.Accounts.Rows.Add([object[]]@([string]$account.username, [bool]$account.access, [bool]$account.writable))
+        }
+        $e.Note.Text = '已绑定当前停止实例。只修改下方拟值；保存后仍需手动启动。失焦、切换导出或失败后须重新读取。'
+        Set-ClientExportAuthority $result
+    } finally { $e.Populating = $false }
+}
+function New-ClientExportEditor {
+    $dialog = [Windows.Forms.Form]::new()
+    $dialog.Text = '编辑已有 WebDAV 导出'; $dialog.Size = [Drawing.Size]::new(880, 700)
+    $dialog.MinimumSize = [Drawing.Size]::new(780, 660); $dialog.StartPosition = 'CenterParent'
+    $dialog.Font = $form.Font; $dialog.BackColor = [Drawing.Color]::White
+    $panel = [Windows.Forms.TableLayoutPanel]::new()
+    $panel.Dock = 'Fill'; $panel.Padding = [Windows.Forms.Padding]::new(18); $panel.ColumnCount = 1; $panel.RowCount = 8
+    foreach ($height in @(44, 48, 48, 40, 56)) { [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', $height)) }
+    [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent', 100))
+    [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 50))
+    [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 90))
+    $dialog.Controls.Add($panel)
+    $toolbar = [Windows.Forms.FlowLayoutPanel]::new(); $toolbar.Dock = 'Fill'
+    $select = [Windows.Forms.ComboBox]::new(); $select.DropDownStyle = 'DropDownList'; $select.Width = 320
+    $load = [Windows.Forms.Button]::new(); $load.Text = '重新读取当前配置'; $load.AutoSize = $true
+    $toolbar.Controls.Add($select); $toolbar.Controls.Add($load); $panel.Controls.Add($toolbar, 0, 0)
+    $current = [Windows.Forms.Label]::new(); $current.Dock = 'Fill'; $current.Text = '当前值：尚未验证'
+    $panel.Controls.Add($current, 0, 1)
+    $pathPanel = [Windows.Forms.TableLayoutPanel]::new(); $pathPanel.ColumnCount = 2; $pathPanel.Dock = 'Fill'
+    [void]$pathPanel.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Absolute', 185))
+    [void]$pathPanel.ColumnStyles.Add([Windows.Forms.ColumnStyle]::new('Percent', 100))
+    $pathLabel = [Windows.Forms.Label]::new(); $pathLabel.Text = '拟用子目录（留空为根）'; $pathLabel.Dock = 'Fill'
+    $path = [Windows.Forms.TextBox]::new(); $path.Dock = 'Top'; $path.MaxLength = 4096
+    $pathPanel.Controls.Add($pathLabel, 0, 0); $pathPanel.Controls.Add($path, 1, 0); $panel.Controls.Add($pathPanel, 0, 2)
+    $writable = [Windows.Forms.CheckBox]::new(); $writable.Text = '拟允许此导出写入'; $writable.Dock = 'Fill'; $panel.Controls.Add($writable, 0, 3)
+    $hint = [Windows.Forms.Label]::new(); $hint.Dock = 'Fill'
+    $hint.Text = '仅能选择该工作树中已有目录。实际写入还需账号写入授权及当前平台支持；保存权限不会启用新的原生写入能力。'
+    $panel.Controls.Add($hint, 0, 4)
+    $accounts = [Windows.Forms.DataGridView]::new(); $accounts.Dock = 'Fill'; $accounts.AllowUserToAddRows = $false
+    $accounts.AllowUserToDeleteRows = $false; $accounts.RowHeadersVisible = $false; $accounts.AutoSizeColumnsMode = 'Fill'
+    $accounts.AllowUserToOrderColumns = $false
+    $nameColumn = [Windows.Forms.DataGridViewTextBoxColumn]::new(); $nameColumn.Name = 'Account'; $nameColumn.HeaderText = '已有账号（保持原顺序）'; $nameColumn.ReadOnly = $true
+    $readColumn = [Windows.Forms.DataGridViewCheckBoxColumn]::new(); $readColumn.HeaderText = '允许读取'; $readColumn.Name = 'Read'
+    $writeColumn = [Windows.Forms.DataGridViewCheckBoxColumn]::new(); $writeColumn.HeaderText = '允许写入'; $writeColumn.Name = 'Write'
+    foreach ($column in @($nameColumn, $readColumn, $writeColumn)) { $column.SortMode = 'NotSortable'; [void]$accounts.Columns.Add($column) }
+    $panel.Controls.Add($accounts, 0, 5)
+    $buttons = [Windows.Forms.FlowLayoutPanel]::new(); $buttons.Dock = 'Fill'
+    $save = [Windows.Forms.Button]::new(); $save.Text = '保存拟值，保持停止'; $save.AutoSize = $true; $save.Enabled = $false
+    $close = [Windows.Forms.Button]::new(); $close.Text = '关闭'; $close.AutoSize = $true
+    $buttons.Controls.Add($save); $buttons.Controls.Add($close); $panel.Controls.Add($buttons, 0, 6)
+    $note = [Windows.Forms.Label]::new(); $note.Dock = 'Fill'; $note.Text = '请先正常停止本机服务，再读取当前导出配置。'
+    $panel.Controls.Add($note, 0, 7)
+    $script:exportEditor = @{ Form = $dialog; Select = $select; Load = $load; Current = $current; Path = $path; Writable = $writable;
+        Accounts = $accounts; Save = $save; Note = $note; Context = $null; Worker = $null; Populating = $false }
+    $load.Add_Click({ Start-ClientExportWorker $false }); $save.Add_Click({ Start-ClientExportWorker $true })
+    $select.Add_SelectedIndexChanged({
+        if (!$script:exportEditor.Populating -and !$script:exportEditor.Worker) {
+            Set-ClientExportAuthority $null
+            $script:exportEditor.Note.Text = '已切换导出；请重新读取当前配置。'
+        }
+    })
+    $dialog.Add_Deactivate({
+        if (!$script:exportEditor.Worker) {
+            Set-ClientExportAuthority $null
+            $script:exportEditor.Note.Text = '窗口已失焦；请重新读取当前配置后保存。'
+        }
+    })
+    $close.Add_Click({ $script:exportEditor.Form.Close() })
+    $dialog.Add_FormClosing({ param($sender, $event)
+        if ($script:exportEditor.Worker) { $event.Cancel = $true; $script:exportEditor.Note.Text = '操作仍在运行；等待原始操作结束后才可关闭。' }
+    })
+    return $script:exportEditor
+}
+if ($Managed) {
+    $exportEditButton = Add-ClientButton '编辑已有导出…' {
+        if ($script:busy -or $script:restoreWorker) { return }
+        $script:busy = $true
+        $e = New-ClientExportEditor
+        $timer = [Windows.Forms.Timer]::new(); $timer.Interval = 200
+        $timer.Add_Tick({ Complete-ClientExportWorker }); $timer.Start()
+        try { [void]$e.Form.ShowDialog($form) }
+        finally {
+            $timer.Stop(); $timer.Dispose()
+            $e.Form.Dispose(); $script:exportEditor = $null; $script:busy = $false
+        }
+    }
+}
+
 function Get-ClientSelectedWebdavTarget([string]$Username) {
     if (!$script:current -or !$script:gatewayEnabled -or !$script:current.resources_ready -or
         $lists['WebDAV'].SelectedIndices.Count -ne 1) {

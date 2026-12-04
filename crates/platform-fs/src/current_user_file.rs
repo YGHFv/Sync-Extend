@@ -37,6 +37,23 @@ impl Drop for LocalAllocation {
 struct ProcessUser {
     buffer: Vec<usize>,
 }
+
+pub fn current_process_user_sid() -> io::Result<String> {
+    let user = ProcessUser::new()?;
+    let mut value = ptr::null_mut();
+    // SAFETY: validated live token SID and writable LocalAlloc output.
+    if unsafe { ConvertSidToStringSidW(user.sid(), &mut value) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let _allocation = LocalAllocation(value.cast());
+    let mut length = 0;
+    // SAFETY: successful conversion owns a terminated SID string.
+    while length < 256 && unsafe { *value.add(length) } != 0 { length += 1; }
+    if length == 256 { return Err(invalid("bounded current process SID required")); }
+    // SAFETY: the bounded UTF16 units belong to the successful allocation.
+    String::from_utf16(unsafe { std::slice::from_raw_parts(value, length) })
+        .map_err(|_| invalid("current process SID encoding refused"))
+}
 impl ProcessUser {
     fn new() -> io::Result<Self> {
         let mut thread_token: HANDLE = ptr::null_mut();
@@ -168,6 +185,10 @@ pub fn verify_current_user_private_file(file: &File) -> io::Result<()> {
 /// This is a retained directory prerequisite, never a regular-file relaxation.
 pub(super) fn verify_current_user_private_directory(file: &File) -> io::Result<()> {
     verify_private_object(file, true, 0x03, true)
+}
+
+pub(super) fn verify_current_user_private_inherited_directory(file: &File) -> io::Result<()> {
+    verify_private_object(file, true, 0x13, false)
 }
 
 /// SQLite's child inherits the sole owner ACE from an already proven directory.

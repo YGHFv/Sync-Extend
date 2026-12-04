@@ -144,6 +144,9 @@ pub use windows::{
 };
 #[cfg(windows)]
 pub use windows::{
+    current_process_user_sid, verify_windows_stopped_process,
+    WindowsExistingDirectory, WindowsPrivateConfig, WindowsPrivateConfigReplacement, WindowsPrivateConfigReplaceFailure,
+    WindowsPrivateOperationLock, WindowsPrivateProgram,
     SealedWindowsProtectedArtifact, WindowsFailedArtifactCreation,
     WindowsProtectedArtifactCreateFailure, WindowsProtectedArtifactCreator,
     WindowsProtectedArtifactParent, WindowsProtectedArtifactSealFailure,

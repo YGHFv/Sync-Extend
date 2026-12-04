@@ -27,11 +27,15 @@ mod directory_create;
 pub use directory_create::OriginalDirectoryCreation;
 #[path = "protected_artifact_windows.rs"]
 mod protected_artifact;
+#[path = "windows_existing_directory.rs"]
+mod existing_directory;
+pub use existing_directory::WindowsExistingDirectory;
 pub use protected_artifact::{
     SealedWindowsProtectedArtifact, WindowsFailedArtifactCreation,
     WindowsProtectedArtifactCreateFailure, WindowsProtectedArtifactCreator,
     WindowsProtectedArtifactParent, WindowsProtectedArtifactSealFailure,
 };
+pub use protected_artifact::private_config::{WindowsPrivateConfig, WindowsPrivateConfigReplacement, WindowsPrivateConfigReplaceFailure, WindowsPrivateOperationLock, WindowsPrivateProgram};
 #[path = "owned_file.rs"]
 mod owned_file;
 pub use owned_file::{
@@ -889,7 +893,11 @@ pub use sqlite_original::{
 
 #[path = "current_user_file.rs"]
 mod current_user_file;
-pub use current_user_file::{capture_current_user_private_acl, verify_current_user_private_file};
+pub use current_user_file::{capture_current_user_private_acl, verify_current_user_private_file, current_process_user_sid};
+
+#[path = "windows_stopped_process.rs"]
+mod stopped_process;
+pub use stopped_process::verify_windows_stopped_process;
 
 #[path = "fresh_native_sqlite.rs"]
 mod fresh_native_sqlite;

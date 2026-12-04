@@ -3,7 +3,7 @@
 param(
     [Parameter(Mandatory, Position = 0)]
     [ValidateSet('install', 'start', 'resume', 'status', 'stop', 'upgrade', 'rollback', 'uninstall', 'webdav-enable', 'webdav-disable',
-        'restore', 'restore-resume')][string]$Action,
+        'restore', 'restore-resume', 'webdav-export-context', 'webdav-export-apply')][string]$Action,
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'SyncExtend\install'),
     [string]$Package = (Join-Path $PSScriptRoot 'package.json'),
     [string]$Deployment = (Join-Path $env:LOCALAPPDATA 'SyncExtend\client\deployment.json'),
@@ -11,6 +11,8 @@ param(
     [ValidateNotNullOrEmpty()][string]$WebdavSubtree,
     [ValidatePattern('\A[0-9a-f]{32}\z')][string]$OwnerGeneration,
     [string]$RestoreRequestHex,
+    [string]$ExportName,
+    [string]$ExportRequest,
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$RestorePreviewDigest,
     [long]$RestorePreviewAtMs,
     [string]$RestoreBudgets,
@@ -459,6 +461,33 @@ function Set-InstalledGateway($Record, [bool]$Enable, [int]$Port) {
         }
         throw "The WebDAV setting was not applied. The previous local deployment was restarted. $failure"
     }
+}
+
+function Invoke-InstalledExport($Record, [bool]$Apply) {
+    if (!$Record -or $Record.state -cne 'stopped' -or !$Record.process_exit_verified -or $Record.exit_code -ne 0 -or
+        !$Record.owner_generation -or ($OwnerGeneration -and $OwnerGeneration -cne $Record.owner_generation) -or
+        ![string]::Equals((Resolve-SyncExtendPath $Deployment -File), $Record.deployment, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Stop this managed profile successfully before editing its existing exports.'
+    }
+    $image = Confirm-PackageImage (Get-PackageImage $Record.selected -Installed) $Record.selected
+    $arguments = @('windows-webdav-export', '--install-root', $root, '--deployment', $Record.deployment,
+        '--owner-generation', $Record.owner_generation)
+    if ($Apply) {
+        # Keep the outer launcher command line bounded too. The native command
+        # independently opens this existing sole-user file under the held root.
+        if (!$ExportRequest) { throw 'A bounded private export request file is required.' }
+        $requestPath = Resolve-SyncExtendPath $ExportRequest -File
+        if ((Get-Item -LiteralPath $requestPath).Length -lt 1 -or (Get-Item -LiteralPath $requestPath).Length -gt 32768) {
+            throw 'The private export request exceeds its bound.'
+        }
+        $arguments += @('--request', $requestPath)
+    } else {
+        $arguments += '--context'
+        if ($ExportName) { $arguments += @('--export-name', $ExportName) }
+    }
+    # Native operation.lock plus original handles are authoritative. The caller
+    # owns its request file and removes it only after this actual helper ends.
+    Invoke-SyncExtendJson $image $arguments -TimeoutMs 90000
 }
 
 function Save-PendingRestore($Pending) {
@@ -1014,7 +1043,29 @@ function Invoke-ManagedRestore($Record, $Pending, [bool]$Resume) {
 }
 
 $lockPath = Resolve-SyncExtendPath (Join-Path $root 'operation.lock')
-$lock = [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None')
+$exportAction = $Action -cin @('webdav-export-context', 'webdav-export-apply')
+# An edited gateway has a new current digest; the stopped state intentionally
+# keeps the last running digest. Obtain one native stopped context before taking
+# the lifecycle lock, then bind every byte again under that lock before start.
+$resumeExportBinding = $null
+if ($Action -ceq 'resume' -and (Test-Path -LiteralPath $statePath)) {
+    $stopped = Read-SyncExtendJson $statePath
+    if ($stopped.state -ceq 'stopped' -and $stopped.gateway -and
+        (Get-FileHash -LiteralPath $stopped.gateway -Algorithm SHA256).Hash -cne $stopped.gateway_sha256) {
+        $resumeExportBinding = @{}
+        foreach ($path in @($markerPath, $statePath, $stopped.deployment, $stopped.management, $stopped.gateway)) {
+            $resumeExportBinding[$path] = (Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash
+        }
+        $proof = Invoke-InstalledExport $stopped $false
+        if (!$proof.owner_stopped -or !$proof.original_resources_closed -or
+            ![string]::Equals($proof.current_gateway_sha256, $resumeExportBinding[$stopped.gateway], [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The edited gateway did not produce a verified stopped context.'
+        }
+    }
+}
+# Export commands take the exact same lock in native code. Keeping a second
+# conflicting parent-process HANDLE would prevent the command from running.
+$lock = if (!$exportAction) { [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
 try {
     $record = if (Test-Path -LiteralPath $statePath) { Read-SyncExtendJson $statePath }
     if ($record -and ($record.format_version -ne 1 -or $record.owner_sid -cne $sid.Value)) { throw 'Install state ownership differs.' }
@@ -1023,6 +1074,8 @@ try {
         throw "Restoration transaction $($pending.transaction_id) is pending. Continue it before starting, switching, uninstalling or changing the gateway."
     }
     switch ($Action) {
+        'webdav-export-context' { Invoke-InstalledExport $record $false }
+        'webdav-export-apply' { Invoke-InstalledExport $record $true }
         'restore' { Invoke-ManagedRestore $record $pending $false }
         'restore-resume' { Invoke-ManagedRestore $record $pending $true }
         'install' { Install-Package $Package }
@@ -1044,7 +1097,17 @@ try {
             $process = if ($record.process) { Get-OwnedProcess $record.process }
             if ($process) { $process.Dispose(); throw 'The recorded deployment process is still active.' }
             $null = Resolve-SyncExtendPath $record.management -File
-            Confirm-Configuration $record
+            if ($resumeExportBinding) {
+                foreach ($path in $resumeExportBinding.Keys) {
+                    if ((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash -cne $resumeExportBinding[$path]) {
+                        throw 'The stopped install or edited gateway changed before explicit start. Refresh its context.'
+                    }
+                }
+                $null = Confirm-Configuration @{
+                    deployment = $record.deployment; deployment_sha256 = $record.deployment_sha256
+                    management = $record.management; management_sha256 = $record.management_sha256
+                }
+            } else { $null = Confirm-Configuration $record }
             # Retain the selected installed image and previous version. Resuming
             # from an older launcher must not silently install or roll back it.
             Start-Installed $record.selected $record.deployment $record.previous
@@ -1134,4 +1197,4 @@ try {
             [pscustomobject]@{ uninstalled = $true; profile = $record.deployment; retained_versions = $versions }
         }
     }
-} finally { $lock.Dispose() }
+} finally { if ($lock) { $lock.Dispose() } }
