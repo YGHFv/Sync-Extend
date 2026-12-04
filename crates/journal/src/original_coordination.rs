@@ -24,7 +24,7 @@ impl Journal {
             fn drop(&mut self) {
                 if let Some(guard) = self.original.take() {
                     self.terminal
-                        .record(guard.end_rejected_original_observation());
+                        .record(guard.close_original_resources());
                 }
             }
         }

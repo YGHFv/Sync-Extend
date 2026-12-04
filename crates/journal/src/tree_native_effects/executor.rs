@@ -97,9 +97,14 @@ pub struct TreeNativeFinalized {
 pub struct TreeNativeCleanupReceipt {
     pub(crate) transaction: EntryId,
     pub(crate) snapshot_id: sync_extend_core_model::SnapshotId,
+    pub(crate) closed: sync_extend_platform_fs::ClosedWindowsOriginalResources,
 }
 
 impl TreeNativeCleanupReceipt {
+    /// Original handles explicitly closed by this invocation's final handoff and cleanup.
+    pub fn closed_resources(&self) -> &sync_extend_platform_fs::ClosedWindowsOriginalResources {
+        &self.closed
+    }
     pub fn transaction_id(&self) -> &EntryId {
         &self.transaction
     }
@@ -299,11 +304,24 @@ impl Journal {
         let id = finalized.held.held.transaction.clone();
         let expected = finalized.snapshot_id.clone();
         finalized.held.held.verify()?;
-        drop(finalized);
-        let receipt = self.resume_tree_native_cleanup(&space, &id, max)?;
+        let execution = finalized.held.held;
+        if execution.resumed_creator.is_some() {
+            return Err(invalid("tree finalized scope still owns a staged creator"));
+        }
+        let mut close = sync_extend_platform_fs::WindowsOriginalCloseAttempt::new();
+        execution.marker.close_into_attempt(&mut close);
+        close.close_directory(execution.directory);
+        execution.scope.close_into_attempt(&mut close);
+        close.append_result(execution._coordination.close_original_resources());
+        let closed = close.finish().map_err(|failure| failure.retain_and_report())?;
+        let mut receipt = self.resume_tree_native_cleanup(&space, &id, max)?;
         if receipt.snapshot_id != expected {
             return Err(invalid("tree cleanup exact Final handoff differs"));
         }
+        let mut total = sync_extend_platform_fs::WindowsOriginalCloseAttempt::new();
+        total.append_result(Ok(closed));
+        total.append_result(Ok(receipt.closed));
+        receipt.closed = total.finish().map_err(|failure| failure.retain_and_report())?;
         Ok(receipt)
     }
 

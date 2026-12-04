@@ -2,6 +2,7 @@
 use super::owner::*;
 use super::*;
 use crate::Journal;
+use sync_extend_platform_fs::WindowsOriginalCloseAttempt;
 use rusqlite::{Transaction, TransactionBehavior};
 use std::{fs, path::PathBuf};
 use sync_extend_core_model::{
@@ -36,6 +37,16 @@ fn present(path: &std::path::Path) -> Result<bool> {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+// A disposition or read-to-mutation handoff must finish closing its actual
+// original before the caller tests absence or opens the successor handle.
+fn close_for_handoff(total: &mut WindowsOriginalCloseAttempt, close: impl FnOnce(&mut WindowsOriginalCloseAttempt)) -> Result<()> {
+    let mut attempt = WindowsOriginalCloseAttempt::new();
+    close(&mut attempt);
+    let closed = attempt.finish().map_err(|failure| failure.retain_and_report())?;
+    total.append_result(Ok(closed));
+    Ok(())
 }
 
 fn members(path: &std::path::Path, expected: &BTreeSet<PathBuf>) -> Result<()> {
@@ -292,7 +303,8 @@ impl Journal {
         if !self.connection.is_autocommit() {
             return Err(invalid("tree cleanup refuses caller transaction"));
         }
-        let _coordination = self.acquire_cas_coordination()?;
+        let coordination = self.acquire_cas_coordination()?;
+        let mut closed_resources = WindowsOriginalCloseAttempt::new();
         let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
         let (mut preparation, progress) = self.tree_owner_state(space, id, max)?;
         let committed: bool = self.connection.query_row(
@@ -317,6 +329,7 @@ impl Journal {
             return Ok(TreeNativeCleanupReceipt {
                 transaction: id.clone(),
                 snapshot_id,
+                closed: coordination.close_original_resources().map_err(|failure| failure.retain_and_report())?,
             });
         }
         let mut scope = scope(self, &preparation, &final_plan, max)?;
@@ -455,7 +468,8 @@ impl Journal {
                 scope.verify()?;
                 members(&owner_path, &expected)?;
                 scope.files[file_index].held.delete_readonly_on_close()?;
-                drop(scope.files.remove(file_index));
+                let held = scope.files.remove(file_index).held;
+                close_for_handoff(&mut closed_resources, |attempt| held.close_into_attempt(attempt))?;
             }
             absent(&path)?;
             expected.remove(&path);
@@ -529,7 +543,7 @@ impl Journal {
                 scope.verify()?;
                 members(&owner_path, &expected)?;
                 held.delete_on_close()?;
-                drop(held);
+                close_for_handoff(&mut closed_resources, |attempt| held.close_into_attempt(attempt))?;
             }
             absent(&marker_path)?;
             expected.remove(&marker_path);
@@ -584,11 +598,11 @@ impl Journal {
             cleanup_records.push(intended);
         }
         checkpoint("after_tree_directory_disposition_intended");
-        if directory.is_some() {
+        if let Some(guard) = directory.take() {
             self.tree_owner_state(space, id, max)?;
             scope.verify()?;
             members(&owner_path, &BTreeSet::new())?;
-            drop(directory.take());
+            close_for_handoff(&mut closed_resources, |attempt| attempt.close_directory(guard))?;
             let held = LockedDirectoryMutation::open(&owner_path)?;
             if native(held.key()?) != final_plan.rows().intent.owner_directory
                 || !held.matches_path(&owner_path)?
@@ -597,7 +611,7 @@ impl Journal {
             }
             members(&owner_path, &BTreeSet::new())?;
             held.delete_empty_on_close()?;
-            drop(held);
+            close_for_handoff(&mut closed_resources, |attempt| held.close_into_attempt(attempt))?;
         }
         absent(&owner_path)?;
         checkpoint("after_tree_directory_absent");
@@ -629,9 +643,12 @@ impl Journal {
         )?;
         checkpoint("after_tree_owner_cleanup_complete");
         self.observe_after_current(space, &snapshot_id)?;
+        scope.close_into_attempt(&mut closed_resources);
+        closed_resources.append_result(coordination.close_original_resources());
         Ok(TreeNativeCleanupReceipt {
             transaction: id.clone(),
             snapshot_id,
+            closed: closed_resources.finish().map_err(|failure| failure.retain_and_report())?,
         })
     }
 }

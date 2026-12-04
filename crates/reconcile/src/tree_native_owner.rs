@@ -251,6 +251,7 @@ impl LocalSpace {
                 transaction_id: transaction.clone(),
                 snapshot_id: receipt.snapshot_id().clone(),
                 owner_cleanup_complete: receipt.owner_cleanup_complete(),
+                final_scope_handles_closed: receipt.closed_resources().actual_closed_handles() != 0,
                 tree_atomic: false,
             });
         }
@@ -327,6 +328,7 @@ impl LocalSpace {
             transaction_id: receipt.transaction_id().clone(),
             snapshot_id: receipt.snapshot_id().clone(),
             owner_cleanup_complete: receipt.owner_cleanup_complete(),
+            final_scope_handles_closed: receipt.closed_resources().actual_closed_handles() != 0,
             tree_atomic: false,
         })
     }
@@ -337,5 +339,7 @@ pub struct TreeNativeRestoreResult {
     pub transaction_id: EntryId,
     pub snapshot_id: sync_extend_core_model::SnapshotId,
     pub owner_cleanup_complete: bool,
+    /// This invocation explicitly closed its final handoff and cleanup handles.
+    pub final_scope_handles_closed: bool,
     pub tree_atomic: bool,
 }

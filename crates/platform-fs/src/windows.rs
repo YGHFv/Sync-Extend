@@ -592,6 +592,10 @@ impl GuardedReadFile {
 }
 
 impl LockedFile {
+    pub fn close_into_attempt(self, attempt: &mut crate::WindowsOriginalCloseAttempt) {
+        attempt.close_file(self.file);
+    }
+
     pub fn open(path: &Path) -> io::Result<Self> {
         Self::open_with_access(path, GENERIC_READ | DELETE)
     }

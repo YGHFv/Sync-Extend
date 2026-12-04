@@ -48,6 +48,17 @@ pub(super) struct Scope {
     pub(super) max: usize,
 }
 
+impl Scope {
+    pub(super) fn close_into_attempt(self, attempt: &mut sync_extend_platform_fs::WindowsOriginalCloseAttempt) {
+        for file in self.files {
+            file.held.close_into_attempt(attempt);
+        }
+        for dir in self.directories.into_iter().rev() {
+            attempt.close_directory(dir.held);
+        }
+    }
+}
+
 pub struct TreeNativeOwnerCreation {
     transaction: EntryId,
     space: SpaceId,

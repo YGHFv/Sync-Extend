@@ -48,10 +48,9 @@ pub struct CasAccessGuard {
 }
 
 impl CasAccessGuard {
-    /// A rejected observation returns no lock capability. End the actual
-    /// borrowed descriptors explicitly; an OS close refusal retains them.
+    /// End the actual coordination resources without reopening their slots.
     #[cfg(windows)]
-    pub(crate) fn end_rejected_original_observation(
+    pub(crate) fn close_original_resources(
         self,
     ) -> std::result::Result<
         sync_extend_platform_fs::ClosedWindowsOriginalResources,
