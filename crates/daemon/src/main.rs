@@ -390,6 +390,13 @@ enum Command {
         #[arg(long)]
         plan: PathBuf,
     },
+    /// Record a durable caller reference before bounded exact content observation.
+    StorageSnapshotCoverageRecord {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+    },
     /// Verify a stopped Storage archive offline before preparing any destination.
     #[cfg(target_os = "linux")]
     StorageArchiveInspect {
@@ -2148,7 +2155,10 @@ async fn execute(
             print(&sync_extend_reconcile::StorageNode::open(config)?.status()?)?;
         }
         Command::StorageSnapshotCoverage { config, plan } => {
-            storage_coverage::run(&config, &plan)?;
+            storage_coverage::run(&config, &plan, false)?;
+        }
+        Command::StorageSnapshotCoverageRecord { config, plan } => {
+            storage_coverage::run(&config, &plan, true)?;
         }
         Command::StorageSnapshotHandoff {
             config,

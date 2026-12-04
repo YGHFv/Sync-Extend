@@ -28,6 +28,7 @@ fn insert_statement(table: &str) -> Result<&'static str> {
         "traffic" => Ok("INSERT INTO traffic VALUES(?1,?2,?3,?4,?5)"),
         "pages" => Ok("INSERT INTO pages VALUES(?1,?2,?3,?4)"),
         "snapshots" => Ok("INSERT INTO snapshots VALUES(?1,?2,?3,?4)"),
+        "coverage_reference" => Ok("INSERT INTO coverage_reference VALUES(?1,?2,?3,?4)"),
         _ => Err(JournalError::Invariant(
             "unknown Storage traffic restore family",
         )),
@@ -78,6 +79,8 @@ impl StorageTrafficLedger {
         )?;
         bounds.configure_planning_connection(&mut source)?;
         let expected_schema = schema(&source)?;
+        let source_version=reference::schema_version(&source)?;
+        let target_version=reference::schema_version(&self.connection)?;
         let expected_rows = capture::values(&source, config.max_metadata_entries)?;
 
         let owner_rows = expected_rows
@@ -96,7 +99,7 @@ impl StorageTrafficLedger {
             .ok_or(JournalError::Invariant("fresh Storage traffic owner absent"))?;
         if current_owner != owner_rows
             || current_rows.iter().any(|(table, rows)| table != "owner" && !rows.is_empty())
-            || schema(&self.connection)? != expected_schema
+            || target_version!=1
         {
             return Err(JournalError::Invariant(
                 "Storage traffic restore target is not a fresh matching ledger",
@@ -106,6 +109,7 @@ impl StorageTrafficLedger {
         let (traffic_gate, page_gate) = (&self.gate, &self.page_gate);
         let transaction = self.connection.unchecked_transaction()?;
         let result = (|| -> Result<()> {
+            if source_version==2 {transaction.execute_batch(journal_sql!("storage-coverage-reference.sql"))?;}
             for (table, rows) in &expected_rows {
                 if table == "owner" {
                     continue;
@@ -142,6 +146,9 @@ impl StorageTrafficLedger {
                                 JournalError::Invariant("Storage page restore permit poisoned")
                             })? = Some((id.clone(), hash.clone(), *at));
                         }
+                        ("coverage_reference",[V::Integer(1),V::Text(space),V::Text(device),V::Integer(value)]) => {
+                            reference::arm(&self.reference_gate,space,device,*value)?;
+                        }
                         _ => {
                             return Err(JournalError::Invariant(
                                 "Storage traffic restore exact row columns",
@@ -154,6 +161,7 @@ impl StorageTrafficLedger {
                             "Storage traffic restore exact insert count",
                         ));
                     }
+                    reference::consumed(&self.reference_gate)?;
                     if traffic_gate.lock().map_err(|_| {
                         JournalError::Invariant("Storage traffic restore permit poisoned")
                     })?.is_some()
@@ -176,6 +184,7 @@ impl StorageTrafficLedger {
         if let Ok(mut permit) = page_gate.lock() {
             *permit = None;
         }
+        if let Ok(mut permit)=self.reference_gate.lock(){*permit=None;}
         result?;
         transaction.commit()?;
 

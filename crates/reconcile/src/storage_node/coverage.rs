@@ -191,6 +191,26 @@ enum Bytes {
 }
 
 impl StorageNode {
+    /// Explicit durable caller-reference admission, independent of content success.
+    pub fn record_snapshot_coverage_reference(
+        &mut self,
+        request: &StorageCoverageRequest,
+        started: Instant,
+    ) -> Result<sync_extend_journal::StorageCoverageReferenceRecord> {
+        request.validate()?;
+        self.verify_storage()?;
+        let deadline = started
+            .checked_add(Duration::from_millis(request.deadline_ms))
+            .ok_or(ReconcileError::Invariant(
+                "storage coverage record deadline overflow",
+            ))?;
+        Ok(self.traffic.record_coverage_reference(
+            &self.config,
+            &self.device,
+            request.reference_time_ms,
+            deadline,
+        ))
+    }
     /// Observes existing exact reports and protected content. It never receives,
     /// repairs owners, records freshness, or issues a new storage receipt.
     pub fn snapshot_coverage_observation(

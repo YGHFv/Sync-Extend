@@ -58,8 +58,11 @@ impl VerifiedStorageTrafficImage {
             }
             projected.pragma_update(None,"max_page_count",crate::sql_integer(maximum as u64/page_size as u64)?)?;
             let (traffic_gate,page_gate)=issuance::install(&projected)?;
+            let reference_gate=reference::install(&projected)?;
+            let source_version=reference::schema_version(&original)?;
             let tx=projected.unchecked_transaction()?;
             tx.execute_batch(journal_sql!("storage-traffic-schema.sql"))?;
+            if source_version==2 {tx.execute_batch(journal_sql!("storage-coverage-reference.sql"))?;}
             tx.execute("INSERT INTO owner VALUES(?1,?2,?3,?4,?5)",params![target.space_id.as_str(),
                 device.as_str(),target.fingerprint()?.as_str(),crate::sql_integer(target.max_traffic_bytes)?,
                 crate::sql_integer(target.expires_at_ms)?])?;
@@ -69,6 +72,7 @@ impl VerifiedStorageTrafficImage {
                     "traffic"=>"INSERT INTO traffic VALUES(?1,?2,?3,?4,?5)",
                     "pages"=>"INSERT INTO pages VALUES(?1,?2,?3,?4)",
                     "snapshots"=>"INSERT INTO snapshots VALUES(?1,?2,?3,?4)",
+                    "coverage_reference"=>"INSERT INTO coverage_reference VALUES(?1,?2,?3,?4)",
                     _=>return Err(JournalError::Invariant("unknown Storage target traffic table")),
                 };
                 for row in entries {
@@ -82,6 +86,9 @@ impl VerifiedStorageTrafficImage {
                             *page_gate.lock().map_err(|_|JournalError::Invariant("Storage target page permit poisoned"))?=
                                 Some((id.clone(),hash.clone(),*at));
                         }
+                        ("coverage_reference",[V::Integer(1),V::Text(space),V::Text(device),V::Integer(value)])=>{
+                            reference::arm(&reference_gate,space,device,*value)?;
+                        }
                         _=>return Err(JournalError::Invariant("Storage target traffic exact columns")),
                     }
                     let values=row.iter().map(parameter).collect::<Result<Vec<_>>>()?;
@@ -90,6 +97,7 @@ impl VerifiedStorageTrafficImage {
                         || page_gate.lock().map_err(|_|JournalError::Invariant("Storage target permit poisoned"))?.is_some(){
                         return Err(JournalError::Invariant("Storage target exact one-use insertion absent"));
                     }
+                    reference::consumed(&reference_gate)?;
                 }
             }
             tx.commit()?;

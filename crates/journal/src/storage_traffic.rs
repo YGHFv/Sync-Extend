@@ -5,6 +5,8 @@ mod issuance;
 mod project;
 mod restore;
 mod image;
+mod reference;
+pub use reference::StorageCoverageReferenceRecord;
 pub use image::VerifiedStorageTrafficImage;
 pub use capture::StorageTrafficCapture;
 #[cfg(target_os = "linux")]
@@ -32,6 +34,7 @@ pub struct StorageTrafficLedger {
     connection: LedgerConnection,
     gate: Arc<Mutex<Option<TrafficPermit>>>,
     page_gate: Arc<Mutex<Option<(String, String, u64)>>>,
+    reference_gate: reference::ReferenceGate,
     path: PathBuf,
     file: File,
     max_file_bytes: u64,
@@ -367,6 +370,7 @@ impl StorageTrafficLedger {
         let connection = &mut native.as_mut().expect("same acquired traffic originals").connection;
         let query_budget = guard::configure_limits(&mut *connection, config, read_only)?;
         let (gate, page_gate) = issuance::install(connection)?;
+        let reference_gate = reference::install(connection)?;
         if create {
             let tx = connection.unchecked_transaction()?;
             tx.execute_batch(journal_sql!("storage-traffic-schema.sql"))?;
@@ -388,6 +392,7 @@ impl StorageTrafficLedger {
             connection: native.connection,
             gate,
             page_gate,
+            reference_gate,
             path: path.to_path_buf(),
             file: native.file,
             max_file_bytes,

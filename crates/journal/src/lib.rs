@@ -331,7 +331,7 @@ pub use storage_retirement::payload::StorageRetirementPayloadReport;
 pub use storage_retirement::terminal::StorageRetirementTerminalReport;
 pub use storage_retirement::StorageRetirementAdmission;
 mod storage_traffic;
-pub use storage_traffic::{StorageTrafficLedger, VerifiedStorageTrafficImage};
+pub use storage_traffic::{StorageTrafficLedger, VerifiedStorageTrafficImage, StorageCoverageReferenceRecord};
 #[cfg(target_os = "linux")]
 pub use storage_traffic::{StorageTrafficLedgerCloseFailure, StorageTrafficLedgerClosed};
 mod storage_pull_attempt_budget;

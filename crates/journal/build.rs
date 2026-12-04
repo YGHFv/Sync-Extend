@@ -82,6 +82,7 @@ const SQL_INPUTS: &[&str] = &[
     "schema.sql",
     "storage-pull-attempt-budget-schema.sql",
     "storage-traffic-schema.sql",
+    "storage-coverage-reference.sql",
 ];
 fn main() {
     let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("manifest directory"));

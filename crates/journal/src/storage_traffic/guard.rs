@@ -20,7 +20,6 @@ pub(super) const FILE_NAME: &str = "storage-traffic.sqlite";
 const MAX_SQL_BYTES: i32 = 65_536;
 const MAX_VALUE_BYTES: i32 = 8 * 1024 * 1024 + 128 * 1024 + 4096;
 const QUERY_TIME: Duration = Duration::from_secs(10);
-type SchemaRow = (String, String, String, Option<String>);
 pub(super) type QueryBudget = Arc<Mutex<(Instant, u64)>>;
 
 pub(super) struct NativeTrafficFiles {
@@ -389,32 +388,7 @@ pub(super) fn validate_read_policy(
     device: &DeviceId,
     check: &dyn Fn() -> Result<()>,
 ) -> Result<usize> {
-    fn schema(connection: &Connection, maximum: usize) -> Result<Vec<SchemaRow>> {
-        let mut query = connection.prepare(
-            "SELECT
-                 CASE WHEN length(CAST(type AS BLOB))<=64 THEN type ELSE '' END,
-                 CASE WHEN length(CAST(name AS BLOB))<=256 THEN name ELSE '' END,
-                 CASE WHEN length(CAST(tbl_name AS BLOB))<=256 THEN tbl_name ELSE '' END,
-                 CASE WHEN length(CAST(sql AS BLOB))<=65536 THEN sql ELSE NULL END
-                 FROM sqlite_schema ORDER BY type,name LIMIT ?1",
-        )?;
-        let rows = query.query_map([crate::sql_integer(maximum as u64)?], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    }
-    let expected = Connection::open_in_memory()?;
-    expected.execute_batch(journal_sql!("storage-traffic-schema.sql"))?;
-    let expected_schema = schema(&expected, 65)?;
-    if expected_schema.is_empty()
-        || expected_schema.len() > 64
-        || schema(connection, expected_schema.len() + 1)? != expected_schema
-        || connection.query_row("PRAGMA user_version", [], |row| row.get::<_, u32>(0))? != 1
-    {
-        return Err(JournalError::Invariant(
-            "storage traffic exact schema changed",
-        ));
-    }
+    super::reference::read(connection,config.space_id.as_str(),device.as_str())?;
     let mut query = connection.prepare(
         "SELECT
              CASE WHEN length(CAST(space AS BLOB))<=64 THEN space ELSE '' END,

@@ -44,6 +44,15 @@ pub(super) fn values(connection:&Connection,maximum:usize)->Result<Vec<(String,V
         }
         output.push((table.into(),entries));
     }
+    if super::reference::schema_version(connection)?==2 {
+        inspection_deadline::check()?;
+        let mut query=connection.prepare("SELECT singleton,space,device,reference_ms FROM coverage_reference LIMIT 2")?;
+        let rows=query.query_map([],|r|Ok(vec![V::Integer(super::sql_nonnegative(r.get::<_,i64>(0)?,0)?),
+            V::Text(r.get(1)?),V::Text(r.get(2)?),V::Integer(super::sql_nonnegative(r.get::<_,i64>(3)?,3)?)]))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.len()!=1 {return Err(JournalError::Invariant("storage reference capture singleton"));}
+        output.push(("coverage_reference".into(),rows));
+    }
     Ok(output)
 }
 impl StorageTrafficLedger {
