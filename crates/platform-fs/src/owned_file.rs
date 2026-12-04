@@ -878,6 +878,32 @@ pub struct FreshExclusiveSqliteFile {
     pub(in super::super) acquired: ReacquiredNodeFile,
 }
 impl FreshExclusiveSqliteFile {
+    /// Restore only the verified session marker and two standalone SQLite change counters.
+    pub fn restore_checkpointed_session_marker(&self,path:&Path,key:&str,source:&[u8],current:&[u8],prior:&[u8],session:&str,previous:&str,after_counter:impl FnOnce())->io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        if path.file_name().and_then(|s|s.to_str())!=Some("journal.sqlite") || !self.matches_path(path)? || self.key()?.to_string()!=key || source.len()!=prior.len() || source.len()!=current.len() || source.len()<512 || source.len()>64*1024*1024 || session.len()!=32 || previous.len()!=32 || source.get(..16)!=Some(b"SQLite format 3\0") || source[18..20]!=[1,1] || source[24..28]!=source[92..96] || prior[24..28]!=prior[92..96] || self.exact_bytes(source.len() as u64)?!=current {return Err(super::invalid("original session marker restore scope differs"));}
+        let cut=current.iter().zip(prior).position(|(a,b)|a!=b).unwrap_or(current.len());
+        if current[cut..]!=source[cut..]{return Err(super::invalid("unfinished marker restore is not an exact original prefix"));}
+        let counter = |b:&[u8]| u32::from_be_bytes(b[24..28].try_into().unwrap());
+        let mut positions=source.windows(32).enumerate().filter(|(_,b)|*b==session.as_bytes()).map(|(offset,_)|offset);
+        let pos=positions.next().filter(|p|*p>=100).ok_or_else(||super::invalid("original session marker absent"))?;
+        let ranges=[24..28,92..96,pos..pos+32];
+        if positions.next().is_some() || &prior[ranges[2].clone()]!=previous.as_bytes() || counter(source)!=counter(prior).wrapping_add(2) || [0..24,28..92,96..pos,pos+32..source.len()].into_iter().any(|r|source[r.clone()]!=prior[r]) {return Err(super::invalid("session marker restore differs outside fixed fields"));}
+        let mut notify=Some(after_counter);
+        for r in ranges {
+            if current[r.clone()]==prior[r.clone()] {continue;}
+            let mut off=r.start;
+            while off<r.end {
+                let count=self.acquired.file.seek_write(&prior[off..r.end],off as u64)?;
+                if count==0 {return Err(io::ErrorKind::WriteZero.into());}
+                off+=count;
+            }
+            if r.start==24 {if let Some(callback)=notify.take(){callback();}}
+        }
+        self.acquired.file.sync_all()?;
+        if self.exact_bytes(prior.len() as u64)?!=prior {return Err(super::invalid("session marker restore readback differs"));}
+        Ok(())
+    }
     pub fn restore_held_shm_index(
         &self,
         path: &Path,

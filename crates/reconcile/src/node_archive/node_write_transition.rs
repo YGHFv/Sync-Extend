@@ -1868,7 +1868,7 @@ impl super::VerifiedNodeStateArchive {
             || main.file.parent_key()?.to_string() != scope.original_main_parent
             || Some(wal.file.key()?.to_string()) != closed.wal
             || Some(rollback.file.key()?.to_string()) != closed.rollback
-            || wal.bytes != 0
+            || (wal.bytes != 0 && !fresh_evidence.and_then(|e| e.history_admission.as_ref()).and_then(|a|a.checkpoint.as_ref()).is_some_and(|p|p.needs_checkpoint && p.observed[1]==wal.digest))
             || (rollback.bytes != 0
                 && rollback.file.exact_bytes(rollback.bytes)?.get(..8) != Some(&[0; 8]))
             || files
@@ -1894,7 +1894,13 @@ impl super::VerifiedNodeStateArchive {
                 return Err(ReconcileError::Invariant("WAL2 exact SHM key bytes"));
             }
         }
-        let bytes = main.file.exact_bytes(scope.max_main_bytes)?;
+        let checkpoint = fresh_evidence.and_then(|e|e.history_admission.as_ref()).and_then(|a|a.checkpoint.as_ref());
+        let bytes = if let Some(proof)=checkpoint {
+            for (name,digest) in ["journal.sqlite","journal.sqlite-wal","journal.sqlite-journal","journal.sqlite-shm"].into_iter().zip(&proof.observed) {
+                if !files.iter().any(|f| f.path==data.join(name) && &f.digest==digest) {return Err(ReconcileError::Invariant("GC checkpoint native admission changed"));}
+            }
+            proof.parent_image.clone()
+        } else {main.file.exact_bytes(scope.max_main_bytes)?};
         let image = sync_extend_journal::JournalBackupImage::from_current_node_image(
             bytes.clone(),
             ContentId::hash(&bytes).as_str(),
@@ -6279,6 +6285,7 @@ impl super::VerifiedNodeStateArchive {
 
 // This new admission is never deserialized from caller input or a classification.
 struct RecoveredHistoryAdmission {
+    checkpoint: Option<gc_session_commit::retry::CheckpointRetry>,
     gc_tmp: Vec<HistoryCurrentObject>,
     mutable_gc_slot: Option<PathBuf>,
     exclusive_cas: bool,
@@ -6286,6 +6293,12 @@ struct RecoveredHistoryAdmission {
     final_rows: ContentId,
     final_root: sync_extend_core_model::SnapshotId,
     mutation_requested: bool,
+}
+
+enum RecoveredHistoryOpen {
+    Writer(FreshRecoveredNodeWalV2Session),
+    Inspected,
+    NeedsCheckpoint(u32),
 }
 fn manifest_root_from_recovered_image(
     image: &sync_extend_journal::JournalBackupImage,
@@ -6980,6 +6993,7 @@ impl super::VerifiedNodeStateArchive {
             main: record.main.clone(),
             wal_shm: Some((record.native_keys[3].clone(), record.shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
+                checkpoint: None,
                 exclusive_cas: false,
                 gc_tmp: Vec::new(),
                 mutable_gc_slot: None,
@@ -9222,11 +9236,19 @@ impl super::VerifiedNodeStateArchive {
         operation_preflight: Option<RecoveredHistoryOperation<'_>>,
         separated_configs: Option<&crate::SeparatedDeploymentNodeConfigs>,
     ) -> Result<FreshRecoveredNodeWalV2Session> {
-        self.open_or_inspect_history_chain8(worktree,data,original_frames,restore_ledger,chain_frames,bounds,ledger_bounds,mutation_requested,operation_preflight,separated_configs,None)?.ok_or(ReconcileError::Invariant("history writer missing"))
+        let open=||self.open_or_inspect_history_chain8(worktree,data,original_frames,restore_ledger,chain_frames,bounds,ledger_bounds,mutation_requested,operation_preflight,separated_configs,None);
+        match (open()?,operation_preflight) {
+            (RecoveredHistoryOpen::Writer(session),_)=>Ok(session),
+            (RecoveredHistoryOpen::NeedsCheckpoint(generation),Some(RecoveredHistoryOperation::GcCustody{phase,execution,content,max_object_bytes}))=>{
+                self.run_gc_session_commit(worktree,data,original_frames,chain_frames,generation,bounds,ledger_bounds,phase,execution,content,max_object_bytes,true,true)?;
+                match open()? {RecoveredHistoryOpen::Writer(session)=>Ok(session), _=>Err(ReconcileError::Invariant("GC native checkpoint was not closed"))}
+            }
+            _=>Err(ReconcileError::Invariant("history writer missing")),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_or_inspect_history_chain8(&self,worktree:&std::path::Path,data:&std::path::Path,original_frames:&std::path::Path,restore_ledger:&std::path::Path,chain_frames:&std::path::Path,bounds:sync_extend_journal::NodeInspectionBounds, ledger_bounds:super::LedgerBounds,mutation_requested:bool,operation_preflight:Option<RecoveredHistoryOperation<'_>>,separated_configs:Option<&crate::SeparatedDeploymentNodeConfigs>,retry:Option<&live_retention::CustodyRetry<'_>>)->Result<Option<FreshRecoveredNodeWalV2Session>> {
+    fn open_or_inspect_history_chain8(&self,worktree:&std::path::Path,data:&std::path::Path,original_frames:&std::path::Path,restore_ledger:&std::path::Path,chain_frames:&std::path::Path,bounds:sync_extend_journal::NodeInspectionBounds, ledger_bounds:super::LedgerBounds,mutation_requested:bool,operation_preflight:Option<RecoveredHistoryOperation<'_>>,separated_configs:Option<&crate::SeparatedDeploymentNodeConfigs>,retry:Option<&live_retention::CustodyRetry<'_>>)->Result<RecoveredHistoryOpen> {
         let parent = original_frames
             .parent()
             .ok_or(ReconcileError::Invariant("history chain external parent"))?;
@@ -9562,6 +9584,9 @@ impl super::VerifiedNodeStateArchive {
                 "GC interrupted evidence original aggregate bound",
             ));
         }
+        let checkpoint = if let (Some(step),Some(RecoveredHistoryOperation::GcCustody{max_object_bytes,..}))=(&pending_move,operation_preflight.as_ref()) {
+            gc_session_commit::retry::inspect(self,held,&record,retained.get(head_name).ok_or(ReconcileError::Invariant("GC original head absent"))?,generations.len()+1,data,&scope,bounds,ledger_bounds,step,*max_object_bytes,&unknown)?
+        } else {None};
         let mut interrupted = if unknown.is_empty() {
             None
         } else {
@@ -9569,7 +9594,7 @@ impl super::VerifiedNodeStateArchive {
                 "history chain unresolved or foreign attempt",
             ))?;
             Some(gc_epoch_retry::InterruptedEpoch::claim(
-                self, held, &record, step, &unknown,
+                self, held, &record, step, &unknown, checkpoint.as_ref().map(|p|&p.session),
             )?)
         };
         let admission_shm = if let Some(attempt) = &interrupted {
@@ -9581,7 +9606,11 @@ impl super::VerifiedNodeStateArchive {
                 .reacquire_existing_node_read_file("journal.sqlite-shm")?;
             let observed = probe.exact_bytes(1024 * 1024)?;
             let current = ContentId::hash(&observed);
-            if probe.key()?.to_string() != record.native_keys[3] || !attempt.admits_shm(&observed) {
+            let matches = match &checkpoint {
+                Some(proof) => proof.observed[3]==current && proof.accepts_shm(&observed,&attempt.prior_bytes),
+                None => attempt.admits_shm(&observed),
+            };
+            if probe.key()?.to_string() != record.native_keys[3] || !matches {
                 return Err(ReconcileError::Invariant(
                     "GC interrupted SHM original differs",
                 ));
@@ -9645,6 +9674,7 @@ impl super::VerifiedNodeStateArchive {
             main: record.main.clone(),
             wal_shm: Some((record.native_keys[3].clone(), admission_shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
+                checkpoint,
                 exclusive_cas: retry.is_some_and(|r|r.publication.is_some()) || matches!(operation_preflight, Some(RecoveredHistoryOperation::AdmitGcExecution { .. } | RecoveredHistoryOperation::GcCustody { .. })),
                 gc_tmp,
                 mutable_gc_slot: match &operation_preflight {
@@ -9715,14 +9745,15 @@ impl super::VerifiedNodeStateArchive {
             if other(&record.current_objects)?!=other(&current_objects)? {return Err(ReconcileError::Invariant("GC retry changed unrelated inventory"));}
         }
         read.metadata_observations = record.current_objects.clone();
-        let main = read
+        let checkpoint=admission.history_admission.as_ref().and_then(|a|a.checkpoint.as_ref());
+        let main = if let Some(proof)=checkpoint {proof.parent_image.clone()} else {read
             .read
             .files
             .iter()
             .find(|f| f.path == data.join("journal.sqlite"))
             .ok_or(ReconcileError::Invariant("history held current main"))?
             .file
-            .exact_bytes(scope.max_main_bytes)?;
+            .exact_bytes(scope.max_main_bytes)?};
         let image = sync_extend_journal::JournalBackupImage::from_current_node_image(
             main.clone(),
             record.main.as_str(),
@@ -9751,6 +9782,7 @@ impl super::VerifiedNodeStateArchive {
                 bounds,
             )?;
         }
+        if checkpoint.is_some_and(|p|p.needs_checkpoint) {return Ok(RecoveredHistoryOpen::NeedsCheckpoint((generations.len()+1) as u32));}
         if let Some(retry)=retry {
             live_retention::verify_closed_custody_retry(&generations,&retained,retry)?;
             if let Some(proof)=retry.publication {
@@ -9767,7 +9799,7 @@ impl super::VerifiedNodeStateArchive {
                 held.complete_original_history_chain(head_name,&head_object.key,&current,&proof.complete)?;
                 sync_extend_cas::sync_directory(parent)?;
             }
-            return Ok(None);
+            return Ok(RecoveredHistoryOpen::Inspected);
         }
         let total = scope
             .max_main_bytes
@@ -9850,6 +9882,9 @@ impl super::VerifiedNodeStateArchive {
             }
         }
         if let Some(attempt) = &mut interrupted {
+            if let Some(proof)=checkpoint {
+                proof.restore_parent_main(self,held,parent,ledger_bounds,&mut read,data,&record,scope.max_main_bytes)?;
+            }
             let path = data.join("journal.sqlite-shm");
             let entry = read
                 .read
@@ -10077,7 +10112,7 @@ impl super::VerifiedNodeStateArchive {
         };
         result.record("intended", None)?;
         result.verify()?;
-        Ok(Some(result))
+        Ok(RecoveredHistoryOpen::Writer(result))
     }
 }
 

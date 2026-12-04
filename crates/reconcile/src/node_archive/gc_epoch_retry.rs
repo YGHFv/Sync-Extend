@@ -87,7 +87,11 @@ pub(super) fn verify_session_commit_intent(archive:&super::super::VerifiedNodeSt
     if witness.version!=2 || witness.parent!=parent.session || witness.archive!=parent.archive || witness.fresh!=*fresh || witness.keys!=parent.native_keys || witness.main!=parent.main || witness.prior_shm!=parent.shm || witness.step.phase!=phase || witness.step.execution.execution_id!=*execution || witness.step.execution.authorization.mark.content_id!=*content || witness.step.execution.authorization.mark.observation.length>max_bytes {return Err(invalid());}
     let (intent,tail)=witness.epoch_records.ok_or_else(invalid)?;
     for (index,name) in artifact_names(fresh).into_iter().enumerate(){
-        let file=dir.reacquire_existing_node_read_file(&name)?;
+        let file=match dir.reacquire_existing_node_read_file(&name){
+            Ok(file)=>file,
+            Err(error) if error.kind()==std::io::ErrorKind::NotFound=>dir.reacquire_existing_node_read_file(&format!("gc-interrupted-{fresh}-{index}"))?,
+            Err(error)=>return Err(error.into()),
+        };
         if file.key()?.to_string()!=witness.originals[index].0{return Err(invalid());}
         let bytes=file.exact_bytes(65536)?;
         match index{
@@ -262,6 +266,7 @@ impl InterruptedEpoch {
         parent: &HistoryChain8Record,
         step: &RecoveredGcCustody,
         unknown: &BTreeSet<String>,
+        committed_session: Option<&SpaceId>,
     ) -> Result<Self> {
         let fresh: SpaceId = unknown
             .iter()
@@ -325,6 +330,12 @@ impl InterruptedEpoch {
                     && observed
                         .strip_prefix(intent.as_slice())
                         .is_some_and(|rest| tail.starts_with(rest))
+            } else if i == 1 && committed_session == Some(&fresh) {
+                // The caller authenticated this exact owner and first WAL2 record.
+                let records = recovered_wal_v2_prefix(&observed)?;
+                let header = b"SYNC-RECOVERED-WAL2\n".len();
+                let length = u32::from_le_bytes(observed[header..header+4].try_into().unwrap()) as usize;
+                records.len() == 1 && observed.get(..header+4+length).is_some_and(|prefix| ContentId::hash(prefix)==witness.originals[i].1)
             } else {
                 ContentId::hash(&observed) == witness.originals[i].1
             };

@@ -5,6 +5,8 @@ use sync_extend_journal::{JournalBackupImage, NodeInspectionBounds, RecoveredGcC
 
 #[path = "gc_session_rewind.rs"]
 mod rewind;
+#[path = "gc_session_checkpoint_retry.rs"]
+pub(super) mod retry;
 
 fn invalid() -> ReconcileError {
     ReconcileError::Invariant("GC interrupted native session commit differs")

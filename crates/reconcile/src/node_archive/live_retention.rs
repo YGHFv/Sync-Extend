@@ -21,6 +21,7 @@ use sync_extend_journal::{
 };
 
 /// A requested operation is data for preeffect refusal, never an issuer.
+#[derive(Clone, Copy)]
 pub enum RecoveredHistoryOperation<'a> {
     Retain(&'a [ContentId]),
     Release(&'a RecoveredRetentionMapping),
