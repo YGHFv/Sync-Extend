@@ -1,3 +1,8 @@
+# Select storage-full.example.json or storage-staging.example.json as
+# /config/storage.json. Set your space, approved device IDs and public keys,
+# explicit expiry and budgets, then enable the policy. /config/forwarder.json
+# must contain the corresponding actual peer identity in that space.
+# Initialize each role in its own empty state volume before starting its service.
 services:
   sync:
     image: ${SYNCEXTEND_IMAGE:?Set an exact image digest}

@@ -1,0 +1,13 @@
+# Apply after initializing /state/storage with compose-storage.yaml. Stop the
+# service and transfer its complete cas directory to SYNCEXTEND_STORAGE_CAS.
+# Keep an empty mountpoint at $SYNCEXTEND_STATE/storage/cas. Both directories
+# must be private to container UID 65532. Use both files for subsequent runs:
+# docker compose -f compose-storage.yaml -f compose-storage-cas.yaml up -d
+services:
+  sync:
+    volumes:
+      - type: bind
+        source: ${SYNCEXTEND_STORAGE_CAS:?Set the existing private storage CAS directory}
+        target: /state/storage/cas
+        bind:
+          create_host_path: false

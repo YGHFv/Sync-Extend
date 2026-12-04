@@ -1,0 +1,15 @@
+{
+  "format_version": 1,
+  "enabled": false,
+  "space_id": "REPLACE_WITH_SPACE_ID",
+  "data_dir": "/state/storage",
+  "role": "staging",
+  "max_stored_bytes": 67108864,
+  "max_request_bytes": 4194304,
+  "max_metadata_entries": 4096,
+  "max_traffic_bytes": 134217728,
+  "expires_at_ms": 0,
+  "bind": "127.0.0.1:17844",
+  "approved_origins": {"REPLACE_WITH_ORIGIN_DEVICE_ID": "REPLACE_WITH_ORIGIN_PUBLIC_KEY_HEX"},
+  "approved_forwarders": {"REPLACE_WITH_FORWARDER_DEVICE_ID": "REPLACE_WITH_FORWARDER_PUBLIC_KEY_HEX"}
+}
