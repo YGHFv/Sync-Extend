@@ -7789,6 +7789,9 @@ impl FreshRecoveredNodeWalV2Session {
     /// independently intended history/file/CAS receipts in a separate envelope.
     /// This preserves the original WAL2 record/parser and grants no restart API.
     pub fn close_recovered_mutation_history_with_evidence(&mut self) -> Result<PathBuf> {
+        self.close_mutation_history_for_publication(None)
+    }
+    fn close_mutation_history_for_publication(&mut self, outer: Option<&OwnedFileCreation>) -> Result<PathBuf> {
         self.verify()?;
         let metadata = self.verified_metadata_close_evidence()?;
         let empty_chain_continuation = self.history_count == 0
@@ -7923,6 +7926,9 @@ impl FreshRecoveredNodeWalV2Session {
             .write_all(&(bytes.len() as u32).to_le_bytes())?;
         evidence.writer().write_all(&bytes)?;
         evidence.writer().sync_all()?;
+        if let (Some(outer),Some(step))=(outer,self.retained_metadata_receipts.first().and_then(live_retention::RecoveredMetadataReceiptProof::custody)) {
+            gc_publication::record_anchor(self,held,outer,&evidence,step)?;
+        }
         crate::fault::checkpoint("recovered_mutation_history_close_intended_before_native_close");
         self.poisoned = false;
         let result = (|| -> Result<PathBuf> {
@@ -8612,7 +8618,7 @@ impl FreshRecoveredNodeWalV2Session {
         crate::fault::checkpoint("history_chain8_intended_before_native_close");
         self.poisoned = false;
         let result = (|| -> Result<PathBuf> {
-            let closed_path = self.close_recovered_mutation_history_with_evidence()?;
+            let closed_path = self.close_mutation_history_for_publication(Some(&evidence))?;
             let close = self
                 .retained_history_evidence
                 .iter()
@@ -8658,8 +8664,7 @@ impl FreshRecoveredNodeWalV2Session {
                 ));
             }
             let suffix=super::completion_frames::terminal(&intended,&terminal)?;
-            if let Some(step)=self.retained_metadata_receipts.first().and_then(live_retention::RecoveredMetadataReceiptProof::custody){
-                gc_publication::record(self,held,&evidence,step,&intended,&suffix)?;
+            if self.retained_metadata_receipts.first().and_then(live_retention::RecoveredMetadataReceiptProof::custody).is_some(){
                 crate::fault::checkpoint("gc_chain_closed_before_publication");
                 evidence.writer().write_all(&suffix[..32])?;
                 crate::fault::checkpoint("gc_chain_publication_partial_terminal");
@@ -9507,6 +9512,7 @@ impl super::VerifiedNodeStateArchive {
                 || name.starts_with("gc-interrupted-")
                 || name.starts_with("gc-disposition-")
                 || name.starts_with("gc-publish-")
+                || name.starts_with("gc-close-anchor-")
             {
                 let metadata = std::fs::symlink_metadata(item.path())?;
                 let maximum = if name.ends_with(".shm") || (name.starts_with("gc-publish-") && name.ends_with(".frames")) {
@@ -9633,7 +9639,7 @@ impl super::VerifiedNodeStateArchive {
             main: record.main.clone(),
             wal_shm: Some((record.native_keys[3].clone(), admission_shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
-                exclusive_cas: matches!(operation_preflight, Some(RecoveredHistoryOperation::AdmitGcExecution { .. } | RecoveredHistoryOperation::GcCustody { .. })),
+                exclusive_cas: retry.is_some_and(|r|r.publication.is_some()) || matches!(operation_preflight, Some(RecoveredHistoryOperation::AdmitGcExecution { .. } | RecoveredHistoryOperation::GcCustody { .. })),
                 gc_tmp,
                 mutable_gc_slot: match &operation_preflight {
                     Some(RecoveredHistoryOperation::GcCustody { content, phase: sync_extend_journal::RecoveredGcCustodyPhase::Quarantine, .. }) => Some(data.join("cas/objects").join(&content.as_str()[..2]).join(content.as_str())),

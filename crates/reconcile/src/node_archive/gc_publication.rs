@@ -9,7 +9,25 @@ use sync_extend_core_model::EntryId;
 use sync_extend_journal::{NodeInspectionBounds, RecoveredGcCustody, RecoveredGcCustodyPhase};
 
 const DOMAIN: &str = "recovered-gc-chain-publication-v1";
+const ANCHOR_DOMAIN: &str = "recovered-gc-chain-close-anchor-v1";
 const MAX: u64 = 1024 * 1024;
+const CHAIN_HEADER: &[u8] = b"SYNC-HISTORY-CHAIN8\n";
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CloseAnchor {
+    archive: ContentId,
+    parent: SpaceId,
+    session: SpaceId,
+    step: RecoveredGcCustody,
+    directory: String,
+    outer_key: String,
+    outer_intended: ContentId,
+    outer_bytes: u64,
+    inner_key: String,
+    inner_intended: ContentId,
+    inner_bytes: u64,
+    wal_key: String,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Descriptor {
@@ -50,35 +68,31 @@ impl Publication {
     }
 }
 
-pub(super) fn record(
+pub(super) fn record_anchor(
     session: &FreshRecoveredNodeWalV2Session,
     held: &ReacquiredDirectory,
-    evidence: &OwnedFileCreation,
+    outer: &OwnedFileCreation,
+    inner: &OwnedFileCreation,
     step: &RecoveredGcCustody,
-    intended: &[u8],
-    suffix: &[u8],
 ) -> Result<()> {
-    let mut complete =
-        super::super::completion_frames::intended(b"SYNC-HISTORY-CHAIN8\n", intended)?;
-    let prefix = complete.len() as u64;
-    let digest = ContentId::hash(&complete);
-    complete.extend_from_slice(suffix);
-    if complete.len() as u64 > MAX.min(session.bounds.capacity.max_logical_bytes) {
-        return Err(ReconcileError::ResourceLimit("GC closed publication bytes"));
-    }
-    let desc = Descriptor {
+    let outer_bytes =
+        read_history_owned_bytes(outer, MAX.min(session.bounds.capacity.max_logical_bytes))?;
+    let inner_bytes = read_history_owned_bytes(inner, 256 * 1024 + 64)?;
+    let anchor = CloseAnchor {
         archive: session.archive.clone(),
         parent: session.previous.clone(),
         session: session.fresh.clone(),
         step: step.clone(),
-        key: evidence.original_creation()?.key()?.to_string(),
         directory: held.key.to_string(),
-        intended: digest,
-        intended_bytes: prefix,
-        final_digest: ContentId::hash(&complete),
-        final_bytes: complete.len() as u64,
+        outer_key: outer.original_creation()?.key()?.to_string(),
+        outer_intended: ContentId::hash(&outer_bytes),
+        outer_bytes: outer_bytes.len() as u64,
+        inner_key: inner.original_creation()?.key()?.to_string(),
+        inner_intended: ContentId::hash(&inner_bytes),
+        inner_bytes: inner_bytes.len() as u64,
+        wal_key: session.frames.original_creation()?.key()?.to_string(),
     };
-    let payload = serde_json::to_vec(&(DOMAIN, &desc))?;
+    let payload = serde_json::to_vec(&(ANCHOR_DOMAIN, &anchor))?;
     let device = session
         .read
         .read
@@ -96,14 +110,113 @@ pub(super) fn record(
     if signed.len() > 64 * 1024 {
         return Err(ReconcileError::ResourceLimit("GC close signature bound"));
     }
-    let stem = format!("gc-publish-{}-{}", session.previous, session.fresh);
-    for (suffix, bytes) in [("frames", complete.as_slice()), ("json", signed.as_slice())] {
-        let mut writer = held.file.create_new_file(&format!("{stem}.{suffix}"))?;
-        writer.writer().write_all(bytes)?;
-        writer.writer().sync_all()?;
-    }
+    let name = format!(
+        "gc-close-anchor-{}-{}.json",
+        session.previous, session.fresh
+    );
+    let mut writer = held.file.create_new_file(&name)?;
+    writer.writer().write_all(&signed)?;
+    writer.writer().sync_all()?;
     sync_extend_cas::sync_directory(&held.path)?;
     Ok(())
+}
+
+impl CloseAnchor {
+    fn resolve(
+        self,
+        dir: &sync_extend_platform_fs::LockedDirectory,
+        limit: u64,
+    ) -> Result<Publication> {
+        let invalid = || {
+            ReconcileError::Invariant("GC native close anchor identity or original prefix differs")
+        };
+        let read = |name: String,
+                    expected: &str,
+                    maximum: u64|
+         -> Result<(HistoryRestartObject, Vec<u8>)> {
+            let file = dir.reacquire_existing_node_read_file(&name)?;
+            if file.key()?.to_string() != expected
+                || file.parent_key()?.to_string() != self.directory
+            {
+                return Err(invalid());
+            }
+            let bytes = file.exact_bytes(maximum)?;
+            Ok((
+                HistoryRestartObject {
+                    name,
+                    key: expected.into(),
+                    parent: self.directory.clone(),
+                    digest: ContentId::hash(&bytes),
+                    bytes: bytes.len() as u64,
+                },
+                bytes,
+            ))
+        };
+        let (_, outer) = read(
+            format!("node-history-chain8-{}.frames", self.session),
+            &self.outer_key,
+            limit,
+        )?;
+        let prefix = outer
+            .get(..usize::try_from(self.outer_bytes).map_err(|_| invalid())?)
+            .ok_or_else(invalid)?;
+        if ContentId::hash(prefix) != self.outer_intended {
+            return Err(invalid());
+        }
+        let intended = prefix.get(CHAIN_HEADER.len() + 4..).ok_or_else(invalid)?;
+        if super::super::completion_frames::intended(CHAIN_HEADER, intended)? != prefix {
+            return Err(invalid());
+        }
+        let mut record: HistoryChain8Record = serde_json::from_slice(intended)?;
+        let (close, bytes) = read(
+            format!(
+                "node-recovered-mutation-history-close-{}.frames",
+                self.session
+            ),
+            &self.inner_key,
+            512 * 1024,
+        )?;
+        if bytes
+            .get(..usize::try_from(self.inner_bytes).map_err(|_| invalid())?)
+            .is_none_or(|e| ContentId::hash(e) != self.inner_intended)
+        {
+            return Err(invalid());
+        }
+        let (wal, bytes) = read(
+            format!("node-recovered-wal-{}.frames", self.session),
+            &self.wal_key,
+            256 * 1024,
+        )?;
+        history_restart_wal_records(&bytes)?;
+        record.index = 1;
+        record.phase = "closed".into();
+        record.wal2 = Some(wal);
+        record.history_close = Some(close);
+        let mut complete = prefix.to_vec();
+        complete.extend(super::super::completion_frames::terminal(
+            intended,
+            &history_close_budget::encode(&record)?,
+        )?);
+        if complete.len() as u64 > limit || !complete.starts_with(&outer) {
+            return Err(invalid());
+        }
+        let descriptor = Descriptor {
+            archive: self.archive,
+            parent: self.parent,
+            session: self.session,
+            step: self.step,
+            key: self.outer_key,
+            directory: self.directory,
+            intended: self.outer_intended,
+            intended_bytes: self.outer_bytes,
+            final_digest: ContentId::hash(&complete),
+            final_bytes: complete.len() as u64,
+        };
+        Ok(Publication {
+            descriptor,
+            complete,
+        })
+    }
 }
 
 impl super::super::VerifiedNodeStateArchive {
@@ -148,46 +261,90 @@ impl super::super::VerifiedNodeStateArchive {
             .ok_or(ReconcileError::Invariant("GC publication retained parent"))?
             .1;
         let stem = format!("gc-publish-{previous_id}-");
+        let anchor_stem = format!("gc-close-anchor-{previous_id}-");
         let mut found = None;
         for (index, item) in std::fs::read_dir(parent)?.enumerate() {
             if index as u64 >= ledger_bounds.max_records {
                 return Err(ReconcileError::ResourceLimit("GC publication record count"));
             }
             let name = item?.file_name();
-            let Some(id) = name
-                .to_str()
-                .and_then(|n| n.strip_prefix(&stem))
-                .and_then(|n| n.strip_suffix(".json"))
-            else {
+            let Some(name) = name.to_str().and_then(|n| n.strip_suffix(".json")) else {
+                continue;
+            };
+            let (id, anchor) = if let Some(id) = name.strip_prefix(&anchor_stem) {
+                (id, true)
+            } else if let Some(id) = name.strip_prefix(&stem) {
+                (id, false)
+            } else {
                 continue;
             };
             let id: SpaceId = id.parse()?;
-            if found.replace(id).is_some() {
+            if found.replace((id, anchor)).is_some() {
                 return Err(ReconcileError::Invariant("GC ambiguous outer publication"));
             }
         }
-        let Some(fresh) = found else { return Ok(None) };
+        let Some((fresh, anchor)) = found else {
+            return Ok(None);
+        };
         let tag = format!("{stem}{fresh}");
-        let proof_file = dir.reacquire_existing_node_read_file(&format!("{tag}.json"))?;
-        let d: Descriptor = super::gc_epoch_retry::verified_receipt(
-            self,
-            DOMAIN,
-            &proof_file.exact_bytes(64 * 1024)?,
-        )?;
-        if d.parent.as_str() != previous_id
-            || d.session != fresh
-            || d.archive != *self.digest()
-            || d.directory != dir.key()?.to_string()
-            || d.final_bytes
-                > MAX
-                    .min(bounds.capacity.max_logical_bytes)
-                    .min(ledger_bounds.max_content_bytes)
-            || d.intended_bytes >= d.final_bytes
-        {
-            return Err(ReconcileError::Invariant(
-                "GC signed original publication differs",
-            ));
-        }
+        let limit = MAX
+            .min(bounds.capacity.max_logical_bytes)
+            .min(ledger_bounds.max_content_bytes);
+        let publication = if anchor {
+            let file =
+                dir.reacquire_existing_node_read_file(&format!("{anchor_stem}{fresh}.json"))?;
+            let anchor: CloseAnchor = super::gc_epoch_retry::verified_receipt(
+                self,
+                ANCHOR_DOMAIN,
+                &file.exact_bytes(64 * 1024)?,
+            )?;
+            if anchor.parent.as_str() != previous_id
+                || anchor.session != fresh
+                || anchor.archive != *self.digest()
+                || anchor.directory != dir.key()?.to_string()
+            {
+                return Err(ReconcileError::Invariant(
+                    "GC signed original close anchor differs",
+                ));
+            }
+            anchor.resolve(dir, limit)?
+        } else {
+            let proof_file = dir.reacquire_existing_node_read_file(&format!("{tag}.json"))?;
+            let d: Descriptor = super::gc_epoch_retry::verified_receipt(
+                self,
+                DOMAIN,
+                &proof_file.exact_bytes(64 * 1024)?,
+            )?;
+            if d.parent.as_str() != previous_id
+                || d.session != fresh
+                || d.archive != *self.digest()
+                || d.directory != dir.key()?.to_string()
+                || d.final_bytes
+                    > MAX
+                        .min(bounds.capacity.max_logical_bytes)
+                        .min(ledger_bounds.max_content_bytes)
+                || d.intended_bytes >= d.final_bytes
+            {
+                return Err(ReconcileError::Invariant(
+                    "GC signed original publication differs",
+                ));
+            }
+            let image = dir.reacquire_existing_node_read_file(&format!("{tag}.frames"))?;
+            let complete = image.exact_bytes(d.final_bytes)?;
+            if complete.len() as u64 != d.final_bytes
+                || ContentId::hash(&complete) != d.final_digest
+                || ContentId::hash(&complete[..d.intended_bytes as usize]) != d.intended
+            {
+                return Err(ReconcileError::Invariant(
+                    "GC signed closed publication bytes differ",
+                ));
+            }
+            Publication {
+                descriptor: d,
+                complete,
+            }
+        };
+        let d = &publication.descriptor;
         let name = format!("node-history-chain8-{fresh}.frames");
         let path = parent.join(&name);
         let original = dir.reacquire_existing_node_read_file(&name)?;
@@ -209,20 +366,6 @@ impl super::super::VerifiedNodeStateArchive {
                 "GC interrupted publication exact request differs",
             ));
         }
-        let image = dir.reacquire_existing_node_read_file(&format!("{tag}.frames"))?;
-        let complete = image.exact_bytes(d.final_bytes)?;
-        if complete.len() as u64 != d.final_bytes
-            || ContentId::hash(&complete) != d.final_digest
-            || ContentId::hash(&complete[..d.intended_bytes as usize]) != d.intended
-        {
-            return Err(ReconcileError::Invariant(
-                "GC signed closed publication bytes differ",
-            ));
-        }
-        let publication = Publication {
-            descriptor: d,
-            complete,
-        };
         drop(original);
         let retry = live_retention::CustodyRetry {
             predecessor: previous,
