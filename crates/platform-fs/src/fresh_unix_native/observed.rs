@@ -211,6 +211,16 @@ impl<'n> AcquiredUnixChildDirectory<'n> {
     }
 }
 impl ObservedUnixNativeFile<'_> {
+    /// Synchronize this retained original and its actual original parent. No
+    /// bytes are written and no creator is obtained. Errors preserve custody.
+    pub fn sync_original_and_parent_until(&self, deadline: std::time::Instant) -> io::Result<()> {
+        super::sealed::check_deadline(Some(deadline))?; self.verify()?;
+        self.original.as_ref().ok_or_else(|| refuse("original sync file absent"))?.sync_all()?;
+        super::sealed::check_deadline(Some(deadline))?;
+        self.parent.as_ref().ok_or_else(|| refuse("original sync parent absent"))?
+            .directories.last().ok_or_else(|| refuse("original sync parent FD absent"))?.file.sync_all()?;
+        super::sealed::check_deadline(Some(deadline))?; self.verify()
+    }
     pub(super) fn retention_ancestry(
         &self,
         namespace: &super::namespace::NamespaceLoan<'_>,
@@ -256,6 +266,19 @@ impl ObservedUnixNativeFile<'_> {
             self.parent.as_mut().ok_or_else(|| refuse("original exchange parent absent"))?, &mut self.component, self.captured,
             &other.original.namespace, &other.original.original.file, &mut other.original.original.parent,
             &mut other.original.original.component, other.captured)?;
+        self.captured = first; other.captured = second;
+        self.verify()?; other.verify()
+    }
+    /// Exchange two exact already observed originals. This creates no file and
+    /// grants no authority from a description: both same-namespace FD/slot
+    /// bindings are rechecked by the native primitive, which syncs both parents.
+    pub fn exchange_with_observed(&mut self, other: &mut ObservedUnixNativeFile<'_>) -> io::Result<()> {
+        self.verify()?; other.verify()?;
+        let (first, second) = super::file_relocation::exchange(&self.namespace,
+            self.original.as_ref().ok_or_else(|| refuse("original exchange file absent"))?,
+            self.parent.as_mut().ok_or_else(|| refuse("original exchange parent absent"))?, &mut self.component, self.captured,
+            &other.namespace, other.original.as_ref().ok_or_else(|| refuse("second original exchange file absent"))?,
+            other.parent.as_mut().ok_or_else(|| refuse("second original exchange parent absent"))?, &mut other.component, other.captured)?;
         self.captured = first; other.captured = second;
         self.verify()?; other.verify()
     }

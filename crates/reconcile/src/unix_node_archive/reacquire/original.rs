@@ -156,6 +156,16 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
     }
 
     fn require_original_approvals(&mut self, envelope: &OriginalPageEnvelope) -> Result<()> {
+        self.verify()?;
+        let device = self.journal.as_mut().expect("actual original Journal").original_metadata_device()?;
+        self.require_held_original_approvals(envelope, &device)
+    }
+
+    // No ownership, creator or mutation capability is returned. Normal callers
+    // first pass verify(); ready/recovery callers instead prove their exact
+    // typed phase, complete native graph and SQL frontier before entering here.
+    pub(super) fn require_held_original_approvals(&self, envelope: &OriginalPageEnvelope,
+        actual_device: &sync_extend_core_model::DeviceId) -> Result<()> {
         let page = &envelope.signed_page.page;
         envelope
             .signed_page
@@ -166,8 +176,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 page.after_sequence,
             )
             .map_err(|_| ReconcileError::Invariant("original native signed domain"))?;
-        if self.read_transport_peer(&page.origin_device)? != envelope.source
-            || self.transport_identity()?.peer_identity() != &envelope.receiver
+        if self.held_transport_peer(&page.origin_device)? != envelope.source
+            || self.held_transport_identity(actual_device)?.peer_identity() != &envelope.receiver
         {
             return Err(ReconcileError::Invariant(
                 "original native current pairing/receiver",

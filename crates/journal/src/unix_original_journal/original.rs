@@ -135,6 +135,26 @@ impl<'namespace> OriginalUnixRestoredJournal<'namespace> {
 }
 
 impl<'namespace> PendingOriginalUnixMaterializationJournal<'namespace> {
+    /// Native-ready replay may only start from the exact deterministic SQL
+    /// before frontier. SQLafter permits ordered completion, never native IO.
+    pub fn require_before_native(&mut self) -> Result<()> {
+        let owner = self.original.as_mut().expect("same pending original Journal");
+        owner.verify()?;
+        if local_commit::rows_digest(&owner.expected) != self.projection.plan.transition.before {
+            return Err(JournalError::Invariant("original ready native primitive requires complete SQL before"));
+        }
+        Ok(())
+    }
+    pub fn verify_ready_description(&mut self,
+        root: &sync_extend_platform_fs::OriginalUnixNativeRoot<'_>,
+        member: &sync_extend_platform_fs::ObservedUnixNativeFile<'_>, name: &str, bytes: &[u8],
+    ) -> Result<()> {
+        self.require_before_native()?;
+        let owner = self.original.as_mut().expect("same actual pending Journal");
+        owner.io.as_ref().expect("same actual original IO").session_loan()?
+            .verify_recovered_description(root, member, name, bytes)?;
+        owner.verify()
+    }
     pub fn envelope(&self) -> &OriginalPageEnvelope { &self.projection.plan.envelope }
 
     pub fn verify(&mut self) -> Result<()> { self.original.as_mut().expect("pending actual Journal").verify() }
@@ -251,15 +271,19 @@ impl OriginalUnixMaterializationRecovery {
                 && record.rows == self.plan.transition.before && record.root == self.plan.baseline.root().expect("decoded root")
                 && record.space == self.plan.transition.space
         };
-        if before.domain != "sync-extend.original-native-before.v2"
-            || after.domain != "sync-extend.original-native-complete.v2" || after.plan != ContentId::hash(plan)
+        let version = match (before.domain.as_str(), after.domain.as_str()) {
+            ("sync-extend.original-native-before.v2", "sync-extend.original-native-complete.v2") => 2,
+            ("sync-extend.original-native-before.v3", "sync-extend.original-native-complete.v3") => 3,
+            _ => return Err(JournalError::Invariant("original native exact paired protocol domain")),
+        };
+        if after.plan != ContentId::hash(plan)
             || before.request != self.request()? || before.sql != serde_json::to_vec(&self.plan)?
             || !keys_match(&before.before) || !keys_match(&after.after)
             || before.before.generation != after.after.generation || before.before.turns != after.after.turns {
             return Err(JournalError::Invariant("original signed native complete SQL/keys/domain binding differs"));
         }
         let prefix = format!("unix-original-{}-{}", before.before.generation, before.before.turns);
-        Ok((format!("{prefix}.plan.v2"), format!("{prefix}.native.v2"), format!("{prefix}.intent")))
+        Ok((format!("{prefix}.plan.v{version}"), format!("{prefix}.native.v{version}"), format!("{prefix}.intent")))
     }
     pub(super) fn local_turn(&self) -> u32 { self.plan.transition.turn }
 

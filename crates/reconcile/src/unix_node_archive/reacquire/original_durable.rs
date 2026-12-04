@@ -5,6 +5,10 @@ use super::*;
 use ed25519_dalek::{Signature, Signer, SigningKey};
 use serde::{Deserialize, Serialize};
 
+#[path = "original_ready.rs"]
+mod ready;
+const PLAN_V3: &str = "sync-extend.original-native-before.v3";
+const NATIVE_V3: &str = "sync-extend.original-native-complete.v3";
 const PLAN_DOMAIN: &str = "sync-extend.original-native-before.v2";
 const NATIVE_DOMAIN: &str = "sync-extend.original-native-complete.v2";
 pub(super) const LIMIT: usize = completion_frames::MAX_FRAME_BYTES;
@@ -70,6 +74,8 @@ pub(super) struct PreparedDurableOriginal {
 pub(super) struct PendingDescription {
     pub(super) prepared: PreparedDurableOriginal,
     completion: Option<Completion>,
+    pub(super) ready: Option<ready::Ready>,
+    ready_after: bool,
     pub(super) intent: Option<Vec<u8>>,
     pub(super) native_hash: Option<ContentId>,
 }
@@ -105,6 +111,11 @@ impl<'a, 'n> PendingOriginalRecovery<'a, 'n> {
             require_current_generation(node.root(true), node.record.generation, node.execution_deadline)?;
             let pending = node.original_recovery.as_ref().ok_or(ReconcileError::Invariant("original exact pending description absent"))?;
             node.verify_pending_original_listings(pending)?;
+            if pending.ready.is_some() && pending.native_hash.is_none() {
+                node.verify_pending_original_base(self.inspection)?;
+                node.resume_original_ready_native()?;
+            }
+            let pending = node.original_recovery.as_ref().unwrap();
             if pending.native_hash.is_none() {
                 node.verify()?;
                 node.original_resume_plan = Some(node.original_recovery.take().unwrap().prepared);
@@ -118,7 +129,7 @@ impl<'a, 'n> PendingOriginalRecovery<'a, 'n> {
             let plan_hash = ContentId::hash(pending.prepared.bytes());
             let native_hash = pending.native_hash.as_ref().unwrap().clone();
             let intent = projection.witnessed_intent_bytes(&plan_hash, &native_hash)?;
-            let (plan_slot, native_slot) = names(node.record.generation, node.record.turns);
+            let (plan_slot, native_slot) = pending.prepared.slots(node.archive)?;
             let intent_slot = Slot::new(true, &[&format!("unix-original-{}-{}.intent", node.record.generation, node.record.turns)]);
             let receipt_slot = Slot::new(true, &[&format!("unix-ordered-{}-{}.receipt", node.record.generation, node.record.turns)]);
             // All future members were reserved in the signed before plan. An
@@ -191,8 +202,9 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         for name in self.root(true).read_only_child_names(budget::MAX_OBJECTS)? {
             self.check_execution()?;
             if !name.starts_with("unix-original-") { continue; }
-            let role = if name.ends_with(".plan.v2") { "original_native_plan" }
-                else if name.ends_with(".native.v2") { "original_native_witness" }
+            let role = if name.ends_with(".plan.v2") || name.ends_with(".plan.v3") { "original_native_plan" }
+                else if name.ends_with(".native.v2") || name.ends_with(".native.v3") { "original_native_witness" }
+                else if name.ends_with(".ready.v3") { "original_native_ready" }
                 else if name.ends_with(".intent") { "original_intent" }
                 else { return Err(ReconcileError::Invariant("unrecognized reserved original recovery description")); };
             if !self.record.objects.iter().any(|object| object.role == role && object.path == name) {
@@ -206,6 +218,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         self.verify_original_graph()?;
         require_current_generation(self.root(true), self.record.generation, self.execution_deadline)?;
         let pending = self.original_recovery.as_ref().ok_or(ReconcileError::Invariant("original recovery signed description absent"))?;
+        let ready_before = pending.ready.is_some() && !pending.ready_after && pending.completion.is_none();
         self.verify_pending_original_listings(pending)?;
         let plan: Payload = authenticated(self.archive, pending.prepared.bytes())?;
         let projection = sync_extend_journal::OriginalUnixMaterializationRecovery::decode(&plan.sql)?;
@@ -216,23 +229,8 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             || self.original_pending_journal.as_mut().unwrap().device()? != *self.archive.device() {
             return Err(ReconcileError::Invariant("original recovery exact retained receiver/device/request"));
         }
-        envelope.signed_page.verify(&envelope.source, &envelope.receiver, &page.channel_binding, page.after_sequence)
-            .map_err(|_| ReconcileError::Invariant("original recovery original signed domain"))?;
-        let peer_slot = Slot::new(true, &["peers", &format!("{}.json", page.origin_device)]);
-        let peer_bytes = self.held_metadata_bytes(&peer_slot, 64 * 1024)?;
-        let archived_peer = self.archive.archive.section(&super::super::super::ArchiveRole::PeerApproval { device_id: page.origin_device.clone() })
-            .ok_or(ReconcileError::Invariant("original recovery archived current peer absent"))?;
-        let secret = self.held_metadata_bytes(&Slot::new(true, &["device.secret"]), 64 * 1024)?;
-        let archived_secret = self.archive.archive.section(&super::super::super::ArchiveRole::DeviceSecret)
-            .ok_or(ReconcileError::Invariant("original recovery archived actual identity absent"))?;
-        let key = SigningKey::from_bytes(&crate::identity::decode_stored_backup(&secret)?);
-        let identity = sync_extend_transport::TransportIdentity::from_signing_key(self.archive.space().clone(), key)
-            .map_err(|_| ReconcileError::Invariant("original recovery transport identity"))?;
-        if peer_bytes != archived_peer || secret != archived_secret
-            || serde_json::from_slice::<sync_extend_transport::PeerIdentity>(&peer_bytes)? != envelope.source
-            || identity.peer_identity() != &envelope.receiver {
-            return Err(ReconcileError::Invariant("original recovery exact current approvals and receiver"));
-        }
+        let actual_device = self.original_pending_journal.as_mut().unwrap().device()?;
+        self.require_held_original_approvals(&envelope, &actual_device)?;
         if let Some(source) = self.record.source.as_ref() {
             let image = super::super::plan::hash_until(self.archive.journal_bytes()?, self.execution_deadline)?;
             self.original_pending_journal.as_mut().unwrap().verify_archive_source(source, &image)?;
@@ -242,7 +240,9 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         for (transition, intent) in inputs {
             self.original_pending_journal.as_mut().unwrap().verify_transition_input(&transition, &intent)?;
         }
-        self.manifest = projection.after_manifest().clone();
+        self.manifest = if ready_before {
+            projection.before_manifest().clone()
+        } else { projection.after_manifest().clone() };
         self.observe_forwarded_native()?;
         self.original_pending_journal.as_mut().unwrap().verify()?;
         self.check_execution()
@@ -251,7 +251,11 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
     pub(super) fn load_pending_original(&mut self, request: &ContentId,
         limits: &sync_extend_core_model::limits::LocalLimits) -> Result<PendingDescription> {
         limits.validate()?;
-        let (plan_slot, native_slot) = names(self.record.generation, self.record.turns);
+        let v3 = self.root(true).observed_child_names(budget::MAX_OBJECTS)?.contains(&format!("unix-original-{}-{}.plan.v3", self.record.generation, self.record.turns));
+        let (plan_slot, native_slot) = protocol_names(self.record.generation, self.record.turns, v3);
+        if v3 && self.root(true).observed_child_names(budget::MAX_OBJECTS)?.contains(&names(self.record.generation, self.record.turns).0.parts.join("/")) {
+            return Err(ReconcileError::Invariant("original mixed v2/v3 pending plans"));
+        }
         let plan_file = self.root(true).observe_file(plan_slot.name(), LIMIT, true)
             .map_err(|error| if error.kind() == std::io::ErrorKind::NotFound {
                 ReconcileError::Invariant("original recovery requires the durable signed v2 before plan; legacy gap unsupported")
@@ -261,7 +265,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         let plan: Payload = authenticated(self.archive, &plan_bytes)?;
         let bounds = caller_bounds(self.inspection, self.bounds, limits)?;
         let projection = sync_extend_journal::OriginalUnixMaterializationRecovery::decode(&plan.sql)?;
-        if plan.domain != PLAN_DOMAIN || plan.predecessor != self.record_digest || plan.request != *request
+        if !matches!(plan.domain.as_str(), PLAN_DOMAIN | PLAN_V3) || (plan.domain == PLAN_V3) != v3 || plan.predecessor != self.record_digest || plan.request != *request
             || plan.bounds != bounds || serde_json::to_vec(&plan.before)? != serde_json::to_vec(&self.record)?
             || projection.request()? != *request || projection.before_rows() != &self.record.rows
             || projection.before_manifest().root()? != self.record.root || self.record.pending_forwarded.is_some() {
@@ -274,6 +278,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         }
         self.require_next_close_budget(&plan.planned, &plan.additional, 1)?;
         let plan_object = description_object(&plan_slot, "original_native_plan", &self.observed[&plan_slot], &plan_bytes)?;
+        let ready = if v3 { self.load_original_ready(&plan_bytes, &plan)? } else { None };
         let native_file = match self.root(true).observe_file(native_slot.name(), LIMIT, true) {
             Ok(file) => Some(file), Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.into()),
@@ -285,11 +290,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             let native_bytes = read_observed(&self.observed[&native_slot], self.execution_deadline)?;
             let native: Completion = authenticated(self.archive, &native_bytes)?;
             let plan_hash = ContentId::hash(&plan_bytes);
-            if native.domain != NATIVE_DOMAIN || native.plan != plan_hash {
+            if native.domain != native_domain(&plan) || native.plan != plan_hash {
                 return Err(ReconcileError::Invariant("original pending signed native completion differs"));
             }
             validate_native_projection(&plan, &native.after, &plan_hash)?;
             validate_inventory_listings(&native.after, &native.listings)?;
+            if v3 { self.validate_original_ready_completion(ready.as_ref(), &native.after)?; }
             if !native.after.objects.iter().any(|object| serde_json::to_vec(object).ok() == serde_json::to_vec(&plan_object).ok()) {
                 return Err(ReconcileError::Invariant("original pending plan actual inode witness differs"));
             }
@@ -317,12 +323,13 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             None
         };
         Ok(PendingDescription { prepared: PreparedDurableOriginal { bytes: plan_bytes, sql: plan.sql },
-            completion, intent, native_hash })
+            completion, intent, native_hash, ready, ready_after: false })
     }
 
     pub(super) fn verify_pending_original_listings(&self, pending: &PendingDescription) -> Result<()> {
         let plan: Payload = authenticated(self.archive, &pending.prepared.bytes)?;
-        let (plan_slot, native_slot) = names(plan.before.generation, plan.before.turns);
+        if pending.ready.is_some() && pending.completion.is_none() { return self.verify_original_ready_listings(pending); }
+        let (plan_slot, native_slot) = protocol_names(plan.before.generation, plan.before.turns, plan.domain == PLAN_V3);
         let mut expected = match &pending.completion {
             Some(native) => native.listings.clone(), None => plan.listings,
         };
@@ -424,7 +431,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
 
     pub(super) fn prepare_durable_original(
         &self, request: &ContentId, sql: Vec<u8>, limits: &sync_extend_core_model::limits::LocalLimits,
-        absences: &[Slot], planned: &budget::Record, additional: &[budget::Object],
+        absences: &[Slot], planned: &budget::Record, additional: &[budget::Object], ready: bool,
     ) -> Result<PreparedDurableOriginal> {
         self.check_execution()?;
         self.verify_original_graph()?;
@@ -437,11 +444,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             }
         }
         let bounds = caller_bounds(self.inspection, self.bounds, limits)?;
-        let payload = Payload { domain: PLAN_DOMAIN.into(), predecessor: self.record_digest.clone(),
+        let payload = Payload { domain: if ready { PLAN_V3 } else { PLAN_DOMAIN }.into(), predecessor: self.record_digest.clone(),
             request: request.clone(), before: self.record.clone(), planned: planned.clone(),
             additional: additional.to_vec(), sql: sql.clone(), bounds, listings,
             absences: absences.iter().map(|slot| (slot.data, slot.parts.clone())).collect() };
         validate_before_plan(&payload)?;
+        if ready { ready::reserve_future(&payload)?; }
         let bytes = signed(self.archive, &payload)?;
         // Size the complete projected inventory, including every prospective
         // member. Maximal inode/uid values cover actual later creator keys.
@@ -451,7 +459,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             device: u64::MAX, inode: u64::MAX, uid: u32::MAX,
         });
         for object in &mut after.objects { object.original = maximum.clone(); object.parent = maximum.clone(); }
-        let future = Completion { domain: NATIVE_DOMAIN.into(), plan: ContentId::hash(&bytes),
+        let future = Completion { domain: native_domain(&payload).into(), plan: ContentId::hash(&bytes),
             after, listings: payload.listings };
         let future_bytes = serde_json::to_vec(&future)?;
         // Four is an upper bound for each JSON byte-array element plus comma.
@@ -477,13 +485,13 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         request: &ContentId, sql: &[u8], limits: &sync_extend_core_model::limits::LocalLimits,
         planned: &budget::Record, additional: &[budget::Object]) -> Result<()> {
         let plan: Payload = authenticated(self.archive, &prepared.bytes)?;
-        let (plan_slot, _) = names(plan.before.generation, plan.before.turns);
+        let (plan_slot, _) = protocol_names(plan.before.generation, plan.before.turns, plan.domain == PLAN_V3);
         let without_plan = |record: &budget::Record| {
             let mut record = record.clone();
             record.objects.retain(|object| !(object.role == "original_native_plan" && object.path == plan_slot.parts.join("/")));
             record
         };
-        if plan.domain != PLAN_DOMAIN || plan.request != *request || plan.predecessor != self.record_digest
+        if !matches!(plan.domain.as_str(), PLAN_DOMAIN | PLAN_V3) || plan.request != *request || plan.predecessor != self.record_digest
             || plan.bounds != caller_bounds(self.inspection, self.bounds, limits)?
             || plan.sql != sql || prepared.sql != sql
             || serde_json::to_vec(&without_plan(&self.record))? != serde_json::to_vec(&plan.before)?
@@ -500,7 +508,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         self.check_execution()?;
         self.verify_original_graph()?;
         let payload: Payload = authenticated(self.archive, &prepared.bytes)?;
-        if payload.domain != PLAN_DOMAIN || payload.predecessor != self.record_digest
+        if !matches!(payload.domain.as_str(), PLAN_DOMAIN | PLAN_V3) || payload.predecessor != self.record_digest
             || payload.sql != prepared.sql || payload.before.database != after.database
             || payload.before.namespace != after.namespace || payload.before.data != after.data
             || payload.before.worktree != after.worktree || payload.before.archive != after.archive
@@ -510,7 +518,8 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         validate_native_projection(&payload, after, &ContentId::hash(&prepared.bytes))?;
         let listings = self.durable_original_listings()?;
         validate_inventory_listings(after, &listings)?;
-        signed(self.archive, &Completion { domain: NATIVE_DOMAIN.into(),
+        if payload.domain == PLAN_V3 { self.verify_live_original_ready(after)?; }
+        signed(self.archive, &Completion { domain: native_domain(&payload).into(),
             plan: ContentId::hash(&prepared.bytes), after: after.clone(), listings })
     }
 }
@@ -549,8 +558,8 @@ fn validate_native_projection(plan: &Payload, after: &budget::Record, plan_diges
         } else {
             let expected = additions.iter().find(|object| object.role == actual.role && object.path == actual.path)
                 .ok_or(ReconcileError::Invariant("original native completion unplanned creator"))?;
-            if actual.role == "original_native_plan" {
-                if actual.bytes == 0 || actual.bytes > expected.bytes || actual.digest.as_ref() != Some(plan_digest) {
+            if actual.role == "original_native_plan" || actual.role == "original_native_ready" && plan.domain == PLAN_V3 {
+                if actual.bytes == 0 || actual.bytes > expected.bytes || actual.role == "original_native_plan" && actual.digest.as_ref() != Some(plan_digest) {
                     return Err(ReconcileError::Invariant("original native completion exact signed plan"));
                 }
             } else if actual.bytes != expected.bytes || actual.digest != expected.digest {
@@ -597,7 +606,12 @@ fn validate_before_plan(plan: &Payload) -> Result<()> {
         slot(planned)?;
     }
     if relocations > 1 { return Err(ReconcileError::Invariant("original before plan single operation relocation bound")); }
-    let (plan_slot, native_slot) = names(plan.before.generation, plan.before.turns);
+    if !matches!(plan.domain.as_str(), PLAN_DOMAIN | PLAN_V3) { return Err(ReconcileError::Invariant("original before protocol domain")); }
+    if plan.domain == PLAN_DOMAIN && plan.additional.iter().any(|o| o.role == "original_native_ready") {
+        return Err(ReconcileError::Invariant("original v2 cannot acquire new ready protocol roles"));
+    }
+    let (plan_slot, native_slot) = protocol_names(plan.before.generation, plan.before.turns, plan.domain == PLAN_V3);
+    if plan.domain == PLAN_V3 { ready::validate_reservation(plan)?; }
     for (role, path, bytes) in [
         ("original_native_plan", plan_slot.parts.join("/"), LIMIT as u64),
         ("original_native_witness", native_slot.parts.join("/"), LIMIT as u64),
@@ -637,7 +651,27 @@ fn validate_inventory_listings(record: &budget::Record, listings: &[Listing]) ->
     }
     Ok(())
 }
+fn native_domain(plan: &Payload) -> &'static str { if plan.domain == PLAN_V3 { NATIVE_V3 } else { NATIVE_DOMAIN } }
+pub(super) fn protocol_names(generation: u32, turn: u32, ready: bool) -> (Slot, Slot) {
+    if ready { (Slot::new(true, &[&format!("unix-original-{generation}-{turn}.plan.v3")]),
+        Slot::new(true, &[&format!("unix-original-{generation}-{turn}.native.v3")])) } else { names(generation, turn) }
+}
 impl PreparedDurableOriginal {
+    fn authenticated_plan(&self, archive: &VerifiedNodeStateArchive) -> Result<Payload> {
+        let plan: Payload = authenticated(archive, &self.bytes)?;
+        if !matches!(plan.domain.as_str(), PLAN_DOMAIN | PLAN_V3) || plan.sql != self.sql {
+            return Err(ReconcileError::Invariant("original prepared authenticated protocol/SQL differs"));
+        }
+        validate_before_plan(&plan)?;
+        Ok(plan)
+    }
+    pub(super) fn uses_ready(&self, archive: &VerifiedNodeStateArchive) -> Result<bool> {
+        Ok(self.authenticated_plan(archive)?.domain == PLAN_V3)
+    }
+    fn slots(&self, archive: &VerifiedNodeStateArchive) -> Result<(Slot, Slot)> {
+        let plan = self.authenticated_plan(archive)?;
+        Ok(protocol_names(plan.before.generation, plan.before.turns, plan.domain == PLAN_V3))
+    }
     pub(super) fn bytes(&self) -> &[u8] { &self.bytes }
     pub(super) fn sql_bytes(&self) -> &[u8] { &self.sql }
 }
@@ -648,7 +682,8 @@ pub(super) fn verify_lineage(archive: &VerifiedNodeStateArchive, current: &budge
     request: &ContentId, expected: &sync_extend_core_model::SnapshotId,
     plan_hash: &ContentId, native_hash: &ContentId, turn: u32,
     read: &impl Fn(&Slot, usize) -> Result<Vec<u8>>) -> Result<()> {
-    let (plan_slot, native_slot) = names(prior.generation, turn);
+    let v3 = current.objects.iter().any(|o| o.role == "original_native_plan" && o.path == protocol_names(prior.generation, turn, true).0.parts.join("/"));
+    let (plan_slot, native_slot) = protocol_names(prior.generation, turn, v3);
     let get = |slot: &Slot, role: &str, hash: &ContentId| -> Result<Vec<u8>> {
         let object = current.objects.iter().find(|object| object.role == role && object.path == slot.parts.join("/"))
             .ok_or(ReconcileError::Invariant("original v2 ordered native member absent"))?;
@@ -663,7 +698,7 @@ pub(super) fn verify_lineage(archive: &VerifiedNodeStateArchive, current: &budge
     let native_bytes = get(&native_slot, "original_native_witness", native_hash)?;
     let plan: Payload = authenticated(archive, &plan_bytes)?;
     let native: Completion = authenticated(archive, &native_bytes)?;
-    if plan.domain != PLAN_DOMAIN || native.domain != NATIVE_DOMAIN || native.plan != *plan_hash
+    if plan.domain != if v3 { PLAN_V3 } else { PLAN_DOMAIN } || native.domain != native_domain(&plan) || native.plan != *plan_hash
         || plan.request != *request || plan.before.generation != prior.generation || plan.before.turns != turn
         || plan.before.rows != transition.before || plan.before.root != *expected
         || plan.before.namespace != prior.namespace || plan.before.data != prior.data
@@ -675,5 +710,6 @@ pub(super) fn verify_lineage(archive: &VerifiedNodeStateArchive, current: &budge
     validate_inventory_listings(&native.after, &native.listings)?;
     let projection = sync_extend_journal::OriginalUnixMaterializationRecovery::decode(&plan.sql)?;
     projection.verify_transition(transition, plan_hash, native_hash)?;
+    if v3 { ready::verify_lineage_ready(archive, current, &plan, &native, plan_hash, read)?; }
     Ok(())
 }

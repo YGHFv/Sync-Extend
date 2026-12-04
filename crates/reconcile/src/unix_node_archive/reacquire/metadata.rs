@@ -31,6 +31,15 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
 
     pub fn transport_identity(&mut self) -> Result<sync_extend_transport::TransportIdentity> {
         self.verify()?;
+        let actual_device = self.journal.as_mut().expect("actual Journal").original_metadata_device()?;
+        self.held_transport_identity(&actual_device)
+    }
+
+    // Read-only credential validation shared by normal original approvals and
+    // the narrowly admitted ready/recovery phases. No public writer gate is
+    // bypassed by these helpers; each caller proves its actual owner first.
+    pub(super) fn held_transport_identity(&self, actual_device: &DeviceId)
+        -> Result<sync_extend_transport::TransportIdentity> {
         let bytes = self.held_metadata_bytes(&Slot::new(true, &["device.secret"]), 64 * 1024)?;
         let original = self.archive.archive.section(&super::super::ArchiveRole::DeviceSecret)
             .ok_or(ReconcileError::Invariant("Unix archived identity absent"))?;
@@ -39,7 +48,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         // Migration capsules require their independently integrated native owner.
         let key = ed25519_dalek::SigningKey::from_bytes(&crate::identity::decode_stored_backup(&bytes)?);
         if DeviceId::from_public_key(key.verifying_key().as_bytes()) != *self.archive.device()
-            || self.journal.as_mut().expect("actual Journal").original_metadata_device()? != *self.archive.device() {
+            || *actual_device != *self.archive.device() {
             return Err(ReconcileError::Invariant("Unix metadata same actual device"));
         }
         sync_extend_transport::TransportIdentity::from_signing_key(self.archive.space().clone(), key)
@@ -48,6 +57,10 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
 
     pub fn read_transport_peer(&mut self, device: &DeviceId) -> Result<sync_extend_transport::PeerIdentity> {
         self.verify()?;
+        self.held_transport_peer(device)
+    }
+
+    pub(super) fn held_transport_peer(&self, device: &DeviceId) -> Result<sync_extend_transport::PeerIdentity> {
         let bytes = self.held_metadata_bytes(&Slot::new(true, &["peers", &format!("{device}.json")]), 64 * 1024)?;
         let original = self.archive.archive.section(&super::super::ArchiveRole::PeerApproval { device_id: device.clone() })
             .ok_or(ReconcileError::Invariant("Unix archived peer absent"))?;

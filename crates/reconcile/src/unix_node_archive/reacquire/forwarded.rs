@@ -538,7 +538,23 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 },
             };
         let intent_role=if original_domain { "original_intent" } else { "forwarded_intent" };
-        let (plan_slot, native_slot) = super::original_durable::names(self.record.generation, self.record.turns);
+        let ready_protocol = original_domain && matches!(&op.payload.change, Change::Put { entry } if entry.kind == EntryKind::File)
+            && bytes.is_some_and(|value| !value.is_empty())
+            && match self.original_resume_plan.as_ref() { Some(plan) => plan.uses_ready(self.archive)?, None => true };
+        let (plan_slot, native_slot) = super::original_durable::protocol_names(self.record.generation, self.record.turns, ready_protocol);
+        let ready_staging = if replacing { retained.clone() } else { Slot::new(false,
+            &[".sync-extend", &format!("unix-prepared-{}-{}.bin", self.record.generation, self.record.turns)]) };
+        let ready_slot = self.original_ready_slot();
+        if ready_protocol {
+            if !self.directories.contains_key(&ready_staging.parent()) {
+                return Err(ReconcileError::Invariant("original ready actual private staging parent absent"));
+            }
+            let retained = self.record.objects.iter().filter(|o| o.role == "work_file" && o.path.starts_with(".sync-extend/"))
+                .try_fold(bytes.unwrap().len() as u64, |sum, o| sum.checked_add(o.bytes))
+                .filter(|sum| *sum <= limits.max_internal_worktree_bytes)
+                .ok_or(ReconcileError::ResourceLimit("original ready complete private preparation byte budget"))?;
+            let _ = retained;
+        }
         let mut extra = vec![
             object(
                 intent_role,
@@ -558,6 +574,9 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 extra.push(object(role, slot.parts.join("/"), super::original_durable::LIMIT as u64,
                     Some(ContentId::hash(&[]))));
             }
+        }
+        if ready_protocol {
+            extra.push(object("original_native_ready", ready_slot.parts.join("/"), super::original_durable::LIMIT as u64, Some(ContentId::hash(&[]))));
         }
         if let Change::Put { entry } = &op.payload.change {
             extra.push(object(
@@ -601,6 +620,9 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                     Some(reference.content_id.clone()),
                 ));
             }
+        }
+        if ready_protocol && extra.iter().any(|o| matches!(o.role.as_str(), "data_file" | "data_directory")) {
+            return Err(ReconcileError::Invariant("original ready requires every CAS participant already retained before staging"));
         }
         let mut planned_record = self.record.clone();
         if let Some(from) = &from {
@@ -658,12 +680,13 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             let sql = original.recovery_plan_bytes()?;
             let request = original.request_id()?;
             let mut absences = vec![plan_slot.clone(), native_slot.clone(), intent_slot.clone(), receipt_slot.clone()];
+            if ready_protocol { absences.push(ready_slot.clone()); if !replacing { absences.push(ready_staging.clone()); } }
             if replacing { absences.push(retained.clone()); }
             else { absences.push(to.clone()); }
             if let Some(existing) = self.original_resume_plan.take() {
                 self.verify_resumed_durable_inputs(&existing, &request, &sql, limits, &planned_record, &extra)?;
                 Some(existing)
-            } else { Some(self.prepare_durable_original(&request, sql, limits, &absences, &planned_record, &extra)?) }
+            } else { Some(self.prepare_durable_original(&request, sql, limits, &absences, &planned_record, &extra, ready_protocol)?) }
         } else { None };
         self.poisoned = true;
         if let Some(durable) = &durable {
@@ -701,6 +724,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                 });
             }
             Change::Put { entry } => {
+                if ready_protocol {
+                    self.create_with_metadata(&ready_staging, bytes.unwrap(), entry.metadata.as_ref())?;
+                    crate::fault::checkpoint("unix_original_ready_staging_before_first_witness");
+                    self.prepare_original_ready(durable.as_ref().unwrap(), &ready_staging, &to, replacing)?;
+                    self.execute_original_ready_file(durable.as_ref().unwrap(), &ready_staging, &to, replacing, limits)?;
+                } else {
                 let staging = if replacing { &retained } else { &to };
                 self.create_with_metadata(staging, bytes.unwrap(), entry.metadata.as_ref())?;
                 if replacing {
@@ -712,6 +741,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                     "work_file",
                     bytes.unwrap(),
                 )?);
+                }
             }
             Change::Rename { .. } | Change::Delete { .. } => {
                 let from = from.as_ref().expect("verified original source");

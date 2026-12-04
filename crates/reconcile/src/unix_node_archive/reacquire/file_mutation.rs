@@ -3,6 +3,22 @@ use super::*;
 use sync_extend_core_model::{Change, EntryKind, Operation, OperationPayload, PortablePath, SnapshotId, FORMAT_VERSION};
 
 impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
+    pub(super) fn exchange_ready_observed(&mut self, work: &Slot, staging: &Slot) -> Result<()> {
+        let mut first = self.observed.remove(work).ok_or(ReconcileError::Invariant("ready actual target observation absent"))?;
+        let Some(mut second) = self.observed.remove(staging) else {
+            self.observed.insert(work.clone(), first);
+            return Err(ReconcileError::Invariant("ready actual staging observation absent"));
+        };
+        let result = first.exchange_with_observed(&mut second);
+        // On any uncertain syscall/sync failure retain both actual originals
+        // for typed close; the poisoned owner may not assert successful maps.
+        if result.is_ok() {
+            self.observed.insert(staging.clone(), first); self.observed.insert(work.clone(), second);
+        } else {
+            self.observed.insert(work.clone(), first); self.observed.insert(staging.clone(), second);
+        }
+        result.map_err(io)
+    }
     pub(super) fn exchange_current_file(&mut self, work: &Slot, staging: &Slot) -> Result<()> {
         let mut original = self.observed.remove(work);
         let mut created = self.created.remove(work);

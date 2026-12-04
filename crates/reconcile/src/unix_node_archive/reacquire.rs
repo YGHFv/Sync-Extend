@@ -145,7 +145,7 @@ fn io(error: std::io::Error) -> ReconcileError { ReconcileError::Io(error) }
 fn slot(object: &budget::Object) -> Result<Slot> {
     let data = match object.role.as_str() {
         "data_directory" | "data_file" | "data_lock" | "restore_intent" | "local_intent"
-        | "generation_record" | "original_intent" | "original_native_plan" | "original_native_witness"
+        | "generation_record" | "original_intent" | "original_native_plan" | "original_native_witness" | "original_native_ready"
         | "forwarded_intent" | "metadata_intent" | "ordered_receipt"
         | "forwarded_subtree_plan" | "forwarded_subtree_native" | "adoption_intent" | "adoption_progress" => true,
         "work_directory" | "work_file" | "work_lock" => false,
@@ -513,6 +513,7 @@ impl VerifiedNodeStateArchive {
             // Recheck after both actual writer locks and the actual CAS owner
             // are exclusive, before acquiring/opening any SQLite IO member.
             require_current_generation(node.root(true), generation, node.execution_deadline)?;
+            node.select_original_ready_state()?;
             node.require_original_description_membership()?;
             let mut absent_cas = Vec::new();
             for object in node
@@ -614,7 +615,7 @@ impl VerifiedNodeStateArchive {
                 node.io_failures.push(f);
                 ReconcileError::Io(error)
             })?;
-            if node.original_recovery.as_ref().is_some_and(|pending| pending.native_hash.is_some()) {
+            if node.original_recovery.as_ref().is_some_and(|pending| pending.native_hash.is_some() || pending.ready.is_some()) {
                 let projection = sync_extend_journal::OriginalUnixMaterializationRecovery::decode(
                     &node.original_recovery.as_ref().unwrap().prepared.sql_bytes())?;
                 let pending = OriginalUnixRestoredJournal::reopen_received_original_until(native_io, projection, inspection,
