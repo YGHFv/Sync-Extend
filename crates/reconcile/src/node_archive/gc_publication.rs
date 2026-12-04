@@ -12,6 +12,7 @@ const DOMAIN: &str = "recovered-gc-chain-publication-v1";
 const ANCHOR_DOMAIN: &str = "recovered-gc-chain-close-anchor-v1";
 const MAX: u64 = 1024 * 1024;
 const CHAIN_HEADER: &[u8] = b"SYNC-HISTORY-CHAIN8\n";
+const INNER_HEADER: &[u8] = b"SYNC-RECOVERED-MUTATION-HISTORY-CLOSE8\n";
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CloseAnchor {
@@ -45,6 +46,7 @@ struct Descriptor {
 pub(super) struct Publication {
     descriptor: Descriptor,
     pub(super) complete: Vec<u8>,
+    pub(super) inner: Option<(HistoryRestartObject, Vec<u8>)>,
 }
 impl Publication {
     pub(super) fn virtual_bytes(
@@ -168,7 +170,7 @@ impl CloseAnchor {
             return Err(invalid());
         }
         let mut record: HistoryChain8Record = serde_json::from_slice(intended)?;
-        let (close, bytes) = read(
+        let (actual_close, close_bytes) = read(
             format!(
                 "node-recovered-mutation-history-close-{}.frames",
                 self.session
@@ -176,10 +178,10 @@ impl CloseAnchor {
             &self.inner_key,
             512 * 1024,
         )?;
-        if bytes
+        let inner_prefix = close_bytes
             .get(..usize::try_from(self.inner_bytes).map_err(|_| invalid())?)
-            .is_none_or(|e| ContentId::hash(e) != self.inner_intended)
-        {
+            .ok_or_else(invalid)?;
+        if ContentId::hash(inner_prefix) != self.inner_intended {
             return Err(invalid());
         }
         let (wal, bytes) = read(
@@ -188,6 +190,31 @@ impl CloseAnchor {
             256 * 1024,
         )?;
         history_restart_wal_records(&bytes)?;
+        let inner_intended = inner_prefix
+            .get(INNER_HEADER.len() + 4..)
+            .ok_or_else(invalid)?;
+        if super::super::completion_frames::intended(INNER_HEADER, inner_intended)? != inner_prefix
+        {
+            return Err(invalid());
+        }
+        let mut inner_record: RecoveredMutationHistoryCloseRecord =
+            serde_json::from_slice(inner_intended)?;
+        inner_record.index = 1;
+        inner_record.phase = "closed".into();
+        inner_record.wal2_frames = Some(wal.digest.clone());
+        let mut inner_complete = inner_prefix.to_vec();
+        inner_complete.extend(super::super::completion_frames::terminal(
+            inner_intended,
+            &serde_json::to_vec(&inner_record)?,
+        )?);
+        if inner_complete.len() > 512 * 1024 || !inner_complete.starts_with(&close_bytes) {
+            return Err(invalid());
+        }
+        let mut close = actual_close.clone();
+        close.bytes = inner_complete.len() as u64;
+        close.digest = ContentId::hash(&inner_complete);
+        let inner =
+            (close_bytes.len() != inner_complete.len()).then_some((actual_close, inner_complete));
         record.index = 1;
         record.phase = "closed".into();
         record.wal2 = Some(wal);
@@ -215,6 +242,7 @@ impl CloseAnchor {
         Ok(Publication {
             descriptor,
             complete,
+            inner,
         })
     }
 }
@@ -342,6 +370,7 @@ impl super::super::VerifiedNodeStateArchive {
             Publication {
                 descriptor: d,
                 complete,
+                inner: None,
             }
         };
         let d = &publication.descriptor;

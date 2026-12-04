@@ -973,8 +973,13 @@ impl LockedDirectory {
     }
     pub fn complete_original_history_chain(&self,name:&str,original_key:&str,expected:&[u8],complete:&[u8])->io::Result<()> {
         use std::os::windows::fs::FileExt;
-        let component=name.strip_prefix("node-history-chain8-").and_then(|s|s.strip_suffix(".frames"));
-        if component.is_none_or(|id|id.len()!=32 || !id.bytes().all(|b|b.is_ascii_hexdigit())) || complete.len()>1024*1024 || !complete.starts_with(expected) || !expected.starts_with(b"SYNC-HISTORY-CHAIN8\n") {return Err(super::invalid("bounded original chain publication shape"));}
+        let (id,header,maximum)=if let Some(id)=name.strip_prefix("node-history-chain8-") {
+            (id,b"SYNC-HISTORY-CHAIN8\n".as_slice(),1024*1024)
+        }else if let Some(id)=name.strip_prefix("node-recovered-mutation-history-close-") {
+            (id,b"SYNC-RECOVERED-MUTATION-HISTORY-CLOSE8\n".as_slice(),512*1024)
+        }else{return Err(super::invalid("original close publication component"));};
+        let component=id.strip_suffix(".frames");
+        if component.is_none_or(|id|id.len()!=32 || !id.bytes().all(|b|b.is_ascii_hexdigit())) || complete.len()>maximum || !complete.starts_with(expected) || !expected.starts_with(header) {return Err(super::invalid("bounded original chain publication shape"));}
         let file=self.open_existing_exclusive_file(name)?;
         if file.key()?.to_string()!=original_key || file.exact_bytes(1024*1024)?!=expected {return Err(super::invalid("original chain publication identity or prefix differs"));}
         let mut pos=expected.len();

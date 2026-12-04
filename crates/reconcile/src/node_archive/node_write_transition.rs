@@ -8813,8 +8813,11 @@ impl super::VerifiedNodeStateArchive {
         {
             return Err(ReconcileError::Invariant("history chain exact close slots"));
         }
-        let close_bytes =
-            hold_history_chain_object(held, parent, close, 512 * 1024, retained, aggregate)?;
+        let close_bytes = if let Some((actual,complete))=publication.and_then(|p|p.inner.as_ref()) {
+            let partial=hold_history_chain_object(held,parent,actual,512*1024,retained,aggregate)?;
+            if actual.name!=close.name || actual.key!=close.key || complete.len() as u64!=close.bytes || ContentId::hash(complete)!=close.digest || !complete.starts_with(&partial) {return Err(ReconcileError::Invariant("GC original mutation close publication differs"));}
+            complete.clone()
+        }else{hold_history_chain_object(held, parent, close, 512 * 1024, retained, aggregate)?};
         let wal_bytes =
             hold_history_chain_object(held, parent, wal_object, 256 * 1024, retained, aggregate)?;
         let wal = history_restart_wal_records(&wal_bytes)?;
@@ -9748,6 +9751,13 @@ impl super::VerifiedNodeStateArchive {
         if let Some(retry)=retry {
             live_retention::verify_closed_custody_retry(&generations,&retained,retry)?;
             if let Some(proof)=retry.publication {
+                if let Some((inner,complete))=&proof.inner {
+                    let original=retained.remove(&inner.name).ok_or(ReconcileError::Invariant("GC original held mutation close absent"))?;
+                    let prefix=original.file.exact_bytes(512*1024)?;
+                    drop(original);
+                    held.complete_original_history_chain(&inner.name,&inner.key,&prefix,complete)?;
+                    crate::fault::checkpoint("gc_mutation_close_republished_before_outer");
+                }
                 let slot=retained.remove(head_name).ok_or(ReconcileError::Invariant("GC publication held head absent"))?;
                 let current=slot.file.exact_bytes(1024*1024)?;
                 drop(slot);
