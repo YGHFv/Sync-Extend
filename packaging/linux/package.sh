@@ -9,14 +9,16 @@ Usage: package.sh --target x86_64|aarch64 --syncd PATH --output-dir DIR \\
 
 Packages the adjacent systemd user launcher and unit with an existing Linux
 syncd binary. No compiler, download, deployment config, or identity is used.
-The ELF machine/class/endianness must match the explicit target. The resulting
+The executable ELF64 structure and Linux GNU/musl interpreter must match the
+explicit target. Android/Bionic and static ELF inputs are unsupported. The resulting
 tar contains SOURCE.json and a fixed MANIFEST.sha256, plus a sibling archive SHA-256 file.
-Git, GNU tar, sha256sum, od, install, mktemp, cmp, and a POSIX shell are required.
+Git, GNU tar, sha256sum, Python 3, install, mktemp, cmp, and a POSIX shell are required.
+Python is used only on the packaging host, not by the installed client.
 The source IDs must match the adjacent clean tracked Git checkout.
 They identify package source inputs; this script does not certify that the
 caller-supplied binary was compiled from that tree.
-Architecture is checked; libc, kernel baseline, and runtime compatibility are
-the package operator's responsibility. Existing outputs are never overwritten.
+ELF validation does not certify libc, kernel baseline, or runtime compatibility;
+these remain the operator's responsibility. Existing outputs are never overwritten.
 EOF
 }
 
@@ -66,8 +68,7 @@ while [ "$#" -gt 0 ]; do
 done
 
 case "$target" in
-    x86_64) expected_machine=3e ;;
-    aarch64) expected_machine=b7 ;;
+    x86_64|aarch64) ;;
     '') usage >&2; exit 2 ;;
     *) fail "unsupported target '$target' (choose x86_64 or aarch64)" ;;
 esac
@@ -94,7 +95,7 @@ verify_source() {
     [ -z "$tracked_status" ] || fail 'package creation requires a clean tracked source checkout'
     # Check each actual input against its committed blob as well as status, so
     # assume-unchanged flags cannot conceal altered package source files.
-    for input in packaging/linux/package.sh packaging/linux/sync-extend-client packaging/linux/sync-extend.service; do
+    for input in packaging/linux/package.sh packaging/linux/verify-elf.py packaging/linux/sync-extend-client packaging/linux/sync-extend.service; do
         [ -f "$source_root/$input" ] && [ ! -L "$source_root/$input" ] || fail 'package source is not a regular file'
         expected_blob=$(git -C "$source_root" rev-parse --verify "$source_commit:$input") || fail 'package input is absent from the declared tree'
         actual_blob=$(git -C "$source_root" hash-object --path="$input" "$source_root/$input") || fail 'cannot bind package source bytes'
@@ -110,17 +111,11 @@ verify_source
 syncd_dir=$(CDPATH= cd -- "$(dirname -- "$syncd_input")" 2>/dev/null && pwd -P) || fail 'cannot resolve syncd parent directory'
 syncd=$syncd_dir/$(basename -- "$syncd_input")
 
-set -- $(LC_ALL=C od -An -v -N20 -t x1 "$syncd" 2>/dev/null) || fail 'cannot inspect syncd ELF header'
-[ "$#" -eq 20 ] || fail 'syncd is not a complete ELF executable'
-[ "$1$2$3$4" = 7f454c46 ] || fail 'syncd is not an ELF executable'
-[ "$5" = 02 ] && [ "$6" = 01 ] && [ "$7" = 01 ] ||
-    fail 'syncd must be a 64-bit little-endian ELF executable'
-case "$8" in 00|03) ;; *) fail 'syncd ELF OS ABI is not Linux/SYSV-compatible' ;; esac
-case "${17}:${18}" in 02:00|03:00) ;; *) fail 'syncd ELF type is not executable or PIE' ;; esac
-[ "${19}" = "$expected_machine" ] && [ "${20}" = 00 ] ||
-    fail "syncd ELF machine does not match target $target"
+command -v python3 >/dev/null 2>&1 || fail 'Python 3 is required to verify Linux ELF inputs'
+binary_interpreter=$(python3 "$script_dir/verify-elf.py" --target "$target" "$syncd") ||
+    fail 'syncd failed Linux GNU/musl ELF validation'
 
-for tool in od tar sha256sum install mktemp awk ln grep cmp; do
+for tool in tar sha256sum install mktemp awk ln grep cmp; do
     command -v "$tool" >/dev/null 2>&1 || fail "required package tool is unavailable: $tool"
 done
 tar --version 2>/dev/null | grep -q 'GNU tar' || fail 'GNU tar is required for stable package metadata'
@@ -151,6 +146,9 @@ stage_dir=$(mktemp -d "${TMPDIR:-/tmp}/sync-extend-linux-package.XXXXXX") || fai
 install -m 0755 -- "$launcher" "$stage_dir/sync-extend-client" || fail 'cannot stage launcher'
 install -m 0644 -- "$unit" "$stage_dir/sync-extend.service" || fail 'cannot stage systemd unit'
 install -m 0755 -- "$syncd" "$stage_dir/syncd" || fail 'cannot stage syncd'
+staged_interpreter=$(python3 "$script_dir/verify-elf.py" --target "$target" "$stage_dir/syncd") ||
+    fail 'staged syncd failed Linux GNU/musl ELF validation'
+[ "$staged_interpreter" = "$binary_interpreter" ] || fail 'staged Linux interpreter changed'
 launcher_digest=$(sha256sum -- "$stage_dir/sync-extend-client" | awk '{print $1}') || fail 'cannot hash launcher'
 unit_digest=$(sha256sum -- "$stage_dir/sync-extend.service" | awk '{print $1}') || fail 'cannot hash service unit'
 syncd_digest=$(sha256sum -- "$stage_dir/syncd" | awk '{print $1}') || fail 'cannot hash syncd'
@@ -161,7 +159,7 @@ launcher_bytes=$(wc -c < "$stage_dir/sync-extend-client") || fail 'cannot size l
 unit_bytes=$(wc -c < "$stage_dir/sync-extend.service") || fail 'cannot size service unit'
 syncd_bytes=$(wc -c < "$stage_dir/syncd") || fail 'cannot size syncd'
 cat > "$stage_dir/SOURCE.json" <<EOF
-{"format_version":1,"application":"SyncExtend","source_commit":"$source_commit","source_tree":"$source_tree","target":"$target","binary_build_provenance":"unverified_external_input","package_files":[{"path":"sync-extend-client","sha256":"$launcher_digest","bytes":$launcher_bytes},{"path":"sync-extend.service","sha256":"$unit_digest","bytes":$unit_bytes},{"path":"syncd","sha256":"$syncd_digest","bytes":$syncd_bytes}]}
+{"format_version":1,"application":"SyncExtend","source_commit":"$source_commit","source_tree":"$source_tree","target":"$target","binary_build_provenance":"unverified_external_input","binary_abi_validation":"ELF64 structure and Linux GNU/musl interpreter; runtime compatibility unverified","binary_interpreter":"$binary_interpreter","package_files":[{"path":"sync-extend-client","sha256":"$launcher_digest","bytes":$launcher_bytes},{"path":"sync-extend.service","sha256":"$unit_digest","bytes":$unit_bytes},{"path":"syncd","sha256":"$syncd_digest","bytes":$syncd_bytes}]}
 EOF
 (
     cd -- "$stage_dir"
