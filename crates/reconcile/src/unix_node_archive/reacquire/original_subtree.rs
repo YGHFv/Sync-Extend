@@ -979,6 +979,10 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
     }
     fn execute_original_subtree_ready(&mut self, plan: &Plan, ready: &Ready,
         sql: &OriginalUnixSubtreeDescription, limits: &sync_extend_core_model::limits::LocalLimits) -> Result<()> {
+        // G1 already contains every historical ready member from G0. Carry
+        // only this group's separately created ready, using its actual held
+        // descriptor and authenticated bytes rather than a role-wide lookup.
+        let ready_member = self.current_subtree_ready_member(plan, ready)?;
         self.verify_subtree_binding_root(plan, ready)?;
         let stage = work(&plan.stage); let target = work(&plan.target);
         let slots = self.staged_original_collection_slots(&stage, &target, sql.manifest(), limits)?;
@@ -1000,11 +1004,38 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 return Err(failure.error.into());
             }
         }
-        let metadata: Vec<_> = self.record.objects.iter().filter(|o| o.role == "original_subtree_ready").cloned().collect();
-        self.record = ready.graphs[1].clone(); self.record.objects.extend(metadata);
+        self.record = ready.graphs[1].clone(); self.record.objects.push(ready_member);
         crate::fault::checkpoint("unix_original_subtree_effect_before_completion");
         self.sync_original_subtree_members(&target)?; self.verify_original_graph()?;
         self.verify_subtree_listings(plan, ready, true)
+    }
+    fn current_subtree_ready_member(&self, plan: &Plan, ready: &Ready) -> Result<budget::Object> {
+        self.check_execution()?;
+        let g = plan.before.generation; let t = plan.before.turns;
+        if self.record.generation != g || self.record.turns != t || self.record_digest != plan.predecessor {
+            return Err(ReconcileError::Invariant("original subtree exact current ready predecessor/generation/turn"));
+        }
+        let plan_slot = name(g, t, "plan"); let ready_slot = name(g, t, "ready");
+        let plan_bytes = self.held_metadata_bytes(&plan_slot, LIMIT)?;
+        let ready_bytes = self.held_metadata_bytes(&ready_slot, LIMIT)?;
+        let held_plan: Plan = authenticated(self.archive, &plan_bytes)?;
+        let held_ready: Ready = authenticated(self.archive, &ready_bytes)?;
+        validate_ready(&held_plan, &plan_bytes, &held_ready)?;
+        if !equal(plan, &held_plan)? || !equal(ready, &held_ready)? {
+            return Err(ReconcileError::Invariant("original subtree exact authenticated held current plan/ready"));
+        }
+        let mut current_ready = None;
+        for (slot, role, bytes) in [(&plan_slot, "original_subtree_plan", &plan_bytes),
+            (&ready_slot, "original_subtree_ready", &ready_bytes)] {
+            let member = self.prefix_metadata_object(slot, role, bytes)?;
+            let matches: Vec<_> = self.record.objects.iter().filter(|o| o.path == slot.parts.join("/")).collect();
+            if matches.len() != 1 || !equal(matches[0], &member)? {
+                return Err(ReconcileError::Invariant("original subtree unique current held metadata inventory"));
+            }
+            if role == "original_subtree_ready" { current_ready = Some(member); }
+        }
+        self.check_execution()?;
+        current_ready.ok_or(ReconcileError::Invariant("original subtree current held ready descriptor absent"))
     }
     fn reserve_original_subtree(&self, plan: &Plan, limits: &sync_extend_core_model::limits::LocalLimits) -> Result<()> {
         let sql = validate_plan(plan)?;
