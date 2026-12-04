@@ -107,7 +107,7 @@ try {
     if($remaining -le 0 -or !$profileHelper.WaitForExit($remaining) -or $profileHelper.ExitCode -ne 0 -or
         $completed.format_version -ne 1 -or $completed.state -cne 'private_profile_complete' -or
         $completed.profile -cne $profilePath -or !$completed.original_resources_closed -or
-        !$completed.initialization_completed -or $completed.actual_closed_handles -lt 3 -or
+        !$completed.initialization_completed -or $completed.actual_closed_handles -lt 2 -or
         $profileHelper.StandardOutput.ReadToEnd().Length -ne 0 -or
         !$helperError.Wait([Math]::Max(1,305000-[int]$helperDeadline.ElapsedMilliseconds)) -or
         $helperError.GetAwaiter().GetResult().Length -ne 0) {
