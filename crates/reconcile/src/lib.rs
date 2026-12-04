@@ -1098,7 +1098,7 @@ impl LocalSpace {
     ) -> Result<ScanResult> {
         let mut observed = scanned.clone();
         observed.remove(&intent.target_path);
-        self.refresh_publication_observations(intent, &observed)?;
+        self.refresh_publication_observations(intent, &observed, None)?;
         let intent = self.journal.publication(&intent.transaction_id)?.intent;
         let completion = intent.completion.as_ref().ok_or(ReconcileError::Invariant(
             "publication completion admission missing",
@@ -1157,6 +1157,7 @@ impl LocalSpace {
         &mut self,
         intent: &sync_extend_journal::PublicationIntent,
         observed: &scan::Scan,
+        staged_metadata: Option<PortableEntryMetadata>,
     ) -> Result<bool> {
         let prior = intent.completion.as_ref().ok_or(ReconcileError::Invariant(
             "publication completion admission missing",
@@ -1173,16 +1174,11 @@ impl LocalSpace {
                 path: intent.target_path.clone(),
                 kind: EntryKind::File,
                 content: Some(intent.content.clone()),
-                metadata: observed
-                    .get(&intent.target_path)
-                    .and_then(|entry| entry.metadata.clone())
-                    .or_else(|| {
-                        prior
-                            .manifest
-                            .entries
-                            .get(&intent.entry_id)
-                            .and_then(|entry| entry.metadata.clone())
-                    }),
+                metadata: prior.manifest.entries.get(&intent.entry_id)
+                    .ok_or(ReconcileError::Invariant("publication completion entry missing"))?
+                    .metadata
+                    .clone()
+                    .or(staged_metadata),
             },
             intent.created_at_ms,
         )?;

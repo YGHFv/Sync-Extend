@@ -372,7 +372,7 @@ impl LocalSpace {
             }
             self.check_publication_limits(&intent.content)?;
             self.cas.verify(&intent.content)?;
-            if intent.completion.is_some() {
+            if let Some(completion) = &intent.completion {
                 let owned = payload.try_exists()?
                     && same_owned_file(
                         &Handle::from_path(&payload)?,
@@ -388,7 +388,28 @@ impl LocalSpace {
                 if owned {
                     observed.remove(&intent.target_path);
                 }
-                if self.refresh_publication_observations(&intent, &observed)? {
+                // Content-only copies acquire their local metadata from the prepared
+                // payload. Older Published transactions still own the same hard link.
+                let admitted = completion.manifest.entries.get(&intent.entry_id).ok_or(
+                    ReconcileError::Invariant("publication completion entry missing"),
+                )?;
+                let staged_metadata = if publication.state != PublicationState::Preparing
+                    && admitted.metadata.is_none()
+                    && payload.try_exists()?
+                {
+                    let staged = ObservedFile::open(&payload)?;
+                    if owned {
+                        staged.identity.verify(&target)?;
+                    }
+                    if observed_matches_content(&staged, &payload, &intent.content)? {
+                        staged.portable
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+                if self.refresh_publication_observations(&intent, &observed, staged_metadata)? {
                     // Reload the durable plan before any staging or target effect.
                     continue;
                 }
@@ -783,6 +804,18 @@ pub(crate) fn file_matches(path: &Path, content: &FileManifest) -> Result<bool> 
         return Ok(false);
     }
     let observed = ObservedFile::open(path)?;
+    Ok(before.modified()? == observed.metadata.modified()?
+        && observed_matches_content(&observed, path, content)?)
+}
+
+fn observed_matches_content(
+    observed: &ObservedFile,
+    path: &Path,
+    content: &FileManifest,
+) -> Result<bool> {
+    if observed.metadata.len() != content.length {
+        return Ok(false);
+    }
     let mut file = &observed.file;
     let mut hasher = blake3::Hasher::new();
     let mut remaining = content.length;
@@ -798,13 +831,8 @@ pub(crate) fn file_matches(path: &Path, content: &FileManifest) -> Result<bool> 
         remaining -= count as u64;
         hasher.update(&buffer[..count]);
     }
-    let after = file.metadata()?;
     observed.verify(path)?;
-    Ok(remaining == 0
-        && ContentId::from_hasher(&hasher) == content.content_id
-        && before.modified()? == after.modified()?
-        && after.len() == content.length
-        && after.len() == observed.metadata.len())
+    Ok(remaining == 0 && ContentId::from_hasher(&hasher) == content.content_id)
 }
 
 fn staging_bytes(directory: &Path, limit: u64) -> Result<u64> {
