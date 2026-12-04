@@ -199,8 +199,8 @@ impl<'a, 'n> PreparedOriginalSubtreeNative<'a, 'n> {
 
 impl ReacquiredOriginalUnixNode<'_, '_> {
     pub(in crate::unix_node_archive::reacquire) fn has_original_subtree_plan(&self) -> Result<bool> {
-        Ok(self.root(true).observed_child_names(budget::MAX_OBJECTS)?.contains(
-            name(self.record.generation, self.record.turns, "plan").name()))
+        Ok(self.root(true).observed_child_names(budget::MAX_OBJECTS)?.iter().any(|child|
+            child == name(self.record.generation, self.record.turns, "plan").name()))
     }
     pub(in crate::unix_node_archive::reacquire) fn load_pending_subtree(&mut self, request: &ContentId,
         limits: &sync_extend_core_model::limits::LocalLimits) -> Result<()> {
