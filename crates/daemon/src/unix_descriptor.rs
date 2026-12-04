@@ -47,6 +47,11 @@ pub enum Action {
         #[arg(long)]
         request: ContentId,
     },
+    /// Resume one exact pending v2 adoption and actually close generation zero.
+    ResumeAdoption {
+        #[arg(long)]
+        request: ContentId,
+    },
     /// Apply one already-received original page_request_id and close its actual owner.
     OriginalPage {
         #[arg(long)]
@@ -526,6 +531,16 @@ fn native(
                 let closed=admitted.adopt().map_err(resume_failure)?;
                 Ok((closed.actual_closed_descriptors(),Generation {number:closed.generation(),record:closed.path().to_path_buf(),digest:closed.digest().clone()},
                     Some(json!({"state":"adopted","page_request_id":request,"applied":false}))))
+            }
+            Action::ResumeAdoption { request } => {
+                if descriptor.generation.is_some() || descriptor.native_history {return Err("pending adoption requires its exact original archive and no prior generation/native history".into());}
+                entered_native = true;
+                let deadline = std::time::Instant::now() + Duration::from_secs(60);
+                let pending = archive.resume_received_ordinary_unix_adoption_until(&namespace, &descriptor.data, &descriptor.worktree,
+                    &request, descriptor.inspection.bounds(), descriptor.restore.bounds(), deadline).map_err(resume_failure)?;
+                let closed = pending.resume().map_err(resume_failure)?;
+                Ok((closed.actual_closed_descriptors(), Generation {number: closed.generation(), record: closed.path().to_path_buf(), digest: closed.digest().clone()},
+                    Some(json!({"state":"adopted","page_request_id":request,"applied":false,"resumed_adoption":true}))))
             }
             Action::OriginalPage { request } => {
                 let generation=descriptor.generation.as_ref().ok_or("original page requires exact closed generation")?;

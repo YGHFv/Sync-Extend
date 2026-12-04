@@ -4,6 +4,8 @@ use super::*;
 use crate::PreparedOriginalNativePage;
 use std::{collections::BTreeSet, time::Instant};
 use sync_extend_core_model::EntryKind;
+#[path = "adopt_open_plan.rs"]
+mod open_plan;
 
 /// The ordinary source is locked and fully observed, but has no initial close
 /// frame yet. This type deliberately exposes no native mutation methods.
@@ -14,6 +16,22 @@ pub struct AdmittedOrdinaryUnixNode<'archive, 'namespace> {
     missing_sidecars: Vec<String>,
     request: ContentId,
     resumed_intent: Option<Vec<u8>>,
+    open_plan: Option<open_plan::VerifiedOpenPlan>,
+    reopen_existing: bool,
+}
+
+/// An authenticated pending adoption can only finish generation zero or close
+/// its same actual owners. It never exposes a general mutation owner.
+pub struct PendingOrdinaryUnixAdoption<'archive, 'namespace> {
+    admitted: AdmittedOrdinaryUnixNode<'archive, 'namespace>,
+}
+impl<'a, 'n> PendingOrdinaryUnixAdoption<'a, 'n> {
+    pub fn resume(self) -> std::result::Result<ClosedReacquiredUnixGeneration, UnixGenerationReacquireFailure<'a, 'n>> {
+        self.admitted.adopt()
+    }
+    pub fn close(self) -> std::result::Result<ClosedUnixOriginalResources, UnixGenerationReacquireFailure<'a, 'n>> {
+        self.admitted.close()
+    }
 }
 
 #[derive(serde::Serialize, serde::Deserialize)]
@@ -63,7 +81,7 @@ impl VerifiedNodeStateArchive {
         self.current_node_manifest(inspection)?;
         let reserve = bounds
             .database_reserved_bytes()?
-            .checked_add(3 * completion_frames::MAX_FRAME_BYTES as u64 + 3 * 4096)
+            .checked_add(4 * completion_frames::MAX_FRAME_BYTES as u64 + 3 * 4096)
             .filter(|n| *n <= bounds.maximum_total_bytes.min(budget::MAX_HELD_BYTES))
             .ok_or(ReconcileError::ResourceLimit(
                 "ordinary adoption fixed physical reserve",
@@ -83,6 +101,27 @@ impl VerifiedNodeStateArchive {
         deadline: Instant,
     ) -> std::result::Result<AdmittedOrdinaryUnixNode<'a, 'n>, UnixGenerationReacquireFailure<'a, 'n>>
     {
+        self.admit_received_ordinary_unix_node_mode(namespace, data, worktree, request, inspection, bounds, deadline, false)
+    }
+
+    /// Resume only a signed v2 pre-open witness. Legacy intent-only states are
+    /// still handled by ordinary admission and never upgraded after SQLite IO.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resume_received_ordinary_unix_adoption_until<'a, 'n>(
+        &'a self, namespace: &'n OriginalUnixNamespace, data: &Path, worktree: &Path,
+        request: &ContentId, inspection: NodeInspectionBounds, bounds: UnixNodeRestoreBounds,
+        deadline: Instant,
+    ) -> std::result::Result<PendingOrdinaryUnixAdoption<'a, 'n>, UnixGenerationReacquireFailure<'a, 'n>> {
+        self.admit_received_ordinary_unix_node_mode(namespace, data, worktree, request, inspection, bounds, deadline, true)
+            .map(|admitted| PendingOrdinaryUnixAdoption { admitted })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_received_ordinary_unix_node_mode<'a, 'n>(
+        &'a self, namespace: &'n OriginalUnixNamespace, data: &Path, worktree: &Path,
+        request: &ContentId, inspection: NodeInspectionBounds, bounds: UnixNodeRestoreBounds,
+        deadline: Instant, resume_open: bool,
+    ) -> std::result::Result<AdmittedOrdinaryUnixNode<'a, 'n>, UnixGenerationReacquireFailure<'a, 'n>> {
         let prepared=(||->Result<_> {
             let baseline=self.current_node_manifest_until(inspection,deadline)?;
             let bytes=self.journal_bytes()?;
@@ -96,8 +135,8 @@ impl VerifiedNodeStateArchive {
             if envelope.signed_page.page.request_id().ok().as_ref()!=Some(request) {return Err(ReconcileError::Invariant("stopped inbox exact request"));}
             crate::PreparedOriginalNativePage::from_stopped(envelope,baseline,cursor)
         })().map_err(|error|UnixGenerationReacquireFailure {error,original:None,original_close:None})?;
-        self.admit_ordinary_unix_node_until(
-            namespace, data, worktree, &prepared, inspection, bounds, deadline,
+        self.admit_ordinary_unix_node_mode(
+            namespace, data, worktree, &prepared, inspection, bounds, deadline, resume_open,
         )
     }
     /// Acquire the exact stopped ordinary source in place. All missing slots
@@ -114,6 +153,15 @@ impl VerifiedNodeStateArchive {
         deadline: Instant,
     ) -> std::result::Result<AdmittedOrdinaryUnixNode<'a, 'n>, UnixGenerationReacquireFailure<'a, 'n>>
     {
+        self.admit_ordinary_unix_node_mode(namespace, data, worktree, page, inspection, bounds, deadline, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn admit_ordinary_unix_node_mode<'a, 'n>(
+        &'a self, namespace: &'n OriginalUnixNamespace, data: &Path, worktree: &Path,
+        page: &PreparedOriginalNativePage, inspection: NodeInspectionBounds,
+        bounds: UnixNodeRestoreBounds, deadline: Instant, resume_open: bool,
+    ) -> std::result::Result<AdmittedOrdinaryUnixNode<'a, 'n>, UnixGenerationReacquireFailure<'a, 'n>> {
         let early = (|| -> Result<_> {
             super::super::plan::check_execution(Some(deadline))?;
             bounds.validate()?;
@@ -242,6 +290,8 @@ impl VerifiedNodeStateArchive {
         };
         let mut missing_sidecars = Vec::new();
         let mut resumed_intent = None;
+        let mut open_plan = None;
+        let mut reopen_existing = false;
         let result = (|| -> Result<()> {
             node.data = Some(OriginalUnixNativeRoot::acquire_private(namespace, data)?);
             node.worktree = Some(OriginalUnixNativeRoot::acquire_private(
@@ -287,6 +337,22 @@ impl VerifiedNodeStateArchive {
             {
                 return Err(ReconcileError::Invariant("ordinary Unix adoption already present; exact pending/generation owner required"));
             }
+            if names.iter().any(|name| name == open_plan::NAME) != resume_open {
+                return Err(ReconcileError::Invariant(
+                    "signed adoption open witness requires explicit pending-adoption resume entry",
+                ));
+            }
+            // Signature/archive/request/bounds are checked before allowing any
+            // database physical bytes to differ from the stopped source.
+            let held_open_plan = if resume_open {
+                let file = node.root(true).observe_file(open_plan::NAME, completion_frames::MAX_FRAME_BYTES, true)?;
+                let slot = Slot::new(true, &[open_plan::NAME]);
+                node.observed.insert(slot.clone(), file);
+                let encoded = read_observed(&node.observed[&slot], node.execution_deadline)?;
+                let verified = open_plan::VerifiedOpenPlan::verify(self, encoded,
+                    &page.summary()?.request_id, inspection, bounds)?;
+                Some(verified)
+            } else { None };
             let mut expected_directories = BTreeSet::from([
                 Slot::new(true, &["cas"]),
                 Slot::new(true, &["cas", "objects"]),
@@ -398,7 +464,7 @@ impl VerifiedNodeStateArchive {
                 &main_slot,
                 bounds.maximum_journal_bytes,
                 true,
-                Some(image.bytes()),
+                if resume_open { None } else { Some(image.bytes()) },
                 None,
                 "database_main",
             )?;
@@ -416,13 +482,34 @@ impl VerifiedNodeStateArchive {
                 let slot = Slot::new(true, &[name]);
                 if index > 0 {
                     if names.iter().any(|actual| actual == name) {
-                        node.admit_file(&slot, 1, true, Some(&[]), None, "database_sidecar")?;
+                        node.admit_file(&slot, if resume_open { bounds.journal_sidecar_bytes as usize } else { 1 },
+                            true, if resume_open { None } else { Some(&[]) }, None, "database_sidecar")?;
                     } else {
                         missing_sidecars.push(name.to_string());
                         continue;
                     }
                 }
                 node.record.database[index] = budget::Key::observed(node.observed[&slot].key()?);
+            }
+            if resume_open {
+                if !missing_sidecars.is_empty() {
+                    return Err(ReconcileError::Invariant("pending adoption all witnessed database originals required"));
+                }
+                let shm = node.observed[&Slot::new(true, &["journal.sqlite-shm"])].bytes()?;
+                if shm == 0 {
+                    // Plan-only recovery proves SQLite has not begun by the
+                    // complete clean main and every still-empty sidecar.
+                    if read_observed(&node.observed[&main_slot], node.execution_deadline)? != image.bytes()
+                        || ["journal.sqlite-wal", "journal.sqlite-journal"].iter().any(|name|
+                            node.observed[&Slot::new(true, &[name])].bytes().ok() != Some(0))
+                    {
+                        return Err(ReconcileError::Invariant("pending adoption plan-only exact clean physical baseline required"));
+                    }
+                } else if shm == bounds.journal_sidecar_bytes {
+                    reopen_existing = true;
+                } else {
+                    return Err(ReconcileError::Invariant("pending adoption witnessed SHM allocation is incomplete"));
+                }
             }
             // An intent-only interruption can resume the identical request
             // while every prior inode and every originally missing sidecar is
@@ -521,6 +608,17 @@ impl VerifiedNodeStateArchive {
                 node.observed.insert(slot, file);
                 resumed_intent = Some(encoded);
             }
+            if let Some(verified) = held_open_plan {
+                verified.verify_originals(&node.record, resumed_intent.as_ref().ok_or(
+                    ReconcileError::Invariant("pending adoption original intent absent"))?)?;
+                let file = &node.observed[&Slot::new(true, &[open_plan::NAME])];
+                node.record.objects.push(budget::Object {
+                    role: "adoption_progress".into(), path: open_plan::NAME.into(),
+                    original: budget::Key::observed(file.key()?), parent: budget::Key::observed(file.parent_key()?),
+                    bytes: verified.bytes().len() as u64, digest: Some(ContentId::hash(verified.bytes())), projected_metadata: None,
+                });
+                open_plan = Some(verified);
+            }
             node.verify_admission_inventory(&missing_sidecars)?;
             // Before any adoption creator, bind the retained original-domain
             // request to the actual held approval and receiver secret. These
@@ -560,13 +658,13 @@ impl VerifiedNodeStateArchive {
                 .try_fold(reserved, |sum, object| sum.checked_add(object.bytes))
                 .and_then(|sum| {
                     sum.checked_add(
-                        3 * completion_frames::MAX_FRAME_BYTES as u64
+                        4 * completion_frames::MAX_FRAME_BYTES as u64
                             + missing_sidecars.len() as u64 * 4096,
                     )
                 })
                 .filter(|sum| *sum <= bounds.maximum_total_bytes.min(budget::MAX_HELD_BYTES));
             if total.is_none()
-                || node.record.objects.len() + 2 * missing_sidecars.len() + 3
+                || node.record.objects.len() + 2 * missing_sidecars.len() + 4
                     > bounds.maximum_creations.min(budget::MAX_OBJECTS)
             {
                 return Err(ReconcileError::ResourceLimit(
@@ -600,6 +698,10 @@ impl VerifiedNodeStateArchive {
             for name in &missing_sidecars {
                 future_object("adoption_progress", sidecar_witness_name(name), 4096);
             }
+            if open_plan.is_none() {
+                future_object("adoption_progress", open_plan::NAME.into(), completion_frames::MAX_FRAME_BYTES as u64);
+                open_plan::VerifiedOpenPlan::admit(&node, &page.summary()?.request_id, inspection, &additional)?;
+            }
             budget::require_future_close(&node.record, &additional, 0)?;
             node.check_execution()
         })();
@@ -611,6 +713,8 @@ impl VerifiedNodeStateArchive {
                 missing_sidecars,
                 request: page.summary().expect("validated page").request_id,
                 resumed_intent,
+                open_plan,
+                reopen_existing,
             }),
             Err(error) => Err(UnixGenerationReacquireFailure {
                 error,
@@ -892,12 +996,18 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
                     .directories
                     .keys()
                     .chain(self.observed.keys())
+                    .chain(self.created.keys())
                     .filter(|slot| slot.data == data && slot.parent() == parent)
                     .map(|slot| slot.name().to_string())
                     .collect::<BTreeSet<_>>();
                 // Absence is checked against a fresh actual directory read,
                 // while the same roots, writer and CAS owners remain held.
                 if parent.parts.is_empty() && data {
+                    for (index, name) in ["journal.sqlite", "journal.sqlite-wal", "journal.sqlite-journal", "journal.sqlite-shm"].iter().enumerate() {
+                        if self.record.database[index].described().inode != 0 {
+                            expected.insert(name.to_string());
+                        }
+                    }
                     for name in missing {
                         expected.remove(name);
                     }
@@ -1036,6 +1146,18 @@ impl<'a, 'n> AdmittedOrdinaryUnixNode<'a, 'n> {
                     });
                 }
             }
+            // All four database identities and all complete original inventory
+            // are signed before the VFS may resize SHM or open/change WAL mode.
+            // The witness excludes its own unknown creator inode.
+            if self.open_plan.is_none() {
+                let plan = open_plan::VerifiedOpenPlan::prepare(&node, &self.request, &intent, self.inspection)?;
+                let slot = Slot::new(true, &[open_plan::NAME]);
+                node.create(&slot, plan.bytes())?;
+                node.record.objects.push(node.describe_created(&slot, "adoption_progress", plan.bytes())?);
+                self.open_plan = Some(plan);
+            }
+            node.verify_admission_inventory(&[])?;
+            crate::fault::checkpoint("unix_adoption_open_plan_durable");
             let mut acquired = std::mem::take(&mut node.pending).into_iter();
             let main = acquired.next().expect("existing original main");
             let mut created = std::mem::take(&mut node.creations).into_iter();
@@ -1055,11 +1177,16 @@ impl<'a, 'n> AdmittedOrdinaryUnixNode<'a, 'n> {
                     )
                 }
             });
-            let io = FreshUnixNativeSqliteIo::adopt_ordinary(
-                main,
-                sidecars,
-                node.locks.pop().expect("actual CAS owner"),
-            )
+            let coordination = node.locks.pop().expect("actual CAS owner");
+            let io = if self.reopen_existing {
+                let [wal, rollback, shm] = sidecars.map(|file| match file {
+                    OrdinaryUnixSqliteSidecar::Existing(file) => file,
+                    OrdinaryUnixSqliteSidecar::Created(_) => unreachable!("authenticated pending adoption has no missing sidecar"),
+                });
+                FreshUnixNativeSqliteIo::reacquire([main, wal, rollback, shm], coordination)
+            } else {
+                FreshUnixNativeSqliteIo::adopt_ordinary(main, sidecars, coordination)
+            }
             .map_err(|failure| {
                 let (error, failure) = failure.into_error_pair();
                 node.io_failures.push(failure);

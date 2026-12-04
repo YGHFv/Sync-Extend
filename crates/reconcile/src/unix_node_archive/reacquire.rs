@@ -13,7 +13,7 @@ use sync_extend_journal::{
 use sync_extend_platform_fs::*;
 mod close;
 mod adopt;
-pub use adopt::AdmittedOrdinaryUnixNode;
+pub use adopt::{AdmittedOrdinaryUnixNode, PendingOrdinaryUnixAdoption};
 mod lineage;
 mod retention;
 mod pruning;
