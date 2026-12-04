@@ -895,6 +895,21 @@ pub async fn client_pull(
     let mut connection = transport_budget
         .connect(&data, address, &identity, &source)
         .await?;
+    let received = client_pull_connected(&mut local, &mut connection, &source, &origin, after, limits).await?;
+    println!("{}", serde_json::to_string(&received)?);
+    Ok(())
+}
+
+/// Shared exact receive chain: callers may select a source only before this point.
+pub(super) async fn client_pull_connected(
+    local: &mut sync_extend_reconcile::LocalSpace,
+    connection: &mut Connection,
+    source: &PeerIdentity,
+    origin: &PeerIdentity,
+    after: u64,
+    limits: &sync_extend_core_model::limits::LocalLimits,
+) -> Result<serde_json::Value> {
+    let identity = local.transport_identity()?;
     connection
         .send_json_with_permit(
             connection.reserve_outgoing_json(ProducerKind::StoragePageControl)?,
@@ -1025,8 +1040,7 @@ pub async fn client_pull(
         return Err("client storage final page identity differs".into());
     }
     connection.finish().await?;
-    println!("{}", serde_json::to_string(&received)?);
-    Ok(())
+    Ok(serde_json::to_value(received)?)
 }
 
 pub async fn push_with_snapshot(

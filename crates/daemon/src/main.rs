@@ -26,6 +26,7 @@ mod recovery;
 mod restore_preview_cli;
 mod shutdown;
 mod storage;
+mod storage_pull_plan;
 mod storage_retirement_cli;
 #[cfg(target_os = "linux")]
 mod storage_migration_cli;
@@ -306,6 +307,14 @@ enum Command {
         address: std::net::SocketAddr,
         #[arg(long)]
         after_sequence: u64,
+    },
+    /// Try an explicit finite storage plan; fallback only before signed application Hello.
+    StorageClientPullPlan {
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Private bounded JSON; every candidate requires its own signed, initialized budget.
+        #[arg(long)]
+        plan: PathBuf,
     },
     /// Resume one exact forwarded operation with the existing native transaction driver.
     StorageClientApply {
@@ -2183,6 +2192,9 @@ async fn execute(
                 &transport_budget,
             )
             .await?;
+        }
+        Command::StorageClientPullPlan { data_dir, plan } => {
+            storage_pull_plan::run(data_dir, plan, &limits).await?;
         }
         Command::StorageClientApply {
             data_dir,

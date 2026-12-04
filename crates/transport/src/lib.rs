@@ -75,6 +75,14 @@ pub use original_page::{
 pub use signed::{Hello, Receipt, ReceiptState, SignedHello, SignedOperation, SignedReceipt};
 pub use wire::{FileOffer, FileRequest, FileResponse, SignedFileOffer, MAX_OFFER_BYTES};
 
+/// Outgoing QUIC establishment only, before any signed application Hello.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectNetworkFailure {
+    Reset,
+    Timeout,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum TransportError {
     #[error("transport I/O failed: {0}")]
@@ -97,6 +105,8 @@ pub enum TransportError {
     Protocol(&'static str),
     #[error("QUIC connection failed: {0}")]
     Connection(String),
+    #[error("outgoing QUIC connection network failure before application Hello: {0:?}")]
+    ConnectNetwork(ConnectNetworkFailure),
     #[cfg(target_os = "linux")]
     #[error("original QUIC driver failed to join: {0}")]
     OriginalDriverJoin(#[source] tokio::task::JoinError),

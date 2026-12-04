@@ -30,6 +30,33 @@ fn connect_error(error: quinn::ConnectionError) -> TransportError {
     }
 }
 
+fn outgoing_connect_error(error: quinn::ConnectionError) -> TransportError {
+    match error {
+        quinn::ConnectionError::Reset =>
+            TransportError::ConnectNetwork(crate::ConnectNetworkFailure::Reset),
+        quinn::ConnectionError::TimedOut =>
+            TransportError::ConnectNetwork(crate::ConnectNetworkFailure::Timeout),
+        // ApplicationClosed, transport/TLS failure and local errors are never
+        // candidates for automatic source fallback, irrespective of their text.
+        other => connect_error(other),
+    }
+}
+
+/// Dropping an unfinished/cancelled outgoing attempt must close its endpoint.
+/// The successful Connection becomes its sole lifecycle authority after disarm.
+struct ConnectingEndpoint {
+    endpoint: Endpoint,
+    armed: bool,
+}
+
+impl Drop for ConnectingEndpoint {
+    fn drop(&mut self) {
+        if self.armed {
+            self.endpoint.close(0u32.into(), b"outgoing attempt ended");
+        }
+    }
+}
+
 fn transport() -> Arc<quinn::TransportConfig> {
     let mut config = quinn::TransportConfig::default();
     config.max_concurrent_uni_streams(0u8.into());
@@ -162,6 +189,34 @@ impl Connection {
         peer: &PeerIdentity,
         budget: Option<Arc<ApplicationBudget>>,
     ) -> Result<Self> {
+        // Keep legacy callers' timeout and error categories. Typed pre-Hello
+        // retry outcomes are opt-in through the bounded connection entry point.
+        Self::connect_inner(address, identity, peer, budget, IO_TIMEOUT, false).await
+    }
+
+    /// A caller-selected finite QUIC-establishment timeout. This does not
+    /// classify signed Hello, application frames or stream errors as retryable.
+    pub async fn connect_with_budget_timeout(
+        address: SocketAddr,
+        identity: &TransportIdentity,
+        peer: &PeerIdentity,
+        budget: Option<Arc<ApplicationBudget>>,
+        timeout: Duration,
+    ) -> Result<Self> {
+        if timeout.is_zero() || timeout > IO_TIMEOUT {
+            return Err(TransportError::Limit("outgoing connection timeout"));
+        }
+        Self::connect_inner(address, identity, peer, budget, timeout, true).await
+    }
+
+    async fn connect_inner(
+        address: SocketAddr,
+        identity: &TransportIdentity,
+        peer: &PeerIdentity,
+        budget: Option<Arc<ApplicationBudget>>,
+        timeout: Duration,
+        typed_network_error: bool,
+    ) -> Result<Self> {
         if let Some(budget) = &budget {
             budget.verify_connection(identity, peer)?;
         }
@@ -171,6 +226,7 @@ impl Connection {
             "[::]:0"
         };
         let mut endpoint = Endpoint::client(bind.parse().map_err(protocol)?)?;
+        let mut guard = ConnectingEndpoint { endpoint: endpoint.clone(), armed: true };
         let crypto = QuicClientConfig::try_from(tls::client(identity, peer)?).map_err(protocol)?;
         let mut config = quinn::ClientConfig::new(Arc::new(crypto));
         config.transport_config(transport());
@@ -178,15 +234,19 @@ impl Connection {
         let connecting = endpoint
             .connect(address, "sync-extend.local")
             .map_err(protocol)?;
-        let connection = tokio::time::timeout(IO_TIMEOUT, connecting)
+        let connection = tokio::time::timeout(timeout, connecting)
             .await
-            .map_err(|_| TransportError::Protocol("handshake timeout"))?
-            .map_err(connect_error)?;
+            .map_err(|_| if typed_network_error {
+                TransportError::ConnectNetwork(crate::ConnectNetworkFailure::Timeout)
+            } else { TransportError::Protocol("handshake timeout") })?
+            .map_err(|error| if typed_network_error { outgoing_connect_error(error) } else { connect_error(error) })?;
         let (send, receive) = connection.open_bi().await.map_err(protocol)?;
-        Self::establish(
+        let result = Self::establish(
             endpoint, connection, send, receive, identity, peer, true, budget,
         )
-        .await
+        .await?;
+        guard.armed = false;
+        Ok(result)
     }
 
     async fn establish(
@@ -273,6 +333,17 @@ impl Connection {
     }
     pub fn channel_binding(&self) -> &ContentId {
         &self.channel_binding
+    }
+
+    /// Close one outgoing attempt's dedicated endpoint, including cancellation
+    /// after authenticated application exchange. Never closes a server listener.
+    pub fn close_outgoing_endpoint(&self) -> Result<()> {
+        if !self.initiated {
+            return Err(TransportError::Protocol("outgoing endpoint close requires initiator"));
+        }
+        self.connection.close(0u32.into(), b"outgoing invocation ended");
+        self._endpoint.close(0u32.into(), b"outgoing invocation ended");
+        Ok(())
     }
 
     /// Wait for peer transport acknowledgement before closing the connection.

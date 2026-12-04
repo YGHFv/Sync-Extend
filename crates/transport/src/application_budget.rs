@@ -232,7 +232,7 @@ pub struct ApplicationBudget {
     policy: TransportAttemptPolicy,
     fingerprint: ContentId,
     sender: mpsc::SyncSender<Envelope>,
-    closed: Mutex<mpsc::Receiver<()>>,
+    closed: Mutex<mpsc::Receiver<Result<()>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -369,15 +369,14 @@ impl ApplicationBudget {
                     Ok(ledger) => ledger,
                     Err(error) => {
                         let _ = ready.send(Err(error));
-                        let _ = stopped.send(());
+                        let _ = stopped.send(Ok(()));
                         return;
                     }
                 };
                 let status = ledger.status();
                 let success = status.is_ok();
                 if ready.send(status).is_err() || !success {
-                    drop(ledger);
-                    let _ = stopped.send(());
+                    let _ = stopped.send(ledger.close());
                     return;
                 }
                 while let Ok(envelope) = receiver.recv() {
@@ -396,8 +395,7 @@ impl ApplicationBudget {
                         let _ = reply.send(result);
                     }
                 }
-                drop(ledger);
-                let _ = stopped.send(());
+                let _ = stopped.send(ledger.close());
             })
             .map_err(budget_error)?;
         let status = startup.recv_timeout(WORKER_WAIT).map_err(budget_error)?;
@@ -480,10 +478,28 @@ impl ApplicationBudget {
             _ => Err(budget_error("private application status policy differs")),
         }
     }
+
+    /// Stop and join an exclusively owned issuer before selecting another peer.
+    /// Failure never grants permission to continue with a replacement issuer.
+    pub fn close(self: Arc<Self>) -> Result<()> {
+        let mut owned = Arc::try_unwrap(self)
+            .map_err(|_| budget_error("application issuer still has live users"))?;
+        owned.sender.try_send(Envelope { request: WorkerRequest::Stop, reply: None })
+            .map_err(budget_error)?;
+        let terminal = owned.closed.get_mut().map_err(budget_error)?
+            .recv_timeout(WORKER_WAIT).map_err(budget_error)?;
+        let worker = owned.worker.get_mut().map_err(budget_error)?
+            .take().ok_or_else(|| budget_error("application issuer already closed"))?;
+        worker.join().map_err(|_| budget_error("application issuer worker panicked"))?;
+        terminal
+    }
 }
 
 impl Drop for ApplicationBudget {
     fn drop(&mut self) {
+        if self.worker.get_mut().is_ok_and(|worker| worker.is_none()) {
+            return;
+        }
         let _ = self.sender.try_send(Envelope {
             request: WorkerRequest::Stop,
             reply: None,

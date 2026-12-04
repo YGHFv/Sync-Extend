@@ -100,6 +100,38 @@ fn restore_writer_close_checkpoint(connection: &Connection) -> Result<()> {
 }
 
 impl Ledger {
+    /// The issuer's explicit terminal result is the actual SQLite/native close,
+    /// not merely termination of the Rust worker thread.
+    pub(crate) fn close(self) -> Result<()> {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            // The compatibility method retains an uncertain original connection
+            // and VFS, and reports actual native descriptor-close refusals.
+            self.connection.close().map(|_| ()).map_err(budget_error)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android")))]
+        {
+            let Self { connection, #[cfg(windows)] files, .. } = self;
+            match connection.close() {
+                Ok(()) => {
+                    #[cfg(windows)]
+                    drop(files);
+                    Ok(())
+                }
+                Err((connection, error)) => {
+                    let refusal = budget_error(error);
+                    // Keep the exact busy SQLite child and its guarded Windows
+                    // files/parents together; Drop is not a close receipt.
+                    #[cfg(windows)]
+                    std::mem::forget((connection, files));
+                    #[cfg(not(windows))]
+                    std::mem::forget(connection);
+                    Err(refusal)
+                }
+            }
+        }
+    }
+
     #[cfg(any(target_os = "linux", target_os = "android"))]
     pub(crate) fn open_unix(
         signed: SignedTransportAttemptPolicy,
