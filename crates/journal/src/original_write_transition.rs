@@ -1539,6 +1539,9 @@ pub struct RecoveredRetentionPlan {
     outcome: RecoveredMetadataOutcome,
 }
 impl RecoveredRetentionPlan {
+    pub fn pending_gc_custody(&self) -> Option<&RecoveredGcCustody> {
+        match &self.outcome { RecoveredMetadataOutcome::GcCustody(step) => Some(step), _ => None }
+    }
     pub fn pending_exact_disposition(&self) -> Option<&RecoveredGcCustody> {
         match &self.outcome {
             RecoveredMetadataOutcome::GcCustody(step) if step.phase == RecoveredGcCustodyPhase::Dispose => Some(step),

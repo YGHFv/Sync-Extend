@@ -79,6 +79,13 @@ fn witness_name(parent: &SpaceId, fresh: &SpaceId) -> String {
     format!("gc-opened-{parent}-{fresh}.json")
 }
 
+pub(super) fn verify_dml_epoch(archive:&super::super::VerifiedNodeStateArchive,dir:&LockedDirectory,parent:&HistoryChain8Record,fresh:&SpaceId,step:&RecoveredGcCustody,epoch:&HistoryRestartObject)->Result<()> {
+    let file=dir.reacquire_existing_node_read_file(&witness_name(&parent.session,fresh))?;
+    let w:EpochWitness=verified_receipt(archive,"recovered-gc-epoch-v1",&file.exact_bytes(65536)?)?;
+    if w.version!=2 || w.parent!=parent.session || w.archive!=parent.archive || w.fresh!=*fresh || w.keys!=parent.native_keys || w.main!=parent.main || w.prior_shm!=parent.shm || w.originals[2].0!=epoch.key || w.step.execution!=step.execution || w.step.quarantine!=step.quarantine || w.step.phase!=step.phase || w.step.disposal!=step.disposal{return Err(ReconcileError::Invariant("GC SQL original signed epoch differs"));}
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn verify_session_commit_intent(archive:&super::super::VerifiedNodeStateArchive,dir:&LockedDirectory,parent:&HistoryChain8Record,fresh:&SpaceId,phase:sync_extend_journal::RecoveredGcCustodyPhase,execution:&sync_extend_core_model::EntryId,content:&ContentId,max_bytes:u32)->Result<()> {
     let invalid=||ReconcileError::Invariant("GC session commit original epoch or request differs");

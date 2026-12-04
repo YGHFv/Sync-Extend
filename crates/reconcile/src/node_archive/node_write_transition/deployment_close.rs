@@ -291,6 +291,7 @@ impl FreshRecoveredNodeWalV2Session {
             mutation_observation_closed,
             mutation_observation_failed,
             confirmed_disposition: _,
+            gc_request_limit: _,
         } = self;
         let ReacquiredClosedNodeLockedReadScope {
             read,

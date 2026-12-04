@@ -2,7 +2,7 @@ use super::*;
 
 /// The only user transaction in this epoch was the fixed-length session compare-and-set.
 /// Verify its exact native checkpoint against the signed predecessor, including unused pages.
-pub(super) fn verify_checkpoint(
+pub(in super::super) fn verify_checkpoint(
     main: &[u8],
     parent: &HistoryChain8Record,
     fresh: &SpaceId,

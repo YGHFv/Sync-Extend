@@ -1,7 +1,7 @@
 //! Recovered history operations issued only inside an exact live native owner.
 #[path="recovered_gc_custody.rs"]
 pub(super) mod custody;
-use super::{
+use super::{gc_dml,
     FreshRecoveredNodeWalV2Session, HistoryChain8Record, HistoryRestartObject,
     LoadedHistoryGeneration, ReacquiredClosedNodeLockedReadScope, ReacquiredFile, ReconcileError,
     Result,
@@ -168,6 +168,11 @@ struct MetadataScope<'a> {
     source_image: &'a ContentId,
     source_inventory: &'a ContentId,
     root: &'a SnapshotId,
+}
+
+pub(super) fn dml_close_metadata(step:&sync_extend_journal::RecoveredGcCustody,generation:u32,parent:&HistoryRestartObject,before:&JournalBackupImage,receipt:&HistoryRestartObject,after:&ContentId,space:&SpaceId,bounds:NodeInspectionBounds)->Result<RecoveredMetadataCloseEvidence>{
+    let source_inventory=before.recovered_history_tables(space,bounds)?.catalog_digest;
+    Ok(RecoveredMetadataCloseEvidence{version:1,metadata_count:1,generation,source_history_receipt:parent.digest.clone(),source_image:ContentId::hash(before.bytes()),source_inventory,receipt:(receipt.name.clone(),receipt.digest.clone(),receipt.bytes),operation:MetadataOperation::GcCustody,object_id:step.execution.execution_id.clone(),final_image:after.clone()})
 }
 
 fn metadata_pair(bytes: &[u8]) -> Result<MetadataReceiptPair> {
@@ -908,7 +913,7 @@ impl VerifiedNodeStateArchive {
         }
         let path=candidate.ok_or(ReconcileError::Invariant("GC retry closed successor absent"))?;
         let retry=CustodyRetry{predecessor:previous,generation,phase,execution,content,max_object_bytes,publication:None};
-        self.open_or_inspect_history_chain8(worktree,data,original_frames,ledger,&path,bounds,ledger_bounds,false,None,None,Some(&retry))?;
+        self.open_or_inspect_history_chain8(worktree,data,original_frames,ledger,&path,bounds,ledger_bounds,false,None,None,Some(&retry),None)?;
         Ok(path)
     }
 }
@@ -1368,6 +1373,9 @@ impl FreshRecoveredNodeWalV2Session {
             .write_all(&(intention.len() as u32).to_le_bytes())?;
         receipt.writer().write_all(&intention)?;
         receipt.writer().sync_all()?;
+        if let Some(step)=plan.pending_gc_custody().filter(|s|gc_dml::supported(s.phase)) {
+            gc_dml::record(self,&receipt,step)?;
+        }
         crate::fault::checkpoint("recovered_retention_intended_before_sql");
         if let Some(step) = plan.pending_exact_disposition() {
             if self.confirmed_disposition.as_ref()

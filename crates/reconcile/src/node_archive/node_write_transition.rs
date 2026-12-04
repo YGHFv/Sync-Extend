@@ -1894,12 +1894,12 @@ impl super::VerifiedNodeStateArchive {
                 return Err(ReconcileError::Invariant("WAL2 exact SHM key bytes"));
             }
         }
-        let checkpoint = fresh_evidence.and_then(|e|e.history_admission.as_ref()).and_then(|a|a.checkpoint.as_ref());
-        let bytes = if let Some(proof)=checkpoint {
-            for (name,digest) in ["journal.sqlite","journal.sqlite-wal","journal.sqlite-journal","journal.sqlite-shm"].into_iter().zip(&proof.observed) {
+        let source = fresh_evidence.and_then(|e|e.history_admission.as_ref()).and_then(|a|a.checkpoint.as_ref().map(|p|(&p.observed,&p.parent_image)).or_else(||a.dml.as_ref().map(|p|(&p.observed,&p.parent_image))));
+        let bytes = if let Some((observed,previous))=source {
+            for (name,digest) in ["journal.sqlite","journal.sqlite-wal","journal.sqlite-journal","journal.sqlite-shm"].into_iter().zip(observed) {
                 if !files.iter().any(|f| f.path==data.join(name) && &f.digest==digest) {return Err(ReconcileError::Invariant("GC checkpoint native admission changed"));}
             }
-            proof.parent_image.clone()
+            previous.clone()
         } else {main.file.exact_bytes(scope.max_main_bytes)?};
         let image = sync_extend_journal::JournalBackupImage::from_current_node_image(
             bytes.clone(),
@@ -3909,6 +3909,7 @@ struct RecoveredVerificationKey {
     committed: bool,
 }
 pub struct FreshRecoveredNodeWalV2Session {
+    gc_request_limit: Option<(u32,super::LedgerBounds)>,
     separated_deployment_configs: Option<crate::SeparatedDeploymentNodeConfigs>,
     read: ReacquiredClosedNodeLockedReadScope,
     native: sync_extend_journal::FreshNativeWalConnection,
@@ -4425,6 +4426,7 @@ impl super::VerifiedNodeStateArchive {
         let native_keys = native.all_native_keys()?.map(|key| key.to_string());
         let before_rows = read.read.rows.clone();
         let mut result = FreshRecoveredNodeWalV2Session {
+            gc_request_limit: None,
             separated_deployment_configs: None,
             created_work_directories: std::collections::BTreeMap::new(),
             read,
@@ -4811,6 +4813,7 @@ impl super::VerifiedNodeStateArchive {
         let native_keys = native.all_native_keys()?.map(|key| key.to_string());
         let before_rows = read.read.rows.clone();
         let mut result = FreshRecoveredNodeWalV2Session {
+            gc_request_limit: None,
             separated_deployment_configs: None,
             created_work_directories: std::collections::BTreeMap::new(),
             read,
@@ -6285,6 +6288,7 @@ impl super::VerifiedNodeStateArchive {
 
 // This new admission is never deserialized from caller input or a classification.
 struct RecoveredHistoryAdmission {
+    dml: Option<gc_dml::Committed>,
     checkpoint: Option<gc_session_commit::retry::CheckpointRetry>,
     gc_tmp: Vec<HistoryCurrentObject>,
     mutable_gc_slot: Option<PathBuf>,
@@ -6296,6 +6300,7 @@ struct RecoveredHistoryAdmission {
 }
 
 enum RecoveredHistoryOpen {
+    RecoveredGc(PathBuf,sync_extend_journal::RecoveredGcCustody),
     Writer(FreshRecoveredNodeWalV2Session),
     Inspected,
     NeedsCheckpoint(u32),
@@ -6994,6 +6999,7 @@ impl super::VerifiedNodeStateArchive {
             wal_shm: Some((record.native_keys[3].clone(), record.shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
                 checkpoint: None,
+                dml: None,
                 exclusive_cas: false,
                 gc_tmp: Vec::new(),
                 mutable_gc_slot: None,
@@ -7174,6 +7180,7 @@ impl super::VerifiedNodeStateArchive {
         let native_keys = native.all_native_keys()?.map(|key| key.to_string());
         let before_rows = read.read.rows.clone();
         let mut result = FreshRecoveredNodeWalV2Session {
+            gc_request_limit: None,
             separated_deployment_configs: None,
             created_work_directories: std::collections::BTreeMap::new(),
             read,
@@ -8552,12 +8559,16 @@ impl FreshRecoveredNodeWalV2Session {
             }
         }
         self.poisoned = true;
-        let mut creator = external
-            .file
-            .create_new_file(&format!("node-history-baseline-{}.image", self.fresh))?;
-        creator.writer().write_all(&self.history_baseline)?;
-        creator.writer().sync_all()?;
-        let baseline = self.retain_history_creation(creator, 64 * 1024 * 1024)?;
+        let baseline_name=format!("node-history-baseline-{}.image",self.fresh);
+        let baseline=if let Some(file)=self.retained_history_evidence.iter().find(|f|f.path.file_name().and_then(|n|n.to_str())==Some(baseline_name.as_str())) {
+            if file.file.exact_bytes(self.history_baseline.len() as u64)?!=self.history_baseline {return Err(ReconcileError::Invariant("GC retained transaction baseline changed"));}
+            history_object(file)?
+        }else{
+            let mut creator=external.file.create_new_file(&baseline_name)?;
+            creator.writer().write_all(&self.history_baseline)?;
+            creator.writer().sync_all()?;
+            self.retain_history_creation(creator,64*1024*1024)?
+        };
         let root = self.read.read.manifest.root()?;
         let mut record = HistoryChain8Record {
             version: 8,
@@ -9236,7 +9247,7 @@ impl super::VerifiedNodeStateArchive {
         operation_preflight: Option<RecoveredHistoryOperation<'_>>,
         separated_configs: Option<&crate::SeparatedDeploymentNodeConfigs>,
     ) -> Result<FreshRecoveredNodeWalV2Session> {
-        let open=||self.open_or_inspect_history_chain8(worktree,data,original_frames,restore_ledger,chain_frames,bounds,ledger_bounds,mutation_requested,operation_preflight,separated_configs,None);
+        let open=||self.open_or_inspect_history_chain8(worktree,data,original_frames,restore_ledger,chain_frames,bounds,ledger_bounds,mutation_requested,operation_preflight,separated_configs,None,None);
         match (open()?,operation_preflight) {
             (RecoveredHistoryOpen::Writer(session),_)=>Ok(session),
             (RecoveredHistoryOpen::NeedsCheckpoint(generation),Some(RecoveredHistoryOperation::GcCustody{phase,execution,content,max_object_bytes}))=>{
@@ -9248,7 +9259,7 @@ impl super::VerifiedNodeStateArchive {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn open_or_inspect_history_chain8(&self,worktree:&std::path::Path,data:&std::path::Path,original_frames:&std::path::Path,restore_ledger:&std::path::Path,chain_frames:&std::path::Path,bounds:sync_extend_journal::NodeInspectionBounds, ledger_bounds:super::LedgerBounds,mutation_requested:bool,operation_preflight:Option<RecoveredHistoryOperation<'_>>,separated_configs:Option<&crate::SeparatedDeploymentNodeConfigs>,retry:Option<&live_retention::CustodyRetry<'_>>)->Result<RecoveredHistoryOpen> {
+    fn open_or_inspect_history_chain8(&self,worktree:&std::path::Path,data:&std::path::Path,original_frames:&std::path::Path,restore_ledger:&std::path::Path,chain_frames:&std::path::Path,bounds:sync_extend_journal::NodeInspectionBounds, ledger_bounds:super::LedgerBounds,mutation_requested:bool,operation_preflight:Option<RecoveredHistoryOperation<'_>>,separated_configs:Option<&crate::SeparatedDeploymentNodeConfigs>,retry:Option<&live_retention::CustodyRetry<'_>>,dml_generation:Option<u32>)->Result<RecoveredHistoryOpen> {
         let parent = original_frames
             .parent()
             .ok_or(ReconcileError::Invariant("history chain external parent"))?;
@@ -9541,6 +9552,7 @@ impl super::VerifiedNodeStateArchive {
                 || name.starts_with("gc-publish-")
                 || name.starts_with("gc-close-anchor-")
                 || name.starts_with("gc-native-commit-")
+                || name.starts_with("gc-sql-intent-")
             {
                 let metadata = std::fs::symlink_metadata(item.path())?;
                 let maximum = if name.ends_with(".shm") || (name.starts_with("gc-publish-") && name.ends_with(".frames")) {
@@ -9584,10 +9596,14 @@ impl super::VerifiedNodeStateArchive {
                 "GC interrupted evidence original aggregate bound",
             ));
         }
-        let checkpoint = if let (Some(step),Some(RecoveredHistoryOperation::GcCustody{max_object_bytes,..}))=(&pending_move,operation_preflight.as_ref()) {
+        let dml=if let Some(generation)=dml_generation {
+            if generation as usize!=generations.len()+1{return Err(ReconcileError::Invariant("GC SQL descriptor generation differs"));}
+            Some(gc_dml::inspect(self,held,&record,&head_object,&unknown,operation_preflight.as_ref(),generations.len()+1,data,&scope,ledger_bounds,bounds)?.ok_or(ReconcileError::Invariant("GC SQL original interrupted session absent"))?)
+        }else{None};
+        let checkpoint = if dml.is_some() {None} else if let (Some(step),Some(RecoveredHistoryOperation::GcCustody{max_object_bytes,..}))=(&pending_move,operation_preflight.as_ref()) {
             gc_session_commit::retry::inspect(self,held,&record,retained.get(head_name).ok_or(ReconcileError::Invariant("GC original head absent"))?,generations.len()+1,data,&scope,bounds,ledger_bounds,step,*max_object_bytes,&unknown)?
         } else {None};
-        let mut interrupted = if unknown.is_empty() {
+        let mut interrupted = if unknown.is_empty() || dml.is_some() {
             None
         } else {
             let step = pending_move.as_ref().ok_or(ReconcileError::Invariant(
@@ -9597,7 +9613,7 @@ impl super::VerifiedNodeStateArchive {
                 self, held, &record, step, &unknown, checkpoint.as_ref().map(|p|&p.session),
             )?)
         };
-        let admission_shm = if let Some(attempt) = &interrupted {
+        let admission_shm = if let Some(proof)=&dml {proof.observed[3].clone()} else if let Some(attempt) = &interrupted {
             let held_data = super::external::hold_ancestors(data)?;
             let probe = held_data
                 .last()
@@ -9675,6 +9691,7 @@ impl super::VerifiedNodeStateArchive {
             wal_shm: Some((record.native_keys[3].clone(), admission_shm.clone())),
             history_admission: Some(RecoveredHistoryAdmission {
                 checkpoint,
+                dml,
                 exclusive_cas: retry.is_some_and(|r|r.publication.is_some()) || matches!(operation_preflight, Some(RecoveredHistoryOperation::AdmitGcExecution { .. } | RecoveredHistoryOperation::GcCustody { .. })),
                 gc_tmp,
                 mutable_gc_slot: match &operation_preflight {
@@ -9746,7 +9763,8 @@ impl super::VerifiedNodeStateArchive {
         }
         read.metadata_observations = record.current_objects.clone();
         let checkpoint=admission.history_admission.as_ref().and_then(|a|a.checkpoint.as_ref());
-        let main = if let Some(proof)=checkpoint {proof.parent_image.clone()} else {read
+        let dml=admission.history_admission.as_ref().and_then(|a|a.dml.as_ref());
+        let main = if let Some(proof)=dml {proof.parent_image.clone()}else if let Some(proof)=checkpoint {proof.parent_image.clone()} else {read
             .read
             .files
             .iter()
@@ -9770,6 +9788,10 @@ impl super::VerifiedNodeStateArchive {
         read.external.extend(owner_evidence);
         read.locks.extend(owner_locks);
         read.verify()?;
+        if let Some(proof)=dml {
+            let step=pending_move.as_ref().ok_or(ReconcileError::Invariant("GC interrupted committed source step missing"))?;
+            return proof.finish(self,held,parent,&record,step,read,current_objects,&scope,bounds);
+        }
         if let Some(operation) = operation_preflight {
             live_retention::preflight_operation(
                 self,
@@ -10063,6 +10085,7 @@ impl super::VerifiedNodeStateArchive {
         let native_keys = native.all_native_keys()?.map(|key| key.to_string());
         let before_rows = read.read.rows.clone();
         let mut result = FreshRecoveredNodeWalV2Session {
+            gc_request_limit: match operation_preflight { Some(RecoveredHistoryOperation::GcCustody{max_object_bytes,..}) => Some((max_object_bytes,ledger_bounds)), _ => None },
             separated_deployment_configs: None,
             created_work_directories: std::collections::BTreeMap::new(),
             read,
@@ -10127,6 +10150,9 @@ mod gc_epoch_retry;
 mod gc_publication;
 #[path="gc_session_commit.rs"]
 mod gc_session_commit;
+#[cfg(windows)]
+#[path="gc_dml.rs"]
+mod gc_dml;
 #[cfg(windows)]
 pub use live_retention::RecoveredHistoryOperation;
 

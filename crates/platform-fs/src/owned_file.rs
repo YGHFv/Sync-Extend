@@ -1014,6 +1014,16 @@ impl LockedDirectory {
         if file.exact_bytes(1024*1024)?!=complete{return Err(super::invalid("original chain publication readback differs"));}
         Ok(())
     }
+    pub fn append_recovered_gc_frame(&self,name:&str,original_key:&str,expected:&[u8],complete:&[u8])->io::Result<()> {
+        use std::os::windows::fs::FileExt;
+        let session=name.strip_prefix("node-recovered-retention-").and_then(|n|n.strip_suffix("-0.frames")).or_else(||name.strip_prefix("node-recovered-wal-").and_then(|n|n.strip_suffix(".frames")));
+        if session.is_none_or(|n|n.len()!=32 || !n.bytes().all(|b|b.is_ascii_hexdigit())) || expected.len()<4 || !complete.starts_with(expected) || complete.len()>256*1024{return Err(super::invalid("GC recovery immutable frame scope"));}
+        let file=self.open_existing_exclusive_file(name)?;
+        if file.key()?.to_string()!=original_key || file.exact_bytes(256*1024)?!=expected{return Err(super::invalid("GC recovery frame original differs"));}
+        let mut offset=expected.len();while offset<complete.len(){let n=file.file.seek_write(&complete[offset..],offset as u64)?;if n==0{return Err(io::ErrorKind::WriteZero.into());}offset+=n;}
+        file.file.sync_all()?;
+        if file.exact_bytes(256*1024)?!=complete{return Err(super::invalid("GC recovery frame readback differs"));}Ok(())
+    }
     fn open_existing_exclusive_file(&self,name:&str)->io::Result<ReacquiredNodeFile>{
         use std::os::windows::io::{AsRawHandle, FromRawHandle};
         use windows_sys::{

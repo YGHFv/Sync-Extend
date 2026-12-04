@@ -4,7 +4,7 @@ use sync_extend_core_model::EntryId;
 use sync_extend_journal::{JournalBackupImage, NodeInspectionBounds, RecoveredGcCustodyPhase};
 
 #[path = "gc_session_rewind.rs"]
-mod rewind;
+pub(super) mod rewind;
 #[path = "gc_session_checkpoint_retry.rs"]
 pub(super) mod retry;
 

@@ -312,7 +312,22 @@ impl super::super::VerifiedNodeStateArchive {
             }
         }
         let Some((fresh, anchor)) = found else {
-            return Ok(None);
+            let stem=format!("gc-sql-intent-{previous_id}-");
+            let mut pending=false;
+            for (index,entry) in std::fs::read_dir(parent)?.enumerate(){
+                if index as u64>=ledger_bounds.max_records{return Err(ReconcileError::ResourceLimit("GC SQL publication record count"));}
+                let name=entry?.file_name();
+                let Some(id)=name.to_str().and_then(|n|n.strip_prefix(&stem)).and_then(|n|n.strip_suffix(".json")) else{continue;};
+                let session:SpaceId=id.parse()?;
+                if !parent.join(format!("node-history-chain8-{session}.frames")).try_exists()? {
+                    if pending {return Err(ReconcileError::Invariant("ambiguous interrupted GC SQL sessions"));}pending=true;
+                }
+            }
+            if !pending{return Ok(None);}
+            let operation=RecoveredHistoryOperation::GcCustody{phase,execution,content,max_object_bytes:max_bytes};
+            let result=self.open_or_inspect_history_chain8(worktree,data,original_frames,ledger,previous,bounds,ledger_bounds,true,Some(operation),None,None,Some(generation))?;
+            let RecoveredHistoryOpen::RecoveredGc(path,step)=result else{return Err(ReconcileError::Invariant("GC interrupted SQL publication absent"));};
+            return Ok(Some((path,step)));
         };
         let tag = format!("{stem}{fresh}");
         let limit = MAX
@@ -417,6 +432,7 @@ impl super::super::VerifiedNodeStateArchive {
             None,
             None,
             Some(&retry),
+            None,
         )?;
         Ok(Some((path, publication.descriptor.step)))
     }
