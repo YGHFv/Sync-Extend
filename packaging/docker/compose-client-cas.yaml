@@ -1,0 +1,15 @@
+# Add to compose.yaml for the /state/client deployment, including its WebDAV profiles.
+# Set SYNCEXTEND_CLIENT_CAS to the absolute host directory for this client's CAS.
+# For an existing client, stop it, transfer its complete cas directory to the
+# bind source, then leave an empty mountpoint at $SYNCEXTEND_STATE/client/cas.
+# Both directories must be private to container UID 65532. Include the same
+# overlay for future starts and maintenance commands on this client.
+# docker compose -f compose.yaml -f compose-client-cas.yaml up -d
+services:
+  sync:
+    volumes:
+      - type: bind
+        source: ${SYNCEXTEND_CLIENT_CAS:?Set the existing private client CAS directory}
+        target: /state/client/cas
+        bind:
+          create_host_path: false
