@@ -394,15 +394,12 @@ impl super::super::VerifiedNodeStateArchive {
             "gc-native-commit-{}-{}.json",
             proof.native.predecessor, proof.native.session
         );
+        let receipt_limit=65536.min(ledger_bounds.max_record_bytes).min(ledger_bounds.max_content_bytes);
         let published = match held.reacquire_existing_node_read_file(&name) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let signed = super::gc_epoch_retry::signed_receipt(self, domain, &proof)?;
-                if signed.len() as u64
-                    > 65536
-                        .min(ledger_bounds.max_record_bytes)
-                        .min(ledger_bounds.max_content_bytes)
-                {
+                if signed.len() as u64 > receipt_limit {
                     return Err(invalid());
                 }
                 let mut writer = held
@@ -418,7 +415,7 @@ impl super::super::VerifiedNodeStateArchive {
             Err(e) => return Err(e.into()),
         };
         let existing: CommitHandoff =
-            super::gc_epoch_retry::verified_receipt(self, domain, &published.exact_bytes(65536)?)?;
+            super::gc_epoch_retry::verified_receipt(self, domain, &published.exact_bytes(receipt_limit)?)?;
         if proof != existing {
             return Err(invalid());
         }
