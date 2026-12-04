@@ -794,7 +794,7 @@ function Start-ClientExportWorker([bool]$Apply) {
         Set-ClientExportAuthority $null
         $null = $worker.AddCommand((Join-Path $PSScriptRoot 'manage-user.ps1'))
         foreach ($key in $parameters.Keys) { $null = $worker.AddParameter($key, $parameters[$key]) }
-        $e.Worker = @{ Instance = $worker; Handle = $worker.BeginInvoke(); Apply = $Apply; RequestPath = $requestPath }
+        $e.Worker = @{ Instance = $worker; Handle = $worker.BeginInvoke(); Apply = $Apply; RequestPath = $requestPath; Epoch = $e.Epoch }
         $e.Form.UseWaitCursor = $true
         $e.Select.Enabled = $false; $e.Load.Enabled = $false; $e.Path.Enabled = $false
         $e.Writable.Enabled = $false; $e.Accounts.Enabled = $false
@@ -822,15 +822,22 @@ function Complete-ClientExportWorker {
         $e.Path.Enabled = $true; $e.Writable.Enabled = $true; $e.Accounts.Enabled = $true
     }
     Set-ClientExportAuthority $null
+    if ($w.Apply) {
+        # Any completed apply may have published before its response failed.
+        # Drop historical cards before considering even timeout/close failures.
+        $lists['WebDAV'].Items.Clear(); $script:current = $null
+        $connectionButton.Enabled = $false; $testButton.Enabled = $false
+        $startButton.Enabled = $false
+        $e.Path.Text = ''; $e.Accounts.Rows.Clear(); $e.Current.Text = '当前值：请重新读取'
+    } elseif ($w.Epoch -ne $e.Epoch) {
+        $e.Note.Text = '读取期间窗口已失焦；停止证明已失效。请重新读取当前配置。'
+        return
+    }
     if ($failed -or !$result.original_resources_closed) {
         $e.Note.Text = '操作未确认；配置可能已改变。服务未自动启动。请重新读取当前配置，再决定下一步。'
         return
     }
     if ($w.Apply) {
-        # Earlier cards describe the historical process, never the saved values.
-        $lists['WebDAV'].Items.Clear(); $script:current = $null
-        $connectionButton.Enabled = $false; $testButton.Enabled = $false
-        $e.Path.Text = ''; $e.Accounts.Rows.Clear(); $e.Current.Text = '当前值：请重新读取'
         if ($result.update_confirmed -and $result.configuration_changed -and !$result.may_have_committed) {
             $e.Note.Text = '配置已保存，服务仍停止。关闭此窗口后手动启动，再刷新并测试；旧导出列表已清除。'
             $summary.Text = '导出配置已保存；请手动启动服务，再刷新并测试。'
@@ -900,7 +907,7 @@ function New-ClientExportEditor {
     $note = [Windows.Forms.Label]::new(); $note.Dock = 'Fill'; $note.Text = '请先正常停止本机服务，再读取当前导出配置。'
     $panel.Controls.Add($note, 0, 7)
     $script:exportEditor = @{ Form = $dialog; Select = $select; Load = $load; Current = $current; Path = $path; Writable = $writable;
-        Accounts = $accounts; Save = $save; Note = $note; Context = $null; Worker = $null; Populating = $false }
+        Accounts = $accounts; Save = $save; Note = $note; Context = $null; Worker = $null; Populating = $false; Epoch = 0 }
     $load.Add_Click({ Start-ClientExportWorker $false }); $save.Add_Click({ Start-ClientExportWorker $true })
     $select.Add_SelectedIndexChanged({
         if (!$script:exportEditor.Populating -and !$script:exportEditor.Worker) {
@@ -909,10 +916,9 @@ function New-ClientExportEditor {
         }
     })
     $dialog.Add_Deactivate({
-        if (!$script:exportEditor.Worker) {
-            Set-ClientExportAuthority $null
-            $script:exportEditor.Note.Text = '窗口已失焦；请重新读取当前配置后保存。'
-        }
+        $script:exportEditor.Epoch++
+        Set-ClientExportAuthority $null
+        $script:exportEditor.Note.Text = '窗口已失焦；请等待当前操作结束，再重新读取当前配置。'
     })
     $close.Add_Click({ $script:exportEditor.Form.Close() })
     $dialog.Add_FormClosing({ param($sender, $event)
