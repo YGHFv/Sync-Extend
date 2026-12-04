@@ -8,6 +8,8 @@ use sync_extend_reconcile::{LocalSpace, ReadOnlyLocalSpace};
 mod config_file;
 mod deployment;
 mod easytier;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod ksu_gateway_config;
 #[cfg(target_os = "linux")]
 mod linux_namespace;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -71,6 +73,14 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Inspect or explicitly toggle one stopped, fixed-path KernelSU gateway.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    KsuWebdavToggle {
+        #[arg(long, conflicts_with = "request_hex", required_unless_present = "request_hex")]
+        context: bool,
+        #[arg(long)]
+        request_hex: Option<String>,
+    },
     /// Sign one explicit unsigned frame-attempt policy with the existing paired owner.
     TransportAttemptPolicySign {
         #[arg(
@@ -1903,6 +1913,11 @@ async fn execute(
         LocalSpace::open(data)?.with_limits(limits.clone())
     };
     match cli.command {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Command::KsuWebdavToggle { context, request_hex } => {
+            print(&if context { ksu_gateway_config::context()? }
+                else { ksu_gateway_config::apply(request_hex.as_deref().ok_or("explicit toggle request required")?)? })?;
+        }
         Command::TransportAttemptPolicySign {
             storage_config,
             output,

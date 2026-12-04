@@ -6,6 +6,8 @@ const commands = Object.freeze({
   stopped: "/system/bin/sh /data/adb/modules/sync_extend/action.sh wait-stopped",
   gateway: "/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh",
   "preview-context": "/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh preview-context",
+  "toggle-context": "/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh toggle-context",
+  "start-webdav": "/system/bin/sh /data/adb/modules/sync_extend/action.sh start-webdav",
 });
 
 const fields = {};
@@ -21,6 +23,7 @@ const fields = {};
   "restore-space", "restore-snapshot", "restore-selection", "restore-paths", "restore-prefix", "restore-extra-policy",
   "restore-occupied-policy", "restore-preview", "restore-detail", "restore-summary", "restore-results", "restore-rows",
   "operation-state", "operation-detail",
+  "toggle-context", "toggle-gateway", "start-webdav", "toggle-detail",
 ].forEach((id) => { fields[id] = document.getElementById(id); });
 
 const canUseBridge = Boolean(window.ksu && typeof window.ksu.exec === "function");
@@ -34,6 +37,7 @@ const operationNames = Object.freeze({
   status: "读取服务状态", stop: "请求停止服务", stopped: "确认服务已停止",
   gateway: "读取网关配置", probe: "测试本机导出",
   "preview-context": "读取历史范围", preview: "生成只读恢复预览",
+  "toggle-context": "读取网关开关", toggle: "修改已停止部署的网关开关", "start-webdav": "请求启动已有部署",
 });
 let activeOwner = false;
 let ownerReady = false;
@@ -44,6 +48,8 @@ let gatewayDisabled = false;
 let currentOwnerPid = null;
 let liveGateway = null;
 let restoreContext = null;
+let toggleContext = null;
+let stoppedVerified = false;
 const validExportName = (name) => typeof name === "string" && name.length >= 1 &&
   name.length <= 64 && !/[^A-Za-z0-9_-]/.test(name);
 
@@ -104,6 +110,9 @@ function readJson(operation, selectedExport) {
     } else if (operation === "preview" && typeof selectedExport === "string" &&
         selectedExport.length <= 131072 && selectedExport.length % 2 === 0 && /^[0-9a-f]+$/.test(selectedExport)) {
       command = `/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh preview '${selectedExport}'`;
+    } else if (operation === "toggle" && typeof selectedExport === "string" &&
+        selectedExport.length <= 4096 && selectedExport.length % 2 === 0 && /^[0-9a-f]+$/.test(selectedExport)) {
+      command = `/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh toggle '${selectedExport}'`;
     }
     if (!canUseBridge || !command) {
       reject(new Error("KernelSU bridge unavailable"));
@@ -126,6 +135,9 @@ function readJson(operation, selectedExport) {
       updateBusy();
     }
     function clearUncertainObservation() {
+      stoppedVerified = false;
+      toggleContext = null;
+      fields["toggle-detail"].textContent = "原调用状态未知。请等待回调后重新确认停止并读取网关开关；不要直接重试修改。";
       activeOwner = false;
       ownerReady = false;
       currentOwnerPid = null;
@@ -222,6 +234,9 @@ function updateBusy() {
   fields["verify-stop"].disabled = busy || !canUseBridge;
   fields["ask-stop"].disabled = busy || !activeOwner || !canUseBridge;
   fields.stop.disabled = busy || !activeOwner || !canUseBridge;
+  fields["toggle-context"].disabled = busy || !canUseBridge;
+  fields["toggle-gateway"].disabled = busy || !canUseBridge || !stoppedVerified || !toggleContext;
+  fields["start-webdav"].disabled = busy || !canUseBridge || !stoppedVerified || !toggleContext;
   for (const button of probeButtons) button.disabled = busy || !ownerReady || !canUseBridge;
   for (const name of ["snapshot", "selection", "prefix", "extra-policy", "occupied-policy", "preview"]) {
     fields[`restore-${name}`].disabled = busy || !ownerReady || !canUseBridge || !restoreContext?.available;
@@ -1138,6 +1153,8 @@ async function refresh() {
   if (busy) return;
   hideConfirmation();
   setBusy(true);
+  stoppedVerified = false;
+  toggleContext = null;
   activeOwner = false;
   ownerReady = false;
   currentOwnerPid = null;
@@ -1260,6 +1277,8 @@ fields.stop.addEventListener("click", async () => {
   if (busy || !activeOwner || fields["stop-confirmation"].hidden) return;
   hideConfirmation();
   setBusy(true);
+  stoppedVerified = false;
+  toggleContext = null;
   try {
     const value = await readJson("stop");
     if (!value || value.stop_requested !== true) throw new Error("Stop was not accepted");
@@ -1280,6 +1299,7 @@ fields["verify-stop"].addEventListener("click", async () => {
   if (busy) return;
   hideConfirmation();
   setBusy(true);
+  stoppedVerified = false;
   try {
     const value = await readJson("stopped");
     if (!value || value.control_owner_terminal !== true || value.stale_pid_adopted !== false) {
@@ -1293,6 +1313,7 @@ fields["verify-stop"].addEventListener("click", async () => {
     showGatewayAvailability();
     fields["probe-result"].hidden = true;
     setStatus("service", "已停止", "当前没有持有模块控制权的后台服务。", "ready");
+    stoppedVerified = true;
   } catch (error) {
     activeOwner = false;
     ownerReady = false;
@@ -1304,6 +1325,86 @@ fields["verify-stop"].addEventListener("click", async () => {
   } finally {
     setBusy(false);
   }
+});
+
+function showToggleContext(value) {
+  const request = value?.request;
+  const requestFields = ["format_version", "module_config_digest", "deployment_digest", "gateway_digest",
+    "control_device", "control_inode", "control_uid", "expected_enabled", "enable"];
+  if (!value || value.format_version !== 1 || value.scope !== "fixed_ksu_instance" ||
+      typeof value.enabled !== "boolean" || value.configuration_changed !== false ||
+      value.control_owner_stopped !== false || value.requires_explicit_stop !== true ||
+      value.requires_explicit_restart !== true || value.remote_backup_complete !== false ||
+      !request || !exactFields(request, requestFields) || request.format_version !== 1 ||
+      !["module_config_digest", "deployment_digest", "gateway_digest"].every((key) => restoreId(request[key], 64)) ||
+      !["control_device", "control_inode"].every((key) => typeof request[key] === "string" &&
+        /^(0|[1-9][0-9]{0,19})$/.test(request[key]) && BigInt(request[key]) <= 18446744073709551615n) ||
+      !Number.isSafeInteger(request.control_uid) || request.control_uid < 0 || request.control_uid > 4294967295 ||
+      request.expected_enabled !== value.enabled || request.enable !== !value.enabled) {
+    throw new Error("Existing KSU gateway binding unavailable");
+  }
+  toggleContext = value;
+  fields["toggle-gateway"].textContent = value.enabled ? "禁用网关监听" : "启用网关监听";
+  fields["toggle-detail"].textContent = `网关配置当前${value.enabled ? "启用" : "禁用"}。` +
+    "停止并确认后可修改；轮询同步配置与账号保持原值。修改后需手动启动，再刷新核对实际服务。";
+}
+
+fields["toggle-context"].addEventListener("click", async () => {
+  if (busy) return;
+  setBusy(true);
+  toggleContext = null;
+  try { showToggleContext(await readJson("toggle-context")); }
+  catch (error) { fields["toggle-detail"].textContent = "已有网关开关不可用。需启用的模块、已有账号与导出及轮询部署；请检查私有配置。"; }
+  finally { setBusy(false); }
+});
+
+fields["toggle-gateway"].addEventListener("click", async () => {
+  if (busy || !stoppedVerified || !toggleContext) return;
+  const request = toggleContext.request;
+  toggleContext = null;
+  setBusy(true);
+  fields["toggle-detail"].textContent = "正在核对停止状态与原始配置，保存既有网关开关…";
+  try {
+    const bytes = new TextEncoder().encode(JSON.stringify(request));
+    if (bytes.length > 2048) throw new Error("Toggle request exceeds bound");
+    const hex = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
+    const value = await readJson("toggle", hex);
+    if (value?.may_have_committed === true) throw new Error("Configuration requires reinspection");
+    if (!value || value.format_version !== 1 || value.scope !== "fixed_ksu_instance" ||
+        value.update_confirmed !== true || value.configuration_changed !== true ||
+        value.enabled !== request.enable || value.control_owner_stopped !== true ||
+        value.service_started !== false || value.requires_explicit_restart !== true ||
+        value.remote_backup_complete !== false || !restoreId(value.gateway_digest, 64) ||
+        typeof value.backup !== "string" || !value.backup.startsWith("/data/adb/sync-extend/")) {
+      throw new Error("Toggle was not confirmed");
+    }
+    clearRuntime("网关开关已保存，后台服务尚未启动。旧运行摘要已清除。");
+    clearExportTests("开关已保存，等待启动并测试");
+    await readJson("toggle-context").then(showToggleContext);
+    fields["toggle-detail"].textContent = `网关${request.enable ? "启用" : "禁用"}配置已保存，完整旧配置已私有备份。请点击“启动已有部署”，再刷新状态。`;
+  } catch (error) {
+    toggleContext = null;
+    stoppedVerified = false;
+    fields["toggle-detail"].textContent = "本次修改未确认，配置可能已保存。请先重新读取网关开关并确认停止，再决定下一步；不要直接重试。";
+  } finally { setBusy(false); }
+});
+
+fields["start-webdav"].addEventListener("click", async () => {
+  if (busy || !stoppedVerified || !toggleContext) return;
+  setBusy(true);
+  stoppedVerified = false;
+  toggleContext = null;
+  try {
+    const value = await readJson("start-webdav");
+    if (!value || value.format_version !== 1 || value.scope !== "fixed_ksu_instance" ||
+        value.start_requested !== true || value.service_started !== false || value.remote_backup_complete !== false) {
+      throw new Error("Start request not confirmed");
+    }
+    setStatus("service", "已请求启动", "启动请求已提交。请刷新状态，等待后台报告就绪；请求回执不代表已运行。");
+    fields["toggle-detail"].textContent = "已请求启动已有部署。刷新读取实际服务状态，并逐个测试需要的导出。";
+  } catch (error) {
+    setStatus("service", "启动未确认", "请刷新状态。设备需已解锁，模块和原有轮询部署需有效。", "warn");
+  } finally { setBusy(false); }
 });
 
 if (canUseBridge) {

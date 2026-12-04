@@ -10,6 +10,9 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+mod private_config;
+pub use private_config::{UnixPrivateConfig, UnixPrivateConfigReplaceFailure, UnixPrivateConfigReplacement};
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnixFileKey {
     pub device: u64,

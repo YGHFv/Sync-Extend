@@ -158,6 +158,12 @@
         <span id="gateway-state" class="pill" data-tone="neutral">正在读取</span>
       </div>
       <p id="gateway-detail" class="detail">等待模块读取网关配置。</p>
+      <p id="toggle-detail" class="detail" role="status">已有轮询部署可修改网关开关。先停止服务并确认已停止，再读取开关、修改配置，最后手动启动服务。</p>
+      <div class="actions" aria-label="网关开关与启动">
+        <button id="toggle-context" type="button" disabled>读取网关开关</button>
+        <button id="toggle-gateway" type="button" disabled>修改网关开关</button>
+        <button id="start-webdav" type="button" disabled>启动已有部署</button>
+      </div>
       <ul id="exports" class="exports" aria-label="已配置的导出目录" hidden></ul>
       <p id="probe-result" class="detail" role="status" hidden></p>
     </section>

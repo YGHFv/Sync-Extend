@@ -6,9 +6,20 @@ preview_hex=
 preview_space=
 case "$#" in
     0) ;;
-    1) [ "$1" = preview-context ] || exit 2; operation=preview-context ;;
+    1)
+        case "$1" in
+            preview-context|toggle-context) operation=$1 ;;
+            *) exit 2 ;;
+        esac
+        ;;
     2)
         case "$1" in
+            toggle)
+                operation=toggle
+                preview_hex=$2
+                case "$preview_hex" in ''|*[!0-9a-f]*) exit 2 ;; esac
+                [ "${#preview_hex}" -le 4096 ] && [ "$((${#preview_hex} % 2))" -eq 0 ] || exit 2
+                ;;
             preview)
                 operation=preview
                 preview_hex=$2
@@ -33,6 +44,8 @@ MODDIR=${0%/webroot/gateway.sh}
 unavailable() {
     if [ "$operation" = webdav ]; then
         printf '%s\n' '{"format_version":1,"webdav":null}'
+    elif [ "$operation" = toggle ] || [ "$operation" = toggle-context ]; then
+        printf '%s\n' '{"format_version":1,"scope":"fixed_ksu_instance","available":false,"configuration_changed":false,"service_started":false,"remote_backup_complete":false}'
     else
         printf '%s\n' '{"preview_context_format_version":2,"available":false,"reason":"configured_management_unavailable","restoration_performed":false,"native_authority":false,"cleanup_authority":false,"pending_resume_authority":false,"execution_available_from_preview":false}'
     fi
@@ -53,6 +66,8 @@ validate_deployment read-only || exit 1
 [ -x "$MODDIR/bin/syncd" ] && [ ! -L "$MODDIR/bin/syncd" ] || exit 1
 case "$operation" in
     webdav) exec "$MODDIR/bin/syncd" deployment-check --config "$deployment_config" --describe-webdav ;;
+    toggle-context) exec "$MODDIR/bin/syncd" ksu-webdav-toggle --context ;;
+    toggle) exec "$MODDIR/bin/syncd" ksu-webdav-toggle --request-hex "$preview_hex" ;;
     preview-context)
         if [ -n "$preview_space" ]; then
             exec "$MODDIR/bin/syncd" management-restore-preview --deployment "$deployment_config" --context --space-id "$preview_space"
