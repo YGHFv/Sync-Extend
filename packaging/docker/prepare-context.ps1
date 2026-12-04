@@ -173,8 +173,11 @@ foreach ($taskName in @('Dockerfile','entrypoint.sh','healthcheck.sh')) {
     [IO.File]::WriteAllText((Join-Path $taskOutput $taskName),$taskText,[Text.UTF8Encoding]::new($false))
 }
 $buildEntrypoint=@'
+[CmdletBinding(DefaultParameterSetName='Image')]
 param(
-    [Parameter(Mandatory=$true)][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$')][string]$Tag
+    [Parameter(Mandatory=$true,ParameterSetName='Image')][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9._/:@-]{0,255}$')][string]$Tag,
+    [Parameter(Mandatory=$true,ParameterSetName='Oci')][string]$OciOutput,
+    [Parameter(ParameterSetName='Oci')][ValidatePattern('^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$')][string]$Builder
 )
 $ErrorActionPreference='Stop'
 $context=[IO.Path]::GetFullPath($PSScriptRoot)
@@ -247,10 +250,20 @@ if ((Get-FileHash -LiteralPath (Join-Path $context 'syncd') -Algorithm SHA256).H
     throw 'Docker staged binary differs from SOURCE.json.'
 }
 $PSNativeCommandUseErrorActionPreference=$false
-& docker image inspect $Tag *> $null
-$inspectExit=$LASTEXITCODE
-if ($inspectExit -eq 0) {
-    throw 'Docker image tag already exists; refusing to overwrite it.'
+$exportOci=$PSCmdlet.ParameterSetName -ceq 'Oci'
+if ($exportOci) {
+    if ([string]::IsNullOrWhiteSpace($OciOutput)) { throw 'Supply a new local OCI archive path.' }
+    $ociDestination=[IO.Path]::GetFullPath($OciOutput)
+    $ociParent=[IO.Path]::GetDirectoryName($ociDestination)
+    if (!(Test-Path -LiteralPath $ociParent -PathType Container) -or (Test-Path -LiteralPath $ociDestination)) {
+        throw 'OCI export requires an existing parent and a new archive path.'
+    }
+} else {
+    & docker image inspect $Tag *> $null
+    $inspectExit=$LASTEXITCODE
+    if ($inspectExit -eq 0) {
+        throw 'Docker image tag already exists; refusing to overwrite it.'
+    }
 }
 $tempRoot=[IO.Path]::GetFullPath([IO.Path]::GetTempPath()).TrimEnd([IO.Path]::DirectorySeparatorChar)
 $stage=Join-Path $tempRoot ('sync-extend-docker-build-' + [Guid]::NewGuid().ToString('N'))
@@ -276,9 +289,37 @@ try {
     if ((Get-FileHash -LiteralPath (Join-Path $stage 'Dockerfile') -Algorithm SHA256).Hash.ToLowerInvariant() -cne $inputs.dockerfile_sha256) {
         throw 'Staged Dockerfile changed before Docker invocation.'
     }
-    $result=& docker build --pull=false --platform $source.target --tag $Tag --file (Join-Path $stage 'Dockerfile') $stage
-    if ($LASTEXITCODE -ne 0) { throw "Docker image build failed with exit code $LASTEXITCODE." }
-    Write-Output "Built image $Tag from verified local inputs; runtime behavior remains untested."
+    if ($exportOci) {
+        # Build exactly the context's single platform. The generated entrypoint
+        # deliberately exposes no arbitrary build flags, registry output or push.
+        $ociStaged=Join-Path $stage 'image.oci.tar'
+        if ($ociStaged.Contains(',')) { throw 'OCI staging path must not contain a comma.' }
+        $buildArguments=@('buildx','build')
+        if ($Builder) { $buildArguments+=@('--builder',$Builder) }
+        $buildArguments+=@('--pull=false','--platform',$source.target,'--provenance=false',
+            '--output',"type=oci,dest=$ociStaged",'--file',(Join-Path $stage 'Dockerfile'),$stage)
+        & docker @buildArguments
+        if ($LASTEXITCODE -ne 0) { throw "Local OCI export failed with exit code $LASTEXITCODE." }
+        $ociItem=Get-Item -LiteralPath $ociStaged -Force
+        if ($ociItem.PSIsContainer -or ($ociItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $ociItem.Length -lt 1) {
+            throw 'Buildx did not produce a regular nonempty OCI archive.'
+        }
+        $ociDigest=(Get-FileHash -LiteralPath $ociStaged -Algorithm SHA256).Hash.ToLowerInvariant()
+        # File.Move without overwrite also rejects an output created during the build.
+        [IO.File]::Move($ociStaged,$ociDestination)
+        [pscustomobject]@{
+            format_version=1;application='SyncExtend';output=$ociDestination
+            archive_sha256=$ociDigest;target=$source.target
+            source_commit=$source.source_commit;source_tree=$source.source_tree
+            source_manifest_sha256=$manifestHash;binary_sha256=$source.binary_sha256
+            runtime_image=$source.runtime_image;image_built=$true;runtime_tested=$false
+            registry_published=$false;binary_build_provenance=$source.binary_build_provenance
+        } | ConvertTo-Json
+    } else {
+        $result=& docker build --pull=false --platform $source.target --tag $Tag --file (Join-Path $stage 'Dockerfile') $stage
+        if ($LASTEXITCODE -ne 0) { throw "Docker image build failed with exit code $LASTEXITCODE." }
+        Write-Output "Built image $Tag from verified local inputs; runtime behavior remains untested."
+    }
 } finally {
     if (Test-Path -LiteralPath $stage) {
         $resolvedStage=[IO.Path]::GetFullPath($stage)
@@ -340,4 +381,4 @@ if ((Get-FileHash -LiteralPath $taskBinary -Algorithm SHA256).Hash.ToLowerInvari
     dockerfile_sha256=(Get-FileHash -LiteralPath $dockerfilePath -Algorithm SHA256).Hash.ToLowerInvariant();
     context=$taskOutput;image_built=$false;runtime_tested=$false} |
     ConvertTo-Json | Set-Content -LiteralPath (Join-Path $taskOutput 'build-inputs.json') -Encoding utf8
-Write-Output 'Prepared local context only. Run build-context.ps1 -Tag NAME to verify and build the pinned inputs. Runtime image must supply a POSIX shell and sha256sum; no build or runtime test has run.'
+Write-Output 'Prepared local context only. Run build-context.ps1 -Tag NAME to verify and build the pinned inputs, or -OciOutput NEW_ARCHIVE [-Builder NAME] for a single-platform local Buildx OCI export. OCI export requires a compatible Buildx builder; it never pushes a registry image. Runtime image must supply a POSIX shell and sha256sum; no build or runtime test has run.'
