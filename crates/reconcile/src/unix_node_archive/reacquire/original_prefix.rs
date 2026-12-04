@@ -984,7 +984,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
     }
 }
 
-pub(super) fn verify_prefix_lineage(archive: &VerifiedNodeStateArchive, current: &budget::Record,
+pub(in crate::unix_node_archive::reacquire) fn verify_prefix_lineage(archive: &VerifiedNodeStateArchive, current: &budget::Record,
     prior: &budget::Record, predecessor: &ContentId,
     ordered: &sync_extend_journal::OriginalUnixTransitionRecord, global_turn: u32,
     read: &impl Fn(&Slot, usize) -> Result<Vec<u8>>) -> Result<()> {

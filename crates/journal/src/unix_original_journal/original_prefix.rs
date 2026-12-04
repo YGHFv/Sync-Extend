@@ -576,7 +576,7 @@ impl Drop for PendingOriginalUnixPrefixJournal<'_> {
     fn drop(&mut self) { if let Some(owner) = self.owner.take() { let _ = Box::leak(Box::new(owner)); } }
 }
 
-pub(super) fn verify_transition(connection: &rusqlite::Connection,
+pub(in crate::unix_original_journal) fn verify_transition(connection: &rusqlite::Connection,
     record: &ordered::OriginalUnixTransitionRecord, bytes: &[u8]) -> Result<()> {
     let ordered::OriginalUnixTransitionInput::OriginalReceivedPrefixV4 { request, index, expected, root,
         plan, ready, native } = &record.input else { return Err(JournalError::Invariant("original prefix ordered tag")); };
