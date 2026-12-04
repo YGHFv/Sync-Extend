@@ -16,6 +16,7 @@ mod management;
 mod management_credentials;
 mod native_history_audit;
 mod original_content_cli;
+mod original_page_cli;
 #[cfg(windows)]
 mod protected_deployment;
 #[cfg(windows)]
@@ -707,6 +708,14 @@ enum Command {
         data_dir: PathBuf,
         #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u32).range(1..=64))]
         max_pages: u32,
+    },
+    /// Receive metadata from one retained authenticated signed page; never apply files.
+    ReceiveOriginalPage {
+        #[arg(long)]
+        data_dir: PathBuf,
+        /// Exact page_request_id from original-inbox, not a JSON file path.
+        #[arg(long)]
+        request: sync_extend_core_model::ContentId,
     },
     /// Serve paired original signatures and content; never apply remote metadata.
     ServeOriginalContent {
@@ -2801,6 +2810,9 @@ async fn execute(
             max_pages,
         } => {
             print(&open(&data_dir)?.original_content_inbox(max_pages as usize)?)?;
+        }
+        Command::ReceiveOriginalPage { data_dir, request } => {
+            print(&original_page_cli::receive(open(&data_dir)?, &request)?)?;
         }
         Command::ServeOriginalContent {
             data_dir,
