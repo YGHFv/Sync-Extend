@@ -211,6 +211,40 @@ impl super::super::VerifiedNodeStateArchive {
         max_bytes: u32,
         seal: bool,
     ) -> Result<InterruptedGcSessionCommit> {
+        self.run_gc_session_commit(
+            work,
+            data,
+            original,
+            chain,
+            generation,
+            bounds,
+            ledger_bounds,
+            phase,
+            execution,
+            content,
+            max_bytes,
+            seal,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_gc_session_commit(
+        &self,
+        work: &Path,
+        data: &Path,
+        original: &Path,
+        chain: &Path,
+        generation: u32,
+        bounds: NodeInspectionBounds,
+        ledger_bounds: super::super::LedgerBounds,
+        phase: RecoveredGcCustodyPhase,
+        execution: &EntryId,
+        content: &ContentId,
+        max_bytes: u32,
+        seal: bool,
+        checkpoint: bool,
+    ) -> Result<InterruptedGcSessionCommit> {
         let external = chain.parent().ok_or_else(invalid)?;
         if original.parent() != Some(external)
             || !(1..=64).contains(&generation)
@@ -322,6 +356,35 @@ impl super::super::VerifiedNodeStateArchive {
         if dir.key()?.to_string() != record.data_key {
             return Err(invalid());
         }
+        let mut locks = Vec::new();
+        let work_dirs = super::super::external::hold_ancestors(work)?;
+        let work_dir = &work_dirs.last().ok_or_else(invalid)?.1;
+        if work_dir.key()?.to_string() != record.work_key {
+            return Err(invalid());
+        }
+        let local_dirs = super::super::external::hold_ancestors(&work.join(".sync-extend"))?;
+        let local = &local_dirs.last().ok_or_else(invalid)?.1;
+        if checkpoint {
+            for (root, path, owner, name) in [
+                ("data", "writer.lock", dir, "writer.lock"),
+                ("work", ".sync-extend/writer.lock", local, "writer.lock"),
+                ("data", "cas-access.lock", dir, "cas-access.lock"),
+            ] {
+                let file = owner.reacquire_existing_node_read_file(name)?;
+                let expected = record
+                    .current_objects
+                    .iter()
+                    .find(|o| o.root == root && o.path == path && !o.directory && o.bytes == 0)
+                    .ok_or_else(invalid)?;
+                if file.key()?.to_string() != expected.key
+                    || file.parent_key()?.to_string() != expected.parent
+                    || !file.exact_bytes(0)?.is_empty()
+                {
+                    return Err(invalid());
+                }
+                locks.push(file.acquire_fresh_coordination_lock(false)?);
+            }
+        }
         let mut files = Vec::new();
         let mut images = Vec::new();
         let mut total = 0u64;
@@ -353,8 +416,62 @@ impl super::super::VerifiedNodeStateArchive {
             files.push(held);
             images.push(bytes);
         }
-        if !images[2].is_empty() {
+        if !images[2].is_empty()
+            && !(checkpoint && images[1].is_empty() && images[2].get(..8)==Some(&[0;8])) {
             return Err(invalid());
+        }
+        let domain = "recovered-gc-native-commit-handoff-v1";
+        let name = format!("gc-native-commit-{}-{}.json", record.session, fresh);
+        let receipt_limit = 65536
+            .min(ledger_bounds.max_record_bytes)
+            .min(ledger_bounds.max_content_bytes);
+        let existing = match held.reacquire_existing_node_read_file(&name) {
+            Ok(f) => Some(super::gc_epoch_retry::verified_receipt::<CommitHandoff>(
+                self,
+                domain,
+                &f.exact_bytes(receipt_limit)?,
+            )?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        if checkpoint && images[1].is_empty() {
+            let proof = existing.ok_or_else(invalid)?;
+            if proof.archive != *self.digest()
+                || proof.chain_key != file.key()?.to_string()
+                || proof.chain_digest != ContentId::hash(&chain_bytes)
+                || proof.external_key != held.key()?.to_string()
+                || proof.generation != generation
+                || proof.phase != phase
+                || proof.execution != *execution
+                || proof.content != *content
+                || proof.max_bytes != max_bytes
+                || proof.native.predecessor != record.session
+                || proof.native.session != fresh
+                || proof.native.native_keys != record.native_keys
+                || proof.native.predecessor_rows != record.rows
+            {
+                return Err(invalid());
+            }
+            let main = std::mem::take(&mut images[0]);
+            let digest = ContentId::hash(&main);
+            let len = main.len();
+            let audited = JournalBackupImage::from_current_node_image(
+                main,
+                digest.as_str(),
+                len,
+                self.space(),
+                bounds,
+            )?;
+            if audited.recovered_session_preserved_rows_digest(
+                self.space(),
+                bounds,
+                &record.session,
+                &fresh,
+            )? != record.rows
+            {
+                return Err(invalid());
+            }
+            return Ok(proof.native);
         }
         let count = audit_native_session_commit(
             &images[0],
@@ -374,7 +491,7 @@ impl super::super::VerifiedNodeStateArchive {
             committed_wal_frames: count,
             predecessor_rows: record.rows,
         };
-        if !seal {
+        if !seal && !checkpoint {
             return Ok(native);
         }
         let proof = CommitHandoff {
@@ -389,12 +506,6 @@ impl super::super::VerifiedNodeStateArchive {
             max_bytes,
             native,
         };
-        let domain = "recovered-gc-native-commit-handoff-v1";
-        let name = format!(
-            "gc-native-commit-{}-{}.json",
-            proof.native.predecessor, proof.native.session
-        );
-        let receipt_limit=65536.min(ledger_bounds.max_record_bytes).min(ledger_bounds.max_content_bytes);
         let published = match held.reacquire_existing_node_read_file(&name) {
             Ok(file) => file,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
@@ -414,10 +525,47 @@ impl super::super::VerifiedNodeStateArchive {
             }
             Err(e) => return Err(e.into()),
         };
-        let existing: CommitHandoff =
-            super::gc_epoch_retry::verified_receipt(self, domain, &published.exact_bytes(receipt_limit)?)?;
+        let existing: CommitHandoff = super::gc_epoch_retry::verified_receipt(
+            self,
+            domain,
+            &published.exact_bytes(receipt_limit)?,
+        )?;
         if proof != existing {
             return Err(invalid());
+        }
+        if checkpoint {
+            let mut live = sync_extend_journal::FreshNativeWalConnection::open(
+                &data.join("journal.sqlite"),
+                files.try_into().map_err(|_| invalid())?,
+                [
+                    scope.max_main_bytes,
+                    scope.max_wal_bytes,
+                    scope.max_rollback_bytes,
+                    1024 * 1024,
+                ],
+            )?;
+            live.checkpoint_recovered_session(&proof.native.session)?;
+            let main = live.exact_closed_main_bytes()?;
+            let digest = ContentId::hash(&main);
+            let size = main.len();
+            let audited = JournalBackupImage::from_current_node_image(
+                main,
+                digest.as_str(),
+                size,
+                self.space(),
+                bounds,
+            )?;
+            if live.all_native_keys()?.map(|k| k.to_string()) != proof.native.native_keys
+                || audited.recovered_session_preserved_rows_digest(
+                    self.space(),
+                    bounds,
+                    &proof.native.predecessor,
+                    &proof.native.session,
+                )? != proof.native.predecessor_rows
+            {
+                return Err(invalid());
+            }
+            crate::fault::checkpoint("gc_original_session_checkpoint_before_handoff_return");
         }
         Ok(proof.native)
     }

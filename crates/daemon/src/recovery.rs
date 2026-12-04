@@ -161,6 +161,8 @@ pub enum Action {
     InspectGcSessionCommit {
         /// Durably bind the inspected commit and exact request for a subsequent recovery process.
         #[arg(long)] seal: bool,
+        /// Checkpoint the audited session on its original files and close the native connection.
+        #[arg(long,requires="seal")] checkpoint: bool,
         #[arg(long,value_enum)] phase: GcRetryPhase,
         #[command(flatten)] request: GcCustodyRequest,
     },
@@ -1222,9 +1224,9 @@ fn run_on_archive(descriptor: Descriptor, framed: FramedNodeArchive, action: Act
             let path=archive.recover_closed_gc_result(&descriptor.worktree,&descriptor.data,&descriptor.original_frames,&descriptor.restore_ledger,&descriptor.history_chain,descriptor.generation,descriptor.inspection(),descriptor.ledger(),phase,&request.execution,&request.content,request.max_object_bytes)?;
             print(&serde_json::json!({"closed_history_chain":path,"next_descriptor":descriptor.next(path.clone())?,"recovered_phase":phase}))?;
         }
-        Action::InspectGcSessionCommit{phase,request,seal} => {
+        Action::InspectGcSessionCommit{phase,request,seal,checkpoint} => {
             let phase=match phase {GcRetryPhase::Prepare=>Phase::Prepare,GcRetryPhase::Quarantine=>Phase::Quarantine,GcRetryPhase::PrepareDisposal=>Phase::PrepareDisposal,GcRetryPhase::Dispose=>Phase::Dispose,GcRetryPhase::PrepareRestore=>Phase::PrepareRestore,GcRetryPhase::Restore=>Phase::Restore};
-            print(&serde_json::to_value(archive.gc_session_commit_handoff(&descriptor.worktree,&descriptor.data,&descriptor.original_frames,&descriptor.history_chain,descriptor.generation,descriptor.inspection(),descriptor.ledger(),phase,&request.execution,&request.content,request.max_object_bytes,seal)?)?)?;
+            print(&serde_json::to_value(archive.run_gc_session_commit(&descriptor.worktree,&descriptor.data,&descriptor.original_frames,&descriptor.history_chain,descriptor.generation,descriptor.inspection(),descriptor.ledger(),phase,&request.execution,&request.content,request.max_object_bytes,seal,checkpoint)?)?)?;
         }
         Action::ObservePins {
             desired_worktree,
