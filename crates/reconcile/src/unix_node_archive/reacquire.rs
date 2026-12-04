@@ -178,6 +178,35 @@ fn current_manifest(archive: &VerifiedNodeStateArchive, inspection: NodeInspecti
         None => archive.current_node_manifest(inspection),
     }
 }
+// A closed descriptor is a predecessor binding, not permission to fork that
+// predecessor after a later session has already reserved or closed a frame.
+// Inspect the entire original data-root listing so a skipped successor number
+// cannot hide a later intended/closed generation. No frame is opened or adopted.
+fn require_current_generation(
+    data: &OriginalUnixNativeRoot<'_>,
+    generation: u32,
+    deadline: Option<std::time::Instant>,
+) -> Result<()> {
+    super::plan::check_execution(deadline)?;
+    for name in data.read_only_child_names(budget::MAX_OBJECTS)? {
+        super::plan::check_execution(deadline)?;
+        if !name.starts_with("unix-generation-") {
+            continue;
+        }
+        let number = name
+            .strip_prefix("unix-generation-")
+            .and_then(|text| text.strip_suffix(".frames"))
+            .and_then(|text| text.parse::<u32>().ok());
+        if number.is_none_or(|number| {
+            number > generation || name != format!("unix-generation-{number:04}.frames")
+        }) {
+            return Err(ReconcileError::Invariant(
+                "Unix generation has a later or unrecognized reserved frame; exact latest closed descriptor required",
+            ));
+        }
+    }
+    super::plan::check_execution(deadline)
+}
 impl VerifiedNodeStateArchive {
     pub fn reacquire_unix_generation<'archive, 'namespace>(
         &'archive self,
@@ -288,6 +317,7 @@ impl VerifiedNodeStateArchive {
                         "original Unix generation root/source binding",
                     ));
                 }
+                require_current_generation(data, generation, execution_deadline)?;
                 if let Some(request) = request {
                     let prior = create_admission::prior_record_description(
                         record.generation,
@@ -462,6 +492,9 @@ impl VerifiedNodeStateArchive {
                 error
             })?;
             node.locks.push(cas);
+            // Recheck after both actual writer locks and the actual CAS owner
+            // are exclusive, before acquiring/opening any SQLite IO member.
+            require_current_generation(node.root(true), generation, node.execution_deadline)?;
             let mut absent_cas = Vec::new();
             for object in node
                 .record
@@ -764,6 +797,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 "Unix generation session poisoned",
             ));
         }
+        require_current_generation(self.root(true), self.record.generation, self.execution_deadline)?;
         self.verify_original_graph()?;
         self.journal.as_mut().ok_or(ReconcileError::Invariant("original reacquired Journal absent"))?.verify()?;
         self.check_execution()?;
