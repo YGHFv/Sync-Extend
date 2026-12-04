@@ -1,0 +1,45 @@
+# Standalone self-hosted shared node; no syncd, TUN, NET_ADMIN or host networking.
+# Use a digest-pinned EasyTier 2.6.4 image with /app/easytier-core and /app/easytier-cli.
+# Copy/edit easytier-shared.example.toml into a private configuration directory.
+# Configuration and state must be readable/writable respectively by UID/GID 65532.
+# Set the bind address explicitly; it exposes only the peer listener, never RPC.
+# Use a private network identity and an exact relay whitelist; never use "*".
+# EasyTier transport forwarding is not SyncExtend storage or application quota enforcement.
+services:
+  easytier-shared:
+    image: ${EASYTIER_IMAGE:?Set an exact EasyTier 2.6.4 image digest}
+    entrypoint: ["/app/easytier-core"]
+    command: ["--config-file", "/config/easytier.toml", "--rpc-portal", "127.0.0.1:15888", "--rpc-portal-whitelist", "127.0.0.1/32"]
+    user: "65532:65532"
+    working_dir: /state
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: "on-failure:3"
+    stop_grace_period: 30s
+    ports:
+      - target: 11010
+        published: "${EASYTIER_SHARED_PORT:-11010}"
+        host_ip: ${EASYTIER_SHARED_BIND_ADDRESS:?Set the peer-listener bind address explicitly}
+        protocol: tcp
+    healthcheck:
+      test: ["CMD", "/app/easytier-cli", "--rpc-portal", "127.0.0.1:15888", "node", "info"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - type: bind
+        source: ${EASYTIER_SHARED_CONFIG:?Set the existing private shared-node configuration directory}
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${EASYTIER_SHARED_STATE:?Set the existing private shared-node state directory}
+        target: /state
+        bind:
+          create_host_path: false

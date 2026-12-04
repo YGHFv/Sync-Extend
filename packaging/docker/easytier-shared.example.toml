@@ -1,0 +1,18 @@
+# A private, self-hosted shared node. No ipv4 and no_tun=true mean no TUN is needed.
+# Generate a unique UUID. Replace all identity placeholders before running.
+# The exact whitelist must equal the intended high-entropy network_name; never "*".
+instance_name = "SyncExtend-private-shared"
+instance_id = "20000000-0000-4000-8000-000000000001"
+dhcp = false
+listeners = ["tcp://0.0.0.0:11010"]
+
+[network_identity]
+network_name = "REPLACE_WITH_RANDOM_64_HEX_NETWORK_NAME"
+network_secret = "REPLACE_WITH_DIFFERENT_RANDOM_64_HEX_NETWORK_SECRET"
+
+[flags]
+no_tun = true
+bind_device = false
+enable_encryption = true
+relay_network_whitelist = "REPLACE_WITH_RANDOM_64_HEX_NETWORK_NAME"
+p2p_only = false

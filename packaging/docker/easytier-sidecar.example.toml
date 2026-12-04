@@ -1,0 +1,24 @@
+# EasyTier 2.6.4 native configuration, not SyncExtend's managed-sidecar JSON.
+# Replace the identity placeholders with independent random 64-digit hex values.
+# Generate a unique UUID per instance and select an unused overlay IP/subnet.
+instance_name = "SyncExtend-container"
+instance_id = "10000000-0000-4000-8000-000000000001"
+ipv4 = "10.144.64.1/24"
+dhcp = false
+listeners = ["tcp://0.0.0.0:11010"]
+
+[network_identity]
+network_name = "REPLACE_WITH_RANDOM_64_HEX_NETWORK_NAME"
+network_secret = "REPLACE_WITH_DIFFERENT_RANDOM_64_HEX_NETWORK_SECRET"
+
+[[peer]]
+# Replace with your explicit, reachable self-hosted node; no public default relay.
+uri = "tcp://192.0.2.1:11010"
+
+[flags]
+no_tun = false
+bind_device = false
+enable_encryption = true
+relay_network_whitelist = ""
+# Permit the explicitly configured private shared node to forward this network.
+p2p_only = false

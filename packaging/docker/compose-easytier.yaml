@@ -1,0 +1,51 @@
+# Overlay on compose.yaml or compose-storage.yaml (also compatible with their CAS overlays).
+# Requires Compose >= 2.17 and a digest-pinned EasyTier 2.6.4 image containing
+# /app/easytier-core and /app/easytier-cli. RPC stays inside the shared namespace.
+# Copy/edit easytier-sidecar.example.toml into a private directory; generate independent
+# network credentials and a unique instance_id, and select a nonconflicting overlay IP.
+# Do not combine with compose-webdav-host.yaml: its sync networks/ports conflict
+# with service network_mode. The loopback-only webdav profile remains namespace-local.
+# Compose owns EasyTier here; do not also enable syncd's managed EasyTier process.
+# Recreate the dependent sync service whenever the easytier container is replaced.
+services:
+  sync:
+    network_mode: service:easytier
+    depends_on:
+      easytier:
+        condition: service_healthy
+        restart: true
+  easytier:
+    image: ${EASYTIER_IMAGE:?Set an exact EasyTier 2.6.4 image digest}
+    entrypoint: ["/app/easytier-core"]
+    command: ["--config-file", "/config/easytier.toml", "--rpc-portal", "127.0.0.1:15888", "--rpc-portal-whitelist", "127.0.0.1/32"]
+    user: "0:0"
+    working_dir: /state
+    read_only: true
+    init: true
+    cap_drop: [ALL]
+    cap_add: [NET_ADMIN]
+    devices:
+      - /dev/net/tun:/dev/net/tun:rwm
+    security_opt: [no-new-privileges:true]
+    restart: "on-failure:3"
+    stop_grace_period: 30s
+    healthcheck:
+      test: ["CMD", "/app/easytier-cli", "--rpc-portal", "127.0.0.1:15888", "node", "info"]
+      interval: 10s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=16m
+    volumes:
+      - type: bind
+        source: ${EASYTIER_CONFIG:?Set the existing private EasyTier configuration directory}
+        target: /config
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${EASYTIER_STATE:?Set the existing private EasyTier state directory}
+        target: /state
+        bind:
+          create_host_path: false
