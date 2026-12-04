@@ -24,6 +24,8 @@ const fields = {};
   "restore-occupied-policy", "restore-preview", "restore-detail", "restore-summary", "restore-results", "restore-rows",
   "operation-state", "operation-detail",
   "toggle-context", "toggle-gateway", "start-webdav", "toggle-detail",
+  "export-edit-select", "export-edit-context", "export-edit-current", "export-edit-path", "export-edit-writable",
+  "export-edit-accounts", "export-edit-save", "export-edit-detail",
 ].forEach((id) => { fields[id] = document.getElementById(id); });
 
 const canUseBridge = Boolean(window.ksu && typeof window.ksu.exec === "function");
@@ -37,6 +39,7 @@ const operationNames = Object.freeze({
   status: "读取服务状态", stop: "请求停止服务", stopped: "确认服务已停止",
   gateway: "读取网关配置", probe: "测试本机导出",
   "preview-context": "读取历史范围", preview: "生成只读恢复预览",
+  "export-context": "读取既有导出目录与权限", export: "保存已停止部署的导出配置",
   "toggle-context": "读取网关开关", toggle: "修改已停止部署的网关开关", "start-webdav": "请求启动已有部署",
 });
 let activeOwner = false;
@@ -50,6 +53,8 @@ let liveGateway = null;
 let restoreContext = null;
 let toggleContext = null;
 let stoppedVerified = false;
+let exportEditContext = null;
+let exportAccountControls = [];
 const validExportName = (name) => typeof name === "string" && name.length >= 1 &&
   name.length <= 64 && !/[^A-Za-z0-9_-]/.test(name);
 
@@ -110,6 +115,11 @@ function readJson(operation, selectedExport) {
     } else if (operation === "preview" && typeof selectedExport === "string" &&
         selectedExport.length <= 131072 && selectedExport.length % 2 === 0 && /^[0-9a-f]+$/.test(selectedExport)) {
       command = `/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh preview '${selectedExport}'`;
+    } else if (operation === "export-context" && validExportName(selectedExport)) {
+      command = `/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh export-context '${selectedExport}'`;
+    } else if (operation === "export" && typeof selectedExport === "string" &&
+        selectedExport.length <= 65536 && selectedExport.length % 2 === 0 && /^[0-9a-f]+$/.test(selectedExport)) {
+      command = `/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh export '${selectedExport}'`;
     } else if (operation === "toggle" && typeof selectedExport === "string" &&
         selectedExport.length <= 4096 && selectedExport.length % 2 === 0 && /^[0-9a-f]+$/.test(selectedExport)) {
       command = `/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh toggle '${selectedExport}'`;
@@ -137,6 +147,7 @@ function readJson(operation, selectedExport) {
     function clearUncertainObservation() {
       stoppedVerified = false;
       toggleContext = null;
+      clearExportEditor();
       fields["toggle-detail"].textContent = "原调用状态未知。请等待回调后重新确认停止并读取网关开关；不要直接重试修改。";
       activeOwner = false;
       ownerReady = false;
@@ -162,7 +173,7 @@ function readJson(operation, selectedExport) {
         return;
       }
       const responseLimit = operation === "preview" || operation === "preview-context" ? 262144 :
-        (operation === "gateway" ? 65536 : 16384);
+        (["gateway", "export-context", "export"].includes(operation) ? 65536 : 16384);
       if (code !== 0 || typeof output !== "string") {
         setStatus("operation", "调用未通过", "模块返回错误；服务与原生资源状态仍需按对应结果核对。", "warn");
         reject(new Error("Module operation refused"));
@@ -185,7 +196,7 @@ function readJson(operation, selectedExport) {
         assertValidUtf8Strings(value);
         // The CLI pretty-prints native control JSON. Its display whitespace
         // does not enlarge the existing 4096-byte native protocol allowance.
-        if (!["gateway", "preview-context", "preview"].includes(operation) &&
+        if (!["gateway", "preview-context", "preview", "export-context", "export"].includes(operation) &&
             jsonUtf8ByteLength(value) > 4096) {
           throw new Error("Native control response exceeds its bound");
         }
@@ -237,6 +248,14 @@ function updateBusy() {
   fields["toggle-context"].disabled = busy || !canUseBridge;
   fields["toggle-gateway"].disabled = busy || !canUseBridge || !stoppedVerified || !toggleContext;
   fields["start-webdav"].disabled = busy || !canUseBridge || !stoppedVerified || !toggleContext;
+  fields["export-edit-select"].disabled = busy || !canUseBridge || !stoppedVerified;
+  fields["export-edit-context"].disabled = busy || !canUseBridge || !stoppedVerified || !validExportName(fields["export-edit-select"].value);
+  const editDisabled = busy || !canUseBridge || !stoppedVerified || !exportEditContext;
+  for (const key of ["export-edit-path", "export-edit-writable", "export-edit-save"]) fields[key].disabled = editDisabled;
+  for (const {access, writable} of exportAccountControls) {
+    access.disabled = editDisabled;
+    writable.disabled = editDisabled || !access.checked;
+  }
   for (const button of probeButtons) button.disabled = busy || !ownerReady || !canUseBridge;
   for (const name of ["snapshot", "selection", "prefix", "extra-policy", "occupied-policy", "preview"]) {
     fields[`restore-${name}`].disabled = busy || !ownerReady || !canUseBridge || !restoreContext?.available;
@@ -1128,6 +1147,15 @@ function showGateway(value) {
   if (!value || value.format_version !== 1 || !Object.prototype.hasOwnProperty.call(value, "webdav")) {
     throw new Error("Invalid gateway response");
   }
+  fields["export-edit-select"].textContent = "";
+  clearExportEditor();
+  if (value.webdav && Array.isArray(value.webdav.exports) && value.webdav.exports.length <= 64) {
+    for (const item of value.webdav.exports) {
+      if (!validExportName(item?.name)) throw new Error("Invalid existing export name");
+      const option = document.createElement("option"); option.value = item.name; option.textContent = item.name;
+      fields["export-edit-select"].appendChild(option);
+    }
+  }
   if (!value.webdav || value.webdav.enabled === false) {
     gatewayConfigured = false;
     gatewayDisabled = value.webdav?.enabled === false;
@@ -1155,6 +1183,7 @@ async function refresh() {
   setBusy(true);
   stoppedVerified = false;
   toggleContext = null;
+  clearExportEditor();
   activeOwner = false;
   ownerReady = false;
   currentOwnerPid = null;
@@ -1279,6 +1308,7 @@ fields.stop.addEventListener("click", async () => {
   setBusy(true);
   stoppedVerified = false;
   toggleContext = null;
+  clearExportEditor();
   try {
     const value = await readJson("stop");
     if (!value || value.stop_requested !== true) throw new Error("Stop was not accepted");
@@ -1300,6 +1330,7 @@ fields["verify-stop"].addEventListener("click", async () => {
   hideConfirmation();
   setBusy(true);
   stoppedVerified = false;
+  clearExportEditor();
   try {
     const value = await readJson("stopped");
     if (!value || value.control_owner_terminal !== true || value.stale_pid_adopted !== false) {
@@ -1353,6 +1384,7 @@ fields["toggle-context"].addEventListener("click", async () => {
   if (busy) return;
   setBusy(true);
   toggleContext = null;
+  clearExportEditor();
   try { showToggleContext(await readJson("toggle-context")); }
   catch (error) { fields["toggle-detail"].textContent = "已有网关开关不可用。需启用的模块、已有账号与导出及轮询部署；请检查私有配置。"; }
   finally { setBusy(false); }
@@ -1362,6 +1394,7 @@ fields["toggle-gateway"].addEventListener("click", async () => {
   if (busy || !stoppedVerified || !toggleContext) return;
   const request = toggleContext.request;
   toggleContext = null;
+  clearExportEditor();
   setBusy(true);
   fields["toggle-detail"].textContent = "正在核对停止状态与原始配置，保存既有网关开关…";
   try {
@@ -1384,6 +1417,7 @@ fields["toggle-gateway"].addEventListener("click", async () => {
     fields["toggle-detail"].textContent = `网关${request.enable ? "启用" : "禁用"}配置已保存，完整旧配置已私有备份。请点击“启动已有部署”，再刷新状态。`;
   } catch (error) {
     toggleContext = null;
+    clearExportEditor();
     stoppedVerified = false;
     fields["toggle-detail"].textContent = "本次修改未确认，配置可能已保存。请先重新读取网关开关并确认停止，再决定下一步；不要直接重试。";
   } finally { setBusy(false); }
@@ -1394,6 +1428,7 @@ fields["start-webdav"].addEventListener("click", async () => {
   setBusy(true);
   stoppedVerified = false;
   toggleContext = null;
+  clearExportEditor();
   try {
     const value = await readJson("start-webdav");
     if (!value || value.format_version !== 1 || value.scope !== "fixed_ksu_instance" ||
@@ -1404,6 +1439,98 @@ fields["start-webdav"].addEventListener("click", async () => {
     fields["toggle-detail"].textContent = "已请求启动已有部署。刷新读取实际服务状态，并逐个测试需要的导出。";
   } catch (error) {
     setStatus("service", "启动未确认", "请刷新状态。设备需已解锁，模块和原有轮询部署需有效。", "warn");
+  } finally { setBusy(false); }
+});
+
+
+function clearExportEditor(detail = "原编辑上下文已清除。确认停止后重新读取目录与权限。") {
+  exportEditContext = null; exportAccountControls = [];
+  fields["export-edit-accounts"].textContent = "";
+  fields["export-edit-current"].textContent = "尚未读取绑定的原配置。";
+  fields["export-edit-path"].value = ""; fields["export-edit-writable"].checked = false;
+  fields["export-edit-detail"].textContent = detail;
+}
+
+function showExportEditContext(value) {
+  const request = value?.request, binding = request?.binding;
+  const u64 = (v) => typeof v === "string" && /^(0|[1-9][0-9]{0,19})$/.test(v) && BigInt(v) <= 18446744073709551615n;
+  if (!value || value.format_version !== 1 || value.scope !== "fixed_ksu_instance" ||
+      value.configuration_changed !== false || value.service_started !== false || value.control_owner_stopped !== true ||
+      value.empty_path_means_worktree_root !== true || value.requires_explicit_restart !== true || value.remote_backup_complete !== false ||
+      !request || !exactFields(request, ["format_version", "binding", "export_name", "path", "writable", "accounts"]) || request.format_version !== 1 ||
+      !validExportName(request.export_name) || request.export_name !== fields["export-edit-select"].value ||
+      typeof request.path !== "string" || utf8ByteLength(request.path) > 4096 || typeof request.writable !== "boolean" ||
+      !binding || !exactFields(binding, ["module_config_digest", "deployment_digest", "gateway_digest", "control_device", "control_inode", "control_uid", "export_digest", "grants_digest", "directories", "metadata_directories"]) ||
+      !["module_config_digest", "deployment_digest", "gateway_digest", "export_digest", "grants_digest"].every(key => restoreId(binding[key], 64)) ||
+      !u64(binding.control_device) || !u64(binding.control_inode) || !Number.isSafeInteger(binding.control_uid) || binding.control_uid < 0 || binding.control_uid > 4294967295 ||
+      !["directories", "metadata_directories"].every(key => Array.isArray(binding[key]) && binding[key].length === 3 && binding[key].every(row => Array.isArray(row) && row.length === 4 && row.every(u64))) ||
+      !Array.isArray(request.accounts) || request.accounts.length < 1 || request.accounts.length > 64 ||
+      request.accounts.some(grant => !exactFields(grant, ["username", "access", "writable"]) || !validExportName(grant.username) || typeof grant.access !== "boolean" || typeof grant.writable !== "boolean" || (grant.writable && !grant.access)) ||
+      new Set(request.accounts.map(grant => grant.username)).size !== request.accounts.length) throw new Error("Existing export context invalid");
+  clearExportEditor(); exportEditContext = value;
+  fields["export-edit-path"].value = request.path; fields["export-edit-writable"].checked = request.writable;
+  fields["export-edit-current"].textContent = `当前：${request.export_name} · ${request.path || "整个工作区根（空路径）"} · ${request.writable ? "允许写入" : "只读"}。下方为拟保存值。`;
+  for (const grant of request.accounts) {
+    const row = document.createElement("div"); row.className = "export-account";
+    const name = document.createElement("strong"); name.className = "export-account-name"; name.textContent = grant.username; row.appendChild(name);
+    const access = document.createElement("input"), writable = document.createElement("input");
+    access.type = writable.type = "checkbox"; access.checked = grant.access; writable.checked = grant.writable;
+    for (const [input, text] of [[access, "允许读取此导出"], [writable, "允许写入此导出"]]) {
+      const label = document.createElement("label"); label.className = "export-check";
+      const caption = document.createElement("span"); caption.textContent = text; label.append(input, caption); row.appendChild(label);
+    }
+    fields["export-edit-accounts"].appendChild(row);
+    access.addEventListener("change", () => { if (!access.checked) writable.checked = false; updateBusy(); });
+    exportAccountControls.push({username: grant.username, access, writable});
+  }
+  fields["export-edit-detail"].textContent = "已核对当前配置与实际工作区锁。保存会再次核对摘要与目录身份；账号不可失去其最后一个读取授权。";
+}
+
+fields["export-edit-select"].addEventListener("change", () => { clearExportEditor(); updateBusy(); });
+fields["export-edit-writable"].addEventListener("change", () => {
+  updateBusy();
+});
+fields["export-edit-context"].addEventListener("click", async () => {
+  if (busy || !stoppedVerified || !validExportName(fields["export-edit-select"].value)) return;
+  clearExportEditor(); setBusy(true);
+  try { showExportEditContext(await readJson("export-context", fields["export-edit-select"].value)); }
+  catch (error) { clearExportEditor("无法核对既有导出、实际停止属主及工作区锁。请检查私有配置并重新确认停止。"); stoppedVerified = false; }
+  finally { setBusy(false); }
+});
+fields["export-edit-save"].addEventListener("click", async () => {
+  if (busy || !stoppedVerified || !exportEditContext) return;
+  const request = JSON.parse(JSON.stringify(exportEditContext.request));
+  request.path = fields["export-edit-path"].value; request.writable = fields["export-edit-writable"].checked;
+  request.accounts = exportAccountControls.map(grant => ({username: grant.username, access: grant.access.checked, writable: grant.writable.checked}));
+  let hex;
+  try {
+    assertValidUtf8Strings(request);
+    if (utf8ByteLength(request.path) > 4096) throw new Error("Path too long");
+    const bytes = new TextEncoder().encode(JSON.stringify(request));
+    if (bytes.length > 32768) throw new Error("Export request exceeds bound");
+    hex = Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("");
+  } catch (error) { fields["export-edit-detail"].textContent = "拟保存的路径或请求超出文本预算，请缩短后再保存。"; return; }
+  clearExportEditor("正在核对原配置、实际停止属主与目录身份，保存导出配置…");
+  toggleContext = null; setBusy(true);
+  try {
+    const value = await readJson("export", hex);
+    if (!value || value.format_version !== 1 || value.scope !== "fixed_ksu_instance" || value.update_confirmed !== true ||
+        value.configuration_changed !== true || value.may_have_committed === true || value.export_name !== request.export_name ||
+        value.path !== request.path || value.writable !== request.writable || value.control_owner_stopped !== true || value.service_started !== false ||
+        value.requires_explicit_restart !== true || value.remote_backup_complete !== false || !restoreId(value.gateway_digest, 64) ||
+        typeof value.backup !== "string" || !value.backup.startsWith("/data/adb/sync-extend/")) throw new Error("Export publication unconfirmed");
+    clearRuntime("导出配置已保存，后台尚未启动。");
+    // These cards describe the old configuration. Discard them until a fresh
+    // gateway read rather than presenting old paths as the newly saved scope.
+    fields.exports.textContent = ""; fields.exports.hidden = true;
+    exportResults = new Map(); probeButtons = [];
+    gatewayConfigured = false; gatewayDisabled = false;
+    setStatus("gateway", "配置已保存", "旧导出列表已清除。请启动已有部署，再刷新读取当前配置并测试导出。");
+    await readJson("toggle-context").then(showToggleContext);
+    fields["export-edit-detail"].textContent = `导出 ${request.export_name} 已保存为 ${request.path || "整个工作区根（空路径）"}，旧配置已私有备份。请点击“启动已有部署”，再刷新并测试导出。`;
+  } catch (error) {
+    stoppedVerified = false; toggleContext = null;
+    clearExportEditor("本次保存未确认，配置可能已改变。请重新确认停止并读取当前目录与权限，再决定下一步；不要直接重试。");
   } finally { setBusy(false); }
 });
 

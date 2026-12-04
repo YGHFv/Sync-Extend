@@ -12,6 +12,8 @@ use std::{
 
 mod private_config;
 pub use private_config::{UnixPrivateConfig, UnixPrivateConfigReplaceFailure, UnixPrivateConfigReplacement};
+mod existing_directory;
+pub use existing_directory::UnixExistingDirectory;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct UnixFileKey {

@@ -143,3 +143,10 @@ footer { padding: 15px 6px 0; font-size: 0.8125rem; }
   button { font-size: 0.875rem; padding-inline: 9px; }
   .restore-controls { grid-template-columns: minmax(0, 1fr); }
 }
+
+.export-editor { margin-top: 1.5rem; padding-top: 1rem; border-top: 1px solid #ddd; }
+.export-check { display: flex; align-items: center; gap: .5rem; min-width: 0; overflow-wrap: anywhere; }
+.export-check input { flex: 0 0 auto; width: auto; }
+.export-account-list { display: grid; gap: .75rem; margin: 1rem 0; }
+.export-account { display: flex; flex-wrap: wrap; gap: .75rem 1rem; padding: .75rem; border: 1px solid #ddd; border-radius: .5rem; }
+.export-account-name { flex: 1 1 100%; min-width: 0; overflow-wrap: anywhere; }

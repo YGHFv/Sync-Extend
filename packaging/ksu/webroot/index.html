@@ -164,6 +164,28 @@
         <button id="toggle-gateway" type="button" disabled>修改网关开关</button>
         <button id="start-webdav" type="button" disabled>启动已有部署</button>
       </div>
+      <div class="export-editor" aria-labelledby="export-editor-title">
+        <h3 id="export-editor-title">编辑已有导出</h3>
+        <p id="export-edit-detail" class="detail" role="status">停止服务并确认已停止，再读取既有导出的目录和权限。保存不启动服务。</p>
+        <div class="restore-controls">
+          <label class="restore-field restore-wide">已有导出
+            <select id="export-edit-select" disabled aria-label="选择已有导出"></select>
+          </label>
+        </div>
+        <div class="actions"><button id="export-edit-context" type="button" disabled>读取目录与权限</button></div>
+        <p id="export-edit-current" class="detail">尚未读取绑定的原配置。</p>
+        <div class="restore-controls">
+          <label class="restore-field restore-wide">新目录（相对工作区根，留空代表整个工作区根）
+            <input id="export-edit-path" maxlength="4096" placeholder="documents/archive；留空选择整个工作区根" disabled>
+          </label>
+          <label class="export-check"><input id="export-edit-writable" type="checkbox" disabled> 允许此导出写入</label>
+        </div>
+        <p class="detail">当前 Android 网关仅支持读取；写入授权可保存，尚不能修改文件。</p>
+        <p class="detail">目录必须已存在，不能经过符号链接。仅修改对此导出的授权。实际写入需要同时允许此导出与账号写入。至少保留一个已有账号对此导出的读取权限。</p>
+        <div id="export-edit-accounts" class="export-account-list" aria-label="已有账号对此导出的授权"></div>
+        <div class="actions"><button id="export-edit-save" type="button" class="primary" disabled>保存目录与权限</button></div>
+        <p class="detail">保存时再次核对原配置、目录身份、停止属主及实际工作区锁。保存后需手动启动，再刷新与测试。</p>
+      </div>
       <ul id="exports" class="exports" aria-label="已配置的导出目录" hidden></ul>
       <p id="probe-result" class="detail" role="status" hidden></p>
     </section>

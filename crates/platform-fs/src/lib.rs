@@ -5,7 +5,7 @@ mod unix_noreplace;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub use unix_noreplace::{
     acquire_sidecar_owner, create_anonymous_upload, probe_no_replace, NoReplaceProbeReport,
-    UnixFileKey,
+    UnixFileKey, UnixExistingDirectory,
     UnixPrivateConfig, UnixPrivateConfigReplaceFailure, UnixPrivateConfigReplacement,
 };
 

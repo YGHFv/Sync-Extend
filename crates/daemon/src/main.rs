@@ -10,6 +10,8 @@ mod deployment;
 mod easytier;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod ksu_gateway_config;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod ksu_export_config;
 #[cfg(target_os = "linux")]
 mod linux_namespace;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -79,6 +81,16 @@ enum Command {
     KsuWebdavToggle {
         #[arg(long, conflicts_with = "request_hex", required_unless_present = "request_hex")]
         context: bool,
+        #[arg(long)]
+        request_hex: Option<String>,
+    },
+    /// Inspect or edit one existing export of the stopped fixed KernelSU deployment.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    KsuWebdavExport {
+        #[arg(long, conflicts_with = "request_hex", required_unless_present = "request_hex")]
+        context: bool,
+        #[arg(long, requires = "context")]
+        export_name: Option<String>,
         #[arg(long)]
         request_hex: Option<String>,
     },
@@ -1922,6 +1934,11 @@ async fn execute(
         LocalSpace::open(data)?.with_limits(limits.clone())
     };
     match cli.command {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Command::KsuWebdavExport { context, export_name, request_hex } => {
+            print(&if context { ksu_export_config::context(export_name.as_deref().ok_or("existing export name required")?)? }
+                else { ksu_export_config::apply(request_hex.as_deref().ok_or("explicit export request required")?)? })?;
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Command::KsuWebdavToggle { context, request_hex } => {
             print(&if context { ksu_gateway_config::context()? }

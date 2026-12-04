@@ -6,8 +6,8 @@ use std::path::{Component, Path, PathBuf};
 use sync_extend_core_model::{deployment::DeploymentRole, ContentId};
 use sync_extend_platform_fs::{LocalControlListener, UnixPrivateConfig};
 
-const STATE: &str = "/data/adb/sync-extend";
-type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
+pub(super) const STATE: &str = "/data/adb/sync-extend";
+pub(super) type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -23,17 +23,17 @@ struct ToggleRequest {
     enable: bool,
 }
 
-struct Inputs {
-    module: UnixPrivateConfig,
-    module_bytes: Vec<u8>,
-    deployment: UnixPrivateConfig,
-    deployment_bytes: Vec<u8>,
-    gateway: UnixPrivateConfig,
-    gateway_bytes: Vec<u8>,
-    credential_guard: UnixPrivateConfig,
-    gateway_path: PathBuf,
-    enabled: bool,
-    control: (u64, u64, u32),
+pub(super) struct Inputs {
+    pub(super) module: UnixPrivateConfig,
+    pub(super) module_bytes: Vec<u8>,
+    pub(super) deployment: UnixPrivateConfig,
+    pub(super) deployment_bytes: Vec<u8>,
+    pub(super) gateway: UnixPrivateConfig,
+    pub(super) gateway_bytes: Vec<u8>,
+    pub(super) credential_guard: UnixPrivateConfig,
+    pub(super) gateway_path: PathBuf,
+    pub(super) enabled: bool,
+    pub(super) control: (u64, u64, u32),
 }
 
 fn private_path(value: &Path) -> Result<()> {
@@ -50,7 +50,7 @@ fn private_path(value: &Path) -> Result<()> {
     Ok(())
 }
 
-fn load() -> Result<Inputs> {
+pub(super) fn load() -> Result<Inputs> {
     // These fixed locations are also used by common.sh/service.sh. An arbitrary
     // caller-selected empty control directory cannot establish stopped state.
     let root = Path::new(STATE);
@@ -161,7 +161,7 @@ fn load() -> Result<Inputs> {
 }
 
 impl Inputs {
-    fn verify(&self) -> Result<()> {
+    pub(super) fn verify(&self) -> Result<()> {
         self.credential_guard.verify()?;
         if self.module.read()? != self.module_bytes
             || self.deployment.read()? != self.deployment_bytes
@@ -241,38 +241,66 @@ pub fn apply(request_hex: &str) -> Result<Value> {
     replacement.push(b'\n');
     let _ = super::webdav::parse_original_bytes(&replacement)?;
     inputs.verify()?;
-    let published = match inputs.gateway.replace(&inputs.gateway_bytes, &replacement) {
-        Ok(published) => published,
-        Err(failure) => {
-            return Ok(json!({ "format_version": 1, "scope": "fixed_ksu_instance",
+    let mut result = inputs.publish(&replacement, &_stopped_owner)?;
+    if result["update_confirmed"] == true {
+        result["enabled"] = Value::Bool(request.enable);
+    }
+    Ok(result)
+}
+
+impl Inputs {
+    fn verify_unchanged_bindings(&self) -> Result<()> {
+        self.credential_guard.verify()?;
+        if self.module.read()? != self.module_bytes
+            || self.deployment.read()? != self.deployment_bytes
+            || UnixPrivateConfig::observe_directory(&Path::new(STATE).join("control"))?
+                != self.control
+        {
+            return Err("KSU original deployment/control binding changed".into());
+        }
+        Ok(())
+    }
+
+    /// The caller retains the real fixed control owner and any selected
+    /// LocalSpace writer/root guards through publication and post-review.
+    pub(super) fn publish(
+        &self,
+        replacement: &[u8],
+        _stopped_owner: &LocalControlListener,
+    ) -> Result<Value> {
+        let _ = super::webdav::parse_original_bytes(replacement)?;
+        self.verify()?;
+        let published = match self.gateway.replace(&self.gateway_bytes, replacement) {
+            Ok(published) => published,
+            Err(failure) => {
+                return Ok(json!({ "format_version": 1, "scope": "fixed_ksu_instance",
             "configuration_changed": if failure.may_have_committed { Value::Null } else { Value::Bool(false) }, "update_confirmed": false,
             "may_have_committed": failure.may_have_committed, "backup": failure.backup,
             "staged": failure.staged, "requires_configuration_review": true,
             "service_started": false, "remote_backup_complete": false }))
-        }
-    };
-    // Once rename occurred, later errors are not automatically rolled back.
-    let reviewed = (|| -> Result<bool> {
-        let current = UnixPrivateConfig::open(&inputs.gateway_path)?;
-        let backup = UnixPrivateConfig::open(&published.backup)?;
-        Ok(current.identity() == published.identity
-            && backup.read()? == inputs.gateway_bytes
-            && inputs.module.read()? == inputs.module_bytes
-            && inputs.deployment.read()? == inputs.deployment_bytes
-            && current.read()? == replacement)
-    })()
-    .unwrap_or(false);
-    if !reviewed {
-        return Ok(json!({ "format_version": 1, "scope": "fixed_ksu_instance",
+            }
+        };
+        // Once rename occurred, later errors are not automatically rolled back.
+        let reviewed = (|| -> Result<bool> {
+            let current = UnixPrivateConfig::open(&self.gateway_path)?;
+            let backup = UnixPrivateConfig::open(&published.backup)?;
+            Ok(current.identity() == published.identity
+                && backup.read()? == self.gateway_bytes
+                && self.verify_unchanged_bindings().is_ok()
+                && current.read()? == replacement)
+        })()
+        .unwrap_or(false);
+        if !reviewed {
+            return Ok(json!({ "format_version": 1, "scope": "fixed_ksu_instance",
         "update_confirmed": false, "configuration_changed": null, "may_have_committed": true,
         "backup": published.backup, "requires_configuration_review": true,
         "service_started": false, "remote_backup_complete": false }));
+        }
+        Ok(
+            json!({ "format_version": 1, "scope": "fixed_ksu_instance", "update_confirmed": true,
+        "configuration_changed": true, "gateway_digest": ContentId::hash(replacement),
+        "backup": published.backup, "bytes": published.bytes, "control_owner_stopped": true,
+        "service_started": false, "requires_explicit_restart": true, "remote_backup_complete": false }),
+        )
     }
-    Ok(
-        json!({ "format_version": 1, "scope": "fixed_ksu_instance", "update_confirmed": true,
-        "configuration_changed": true, "enabled": request.enable,
-        "gateway_digest": ContentId::hash(&replacement), "backup": published.backup,
-        "bytes": published.bytes, "control_owner_stopped": true, "service_started": false,
-        "requires_explicit_restart": true, "remote_backup_complete": false }),
-    )
 }
