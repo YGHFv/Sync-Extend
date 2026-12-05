@@ -212,6 +212,7 @@ pub(in crate::unix_node_archive) fn ordered_inputs(archive: &VerifiedNodeStateAr
                     return Err(ReconcileError::Invariant("Unix ordered exact turn frontier"));
                 }
                 let (role, name) = match record.input {
+                    OriginalUnixTransitionInput::OriginalReceivedRelocationV1 { .. } => ("original_relocation_intent", format!("unix-original-relocation-{}-{turn}.intent.v1", prior.generation)),
                     OriginalUnixTransitionInput::OriginalReceivedSubtreeV5 { .. } => ("original_subtree_intent", format!("unix-original-subtree-{}-{turn}.intent.v5", prior.generation)),
                     OriginalUnixTransitionInput::OriginalReceivedPrefixV4 { .. } => ("original_prefix_intent", format!("unix-original-prefix-{}-{turn}.intent.v4", prior.generation)),
                     OriginalUnixTransitionInput::Local { .. } => ("local_intent", format!("unix-local-{}-{turn}.intent", prior.generation)),
@@ -241,6 +242,13 @@ pub(in crate::unix_node_archive) fn ordered_inputs(archive: &VerifiedNodeStateAr
                         .and_then(|object| object.digest.as_ref())
                         .ok_or(ReconcileError::Invariant("original prefix actual retained closed predecessor"))?;
                     super::original_durable::verify_prefix_lineage(archive, current, prior, predecessor, &record, turn, read)?;
+                }
+                if matches!(&record.input, OriginalUnixTransitionInput::OriginalReceivedRelocationV1 { .. }) {
+                    let predecessor = current.objects.iter().find(|object| object.role == "generation_record"
+                        && object.path == format!("unix-generation-{:04}.frames", prior.generation))
+                        .and_then(|object| object.digest.as_ref())
+                        .ok_or(ReconcileError::Invariant("original relocation exact retained closed predecessor"))?;
+                    super::original_durable::verify_relocation_lineage(archive, current, prior, predecessor, &record, turn, read)?;
                 }
                 inputs.push((record.clone(), intent));
                 frontier = record.after;

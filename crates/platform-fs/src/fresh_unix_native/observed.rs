@@ -211,6 +211,14 @@ impl<'n> AcquiredUnixChildDirectory<'n> {
     }
 }
 impl ObservedUnixNativeFile<'_> {
+    /// Read the group from this same retained FD, with the complete captured
+    /// file observation checked on both sides. No creator or writer is issued.
+    pub fn original_group_id(&self) -> io::Result<u32> {
+        self.verify()?;
+        let group = self.original.as_ref().ok_or_else(|| refuse("original group observation file absent"))?.metadata()?.gid();
+        self.verify()?;
+        Ok(group)
+    }
     /// Describe the current regular member through this actual retained FD.
     /// This readonly value grants no creator, parent or relocation authority.
     /// The caller supplies its own already authenticated directory membership;

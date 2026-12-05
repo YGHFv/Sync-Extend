@@ -124,6 +124,8 @@ pub use unix_original_journal::{
     PreparedOriginalUnixMaterialization, OriginalUnixMaterializationRecovery, PendingOriginalUnixMaterializationJournal,
     OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal,
     OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, PreparedOriginalUnixPrefixStep, PendingOriginalUnixPrefixJournal,
+    OriginalUnixRelocationDescription, OriginalUnixRelocationKind,
+    PreparedOriginalUnixRelocation, PendingOriginalUnixRelocationJournal,
     OriginalUnixRecoveryIntent, OriginalUnixCommittedReceive, OriginalUnixForwardedSubtreePlan, OriginalUnixTransitionInput,
     OriginalUnixTransitionRecord, PreparedOriginalUnixForwardedOperation, PreparedOriginalUnixMetadataReceive,
     OriginalUnixHistoryRetention, OriginalUnixJournalObservation, OriginalUnixPlannerCloseFailure,

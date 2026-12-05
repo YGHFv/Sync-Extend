@@ -60,6 +60,13 @@ pub(super) fn relocate(
 }
 
 impl<'n> OriginalUnixNativeRoot<'n> {
+    /// Synchronize this retained original root after a witnessed relocation.
+    /// This exposes no path reopen, child creator or relocation permission.
+    pub fn sync_original_until(&self, deadline: std::time::Instant) -> io::Result<()> {
+        super::sealed::check_deadline(Some(deadline))?; self.verify()?;
+        self.original.original.directories.last().ok_or_else(|| refuse("original sync root FD absent"))?.file.sync_all()?;
+        super::sealed::check_deadline(Some(deadline))?; self.verify()
+    }
     pub(super) fn relocation_parent(&self) -> io::Result<(&NamespaceLoan<'n>, &Arc<AnchoredParent>)> {
         self.verify()?; Ok((&self.namespace, &self.original.original))
     }

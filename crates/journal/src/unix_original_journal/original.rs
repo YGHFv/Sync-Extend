@@ -13,6 +13,10 @@ pub use prefix::{OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, Prep
 #[path = "original_subtree.rs"]
 pub(super) mod subtree;
 pub use subtree::{OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal};
+#[path = "original_relocation.rs"]
+pub(super) mod relocation;
+pub use relocation::{OriginalUnixRelocationDescription, OriginalUnixRelocationKind,
+    PreparedOriginalUnixRelocation, PendingOriginalUnixRelocationJournal};
 
 pub struct PreparedOriginalUnixMaterialization {
     binding: OriginalUnixSqliteSessionBinding,

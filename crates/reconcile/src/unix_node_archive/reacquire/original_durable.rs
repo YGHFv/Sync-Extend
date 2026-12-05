@@ -11,6 +11,9 @@ mod ready;
 mod prefix;
 #[path = "original_subtree.rs"]
 mod subtree;
+#[path = "original_relocation.rs"]
+mod relocation;
+pub(super) use relocation::{PendingRelocationDescription, RelocationPlanOnly, verify_relocation_lineage};
 pub use subtree::PreparedOriginalSubtreeNative;
 pub(super) use subtree::{PendingSubtreeDescription, SubtreePlanOnly, verify_subtree_lineage};
 pub use prefix::PreparedOriginalPrefixNative;
@@ -116,6 +119,8 @@ impl VerifiedNodeStateArchive {
 impl<'a, 'n> PendingOriginalRecovery<'a, 'n> {
     pub fn resume(mut self) -> std::result::Result<super::original::ClosedOriginalUnixPage, UnixGenerationReacquireFailure<'a, 'n>> {
         let mut node = self.original.take().expect("same retained original recovery");
+        if node.original_relocation.is_some() { return node.resume_pending_relocation(&self.limits); }
+        if node.original_relocation_plan_only.is_some() { return node.apply_received_original_page(&self.request, &self.limits); }
         if node.original_subtree.is_some() { return node.resume_pending_subtree(&self.limits); }
         if node.original_subtree_plan_only.is_some() { return node.prepare_received_original_subtree_native(&self.request, &self.limits)?.apply(); }
         if node.original_prefix.is_some() { return node.resume_pending_prefix(&self.limits); }
@@ -216,7 +221,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         for name in self.root(true).read_only_child_names(budget::MAX_OBJECTS)? {
             self.check_execution()?;
             if !name.starts_with("unix-original-") { continue; }
-            let role = if name.starts_with("unix-original-subtree-") && name.ends_with(".plan.v5") { "original_subtree_plan" }
+            let role = if name.starts_with("unix-original-relocation-") && name.ends_with(".plan.v1") { "original_relocation_plan" }
+                else if name.starts_with("unix-original-relocation-") && name.ends_with(".ready.v1") { "original_relocation_ready" }
+                else if name.starts_with("unix-original-relocation-") && name.ends_with(".native.v1") { "original_relocation_native" }
+                else if name.starts_with("unix-original-relocation-") && name.ends_with(".intent.v1") { "original_relocation_intent" }
+                else if name.starts_with("unix-original-relocation-") && name.ends_with(".progress.v1") { "original_relocation_progress" }
+                else if name.starts_with("unix-original-subtree-") && name.ends_with(".plan.v5") { "original_subtree_plan" }
                 else if name.starts_with("unix-original-subtree-") && name.ends_with(".ready.v5") { "original_subtree_ready" }
                 else if name.starts_with("unix-original-subtree-") && name.ends_with(".native.v5") { "original_subtree_native" }
                 else if name.starts_with("unix-original-subtree-") && name.ends_with(".intent.v5") { "original_subtree_intent" }

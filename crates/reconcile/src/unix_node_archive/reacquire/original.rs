@@ -106,7 +106,13 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                     }
                     _ => None,
                 };
-                self.apply_original_file_step(&envelope, 0, bytes.as_deref(), limits)?;
+                let existing_file_relocation = match &operation.payload.change {
+                    Change::Rename { entry_id, .. } | Change::Delete { entry_id } => self.manifest.entries.get(entry_id)
+                        .is_some_and(|entry| entry.kind == EntryKind::File),
+                    Change::Put { .. } => false,
+                };
+                if existing_file_relocation { self.apply_original_relocation_step(request, limits)?; }
+                else { self.apply_original_file_step(&envelope, 0, bytes.as_deref(), limits)?; }
             }
             let manifest = self
                 .journal

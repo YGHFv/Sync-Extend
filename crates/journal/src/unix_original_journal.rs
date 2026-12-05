@@ -25,7 +25,9 @@ trait OriginalRecoveryFrontier {
         manifest: &sync_extend_core_model::Manifest) -> Result<()>;
     fn verify_opened_original(&self, original: &mut OriginalUnixRestoredJournal<'_>) -> Result<()>;
 }
-pub use original::{OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal,
+pub use original::{OriginalUnixRelocationDescription, OriginalUnixRelocationKind,
+    PreparedOriginalUnixRelocation, PendingOriginalUnixRelocationJournal,
+    OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal,
     PreparedOriginalUnixMaterialization, OriginalUnixMaterializationRecovery,
     PendingOriginalUnixMaterializationJournal, OriginalUnixRecoveryIntent,
     OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, PreparedOriginalUnixPrefixStep, PendingOriginalUnixPrefixJournal};
