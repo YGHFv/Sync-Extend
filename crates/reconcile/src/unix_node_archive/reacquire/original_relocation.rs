@@ -691,8 +691,12 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         if source.parent().parts.is_empty() { self.root(false).sync_original_until(deadline)?; }
         else { self.directories.get(&source.parent()).ok_or(ReconcileError::Invariant("original relocation sync source parent FD absent"))?
             .sync_original_until(deadline)?; }
-        self.observed.get(ready).ok_or(ReconcileError::Invariant("original relocation sync ready FD absent"))?
-            .sync_original_and_parent_until(deadline)?;
+        match (self.created.get(ready), self.observed.get(ready)) {
+            (Some(file), None) => file.sync_original_and_parent_until(deadline)?,
+            (None, Some(file)) => file.sync_original_and_parent_until(deadline)?,
+            (None, None) => return Err(ReconcileError::Invariant("original relocation sync ready FD absent")),
+            (Some(_), Some(_)) => return Err(ReconcileError::Invariant("original relocation sync ready FD custody ambiguous")),
+        }
         self.check_execution()
     }
 

@@ -228,6 +228,21 @@ impl<'namespace> FreshUnixNativeFile<'namespace> {
 }
 
 impl SealedUnixNativeFile<'_> {
+    /// Synchronize this same sealed file and its retained original parent.
+    /// No bytes are written and no new creator or observation is obtained.
+    pub fn sync_original_and_parent_until(&self, deadline: Instant) -> io::Result<()> {
+        check_deadline(Some(deadline))?;
+        self.verify()?;
+        check_deadline(Some(deadline))?;
+        self.original.original.file.sync_all()?;
+        check_deadline(Some(deadline))?;
+        self.original.original.parent.directories.last()
+            .ok_or_else(|| refuse("sealed original sync parent FD absent"))?
+            .file.sync_all()?;
+        check_deadline(Some(deadline))?;
+        self.verify()?;
+        check_deadline(Some(deadline))
+    }
     pub fn exchange_with(&mut self, other: &mut SealedUnixNativeFile<'_>) -> io::Result<()> {
         self.verify()?; other.verify()?;
         let (first, second) = super::file_relocation::exchange(
