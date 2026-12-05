@@ -512,6 +512,7 @@ impl<'a, 'n> PreparedOriginalPrefixNative<'a, 'n> {
                 node.record = ready.graphs[i + 1].clone(); node.record.objects.extend(metadata);
                 node.record.rows = sql.rows(i)?.clone(); node.record.root = sql.manifest(i)?.root()?;
                 node.record.turns = first + i as u32;
+                crate::fault::checkpoint_indexed("unix_original_prefix_effect_before_completion", i);
                 crate::fault::checkpoint("unix_original_prefix_effect_before_completion");
                 node.verify_original_graph()?;
                 node.verify_prefix_listings(&plan, &ready, i + 1)?;
@@ -529,6 +530,7 @@ impl<'a, 'n> PreparedOriginalPrefixNative<'a, 'n> {
                 let receipt_slot = step_slot(generation, first + i as u32, "ordered");
                 node.create(&native_slot, &bytes)?;
                 node.record.objects.push(node.describe_created(&native_slot, "original_prefix_native", &bytes)?);
+                crate::fault::checkpoint_indexed("unix_original_prefix_completion_durable_before_sql", i);
                 crate::fault::checkpoint("unix_original_prefix_completion_durable_before_sql");
                 require_current_generation(node.root(true), generation, node.execution_deadline)?;
                 node.verify_original_graph()?;
@@ -545,6 +547,7 @@ impl<'a, 'n> PreparedOriginalPrefixNative<'a, 'n> {
                     node.create(&intent_slot, &intent)?;
                     node.record.objects.push(node.describe_created(&intent_slot, "original_prefix_intent", &intent)?);
                     let phase = journal.commit_received_original_prefix_step(prepared, &node.created[&intent_slot])?;
+                    crate::fault::checkpoint_indexed("unix_original_prefix_sqlafter_before_ordered", i);
                     crate::fault::checkpoint("unix_original_prefix_sqlafter_before_ordered");
                     let receipt = phase.receipt_bytes()?.to_vec();
                     node.create(&receipt_slot, &receipt)?;
@@ -555,8 +558,10 @@ impl<'a, 'n> PreparedOriginalPrefixNative<'a, 'n> {
                 node.journal = Some(journal);
                 let actual = completed?;
                 node.record.rows = actual.rows; node.record.root = actual.root; node.record.turns += 1;
+                crate::fault::checkpoint_indexed("unix_original_prefix_ordered_before_progress", i);
                 crate::fault::checkpoint("unix_original_prefix_ordered_before_progress");
                 node.publish_prefix_progress(&self.prefix, &plan, &self.plan, &self.ready, i, &bytes)?;
+                crate::fault::checkpoint_indexed("unix_original_prefix_progress_before_next", i);
                 crate::fault::checkpoint("unix_original_prefix_progress_before_next");
                 // The parent capability stays poisoned between steps; ordinary
                 // scan/write cannot enter during a partially materialized page.
@@ -920,6 +925,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                             | "original_prefix_intent" | "original_prefix_progress" | "ordered_receipt"))).cloned().collect();
                     self.record = pending.ready.graphs[i + 1].clone(); self.record.objects.extend(metadata);
                     pending.native_index = i + 1;
+                    crate::fault::checkpoint_indexed("unix_original_prefix_effect_before_completion", i);
                     crate::fault::checkpoint("unix_original_prefix_effect_before_completion");
                 }
                 let deadline = self.execution_deadline.ok_or(ReconcileError::Invariant("original prefix bounded recovery deadline"))?;
@@ -955,6 +961,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                     let phase = journal.finish_witnessed_step(self.root(true), self.prefix_actual_member(&plan_slot)?, &pending.plan_bytes,
                         self.prefix_actual_member(&ready_slot)?, &pending.ready_bytes, self.prefix_actual_member(&native_slot)?, &native,
                         self.prefix_actual_member(&intent_slot)?, limits.max_storage_entries)?;
+                    crate::fault::checkpoint_indexed("unix_original_prefix_sqlafter_before_ordered", i);
                     crate::fault::checkpoint("unix_original_prefix_sqlafter_before_ordered");
                     let receipt = phase.receipt_bytes()?.to_vec();
                     self.create(&receipt_slot, &receipt)?;
@@ -968,8 +975,10 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 let (journal, prefix) = match journal.into_completed() { Ok(value) => value,
                     Err((error, journal)) => { self.original_prefix_journal = Some(journal); return Err(error.into()); } };
                 self.journal = Some(journal);
+                crate::fault::checkpoint_indexed("unix_original_prefix_ordered_before_progress", i);
                 crate::fault::checkpoint("unix_original_prefix_ordered_before_progress");
                 self.publish_prefix_progress(&prefix, &pending.plan, &pending.plan_bytes, &pending.ready_bytes, i, &native)?;
+                crate::fault::checkpoint_indexed("unix_original_prefix_progress_before_next", i);
                 crate::fault::checkpoint("unix_original_prefix_progress_before_next");
                 Ok((prefix, i + 1))
             })();
