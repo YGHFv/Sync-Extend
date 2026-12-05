@@ -132,6 +132,18 @@ function Get-PackageImage {
 
 function Confirm-PackageInventory([string]$Directory, $Manifest) {
     $expected = @($Manifest.package_files)
+    # Input serialization order is not filesystem enumeration/culture order.
+    # Match exact names; reject both duplicate names and case aliases before
+    # comparing the same complete size/hash inventory. Version/source/package
+    # validation above remains mandatory and is not replaced by this map.
+    $expectedByPath = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    $seenPaths = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($entry in $expected) {
+        if ($entry.path -isnot [string] -or !$seenPaths.Add($entry.path)) {
+            throw 'The package input inventory contains an invalid, duplicate or case-alias path.'
+        }
+        $expectedByPath.Add($entry.path, $entry)
+    }
     $manifestPath = [IO.Path]::GetFullPath((Join-Path $Directory 'package.json'))
     $items = @(Get-ChildItem -LiteralPath $Directory -Force -Recurse)
     if (@($items | Where-Object { $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count -ne 0) {
@@ -145,15 +157,18 @@ function Confirm-PackageInventory([string]$Directory, $Manifest) {
                 bytes = [long]$_.Length
             }
         }
-    } | Where-Object { $null -ne $_ } | Sort-Object -Property path)
+    } | Where-Object { $null -ne $_ })
     if ($actual.Count -ne $expected.Count) { throw 'Package files differ from the declared input inventory.' }
-    for ($index = 0; $index -lt $expected.Count; $index++) {
-        if ($actual[$index].path -cne $expected[$index].path -or
-            $actual[$index].sha256 -cne $expected[$index].sha256 -or
-            $actual[$index].bytes -ne $expected[$index].bytes) {
+    foreach ($entry in $actual) {
+        $declared = $null
+        if (!$expectedByPath.TryGetValue($entry.path, [ref]$declared) -or
+            $entry.sha256 -cne $declared.sha256 -or
+            $entry.bytes -ne $declared.bytes) {
             throw 'A package file differs from its source-bound inventory.'
         }
+        [void]$expectedByPath.Remove($entry.path)
     }
+    if ($expectedByPath.Count -ne 0) { throw 'A declared package file is missing.' }
 }
 
 function Test-SamePackageManifest($Left, $Right) {
