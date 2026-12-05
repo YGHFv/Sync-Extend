@@ -93,6 +93,7 @@ mod read_lease;
 mod reference_reservation;
 mod replace_file;
 mod scan;
+mod local_change_order;
 mod snapshot_pruning;
 mod snapshot_retention;
 mod storage;
@@ -945,6 +946,7 @@ impl LocalSpace {
                 });
             }
         }
+        let changes = local_change_order::order(previous, changes)?;
         let mut operations = Vec::new();
         for change in changes {
             let seq = manifest
@@ -1042,6 +1044,7 @@ impl LocalSpace {
                 });
             }
         }
+        let changes = local_change_order::order(&previous, changes)?;
         let mut operations = Vec::new();
         for change in changes {
             let seq = manifest
