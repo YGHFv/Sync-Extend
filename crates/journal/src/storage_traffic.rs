@@ -6,6 +6,19 @@ mod project;
 mod restore;
 mod image;
 mod reference;
+mod operations;
+#[cfg(target_os="linux")]
+mod service;
+#[cfg(target_os="linux")]
+mod service_actor;
+#[cfg(target_os="linux")]
+mod admission;
+#[cfg(target_os="linux")]
+pub use admission::LinuxServiceTrafficPageAdmission;
+#[cfg(target_os="linux")]
+pub use service::{LinuxServiceTrafficPreparation,LinuxServiceTrafficPreparationFailure};
+#[cfg(target_os="linux")]
+pub use service_actor::{LinuxServiceTrafficActor,LinuxServiceTrafficOperation,LinuxServiceTrafficActorFailure};
 pub use reference::StorageCoverageReferenceRecord;
 pub use image::VerifiedStorageTrafficImage;
 pub use capture::StorageTrafficCapture;
@@ -29,6 +42,13 @@ type TrafficPermit = (String, String, String, u64, u64);
 type LedgerConnection = sync_extend_platform_fs::UnixSqliteLedgerConnection;
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
 type LedgerConnection = Connection;
+
+struct TrafficConfiguration {
+    gate:issuance::TrafficGate,
+    page_gate:issuance::PageGate,
+    reference_gate:reference::ReferenceGate,
+    query_budget:guard::QueryBudget,
+}
 
 pub struct StorageTrafficLedger {
     connection: LedgerConnection,
@@ -368,24 +388,12 @@ impl StorageTrafficLedger {
     fn configure_native(path:&Path,config:&StorageNodeConfig,device:&DeviceId,create:bool,read_only:bool,
         native:&mut Option<guard::NativeTrafficFiles>)->Result<Self>{
         let connection = &mut native.as_mut().expect("same acquired traffic originals").connection;
-        let query_budget = guard::configure_limits(&mut *connection, config, read_only)?;
-        let (gate, page_gate) = issuance::install(connection)?;
-        let reference_gate = reference::install(connection)?;
-        if create {
-            let tx = connection.unchecked_transaction()?;
-            tx.execute_batch(journal_sql!("storage-traffic-schema.sql"))?;
-            tx.execute(
-                "INSERT INTO owner VALUES(?1,?2,?3,?4,?5)",
-                params![
-                    config.space_id.as_str(),
-                    device.as_str(),
-                    config.fingerprint()?.as_str(),
-                    crate::sql_integer(config.max_traffic_bytes)?,
-                    crate::sql_integer(config.expires_at_ms)?
-                ],
-            )?;
-            tx.commit()?;
-        }
+        #[cfg(any(target_os="linux",target_os="android"))]
+        let fields=Self::configure_fields(config,device,create,read_only,connection)?;
+        #[cfg(not(any(target_os="linux",target_os="android")))]
+        let fields=Self::configure_fields(config,device,create,read_only,
+            &mut crate::sqlite_mutation::OrdinarySqliteMutation(connection))?;
+        let TrafficConfiguration{gate,page_gate,reference_gate,query_budget}=fields;
         let max_file_bytes = guard::max_file_bytes(config)?;
         let native = native.take().expect("configured original traffic files");
         let result = Self {
@@ -405,6 +413,32 @@ impl StorageTrafficLedger {
             absent_sidecars: native.absent_sidecars,
         };
         Ok(result)
+    }
+
+    // One body for ordinary owners and the same-registration scoped service
+    // facade. It owns only audited gates/budgets, never a raw SQLite loan.
+    fn configure_fields<C:crate::sqlite_mutation::SqliteMutation>(
+        config:&StorageNodeConfig,device:&DeviceId,create:bool,read_only:bool,connection:&mut C,
+    )->Result<TrafficConfiguration>{
+        let query_budget = guard::configure_limits_fields(connection, config, read_only)?;
+        let (gate, page_gate) = issuance::install(connection)?;
+        let reference_gate = reference::install(connection)?;
+        if create {
+            let tx = connection.unchecked_transaction()?;
+            tx.execute_batch(journal_sql!("storage-traffic-schema.sql"))?;
+            tx.execute(
+                "INSERT INTO owner VALUES(?1,?2,?3,?4,?5)",
+                params![
+                    config.space_id.as_str(),
+                    device.as_str(),
+                    config.fingerprint()?.as_str(),
+                    crate::sql_integer(config.max_traffic_bytes)?,
+                    crate::sql_integer(config.expires_at_ms)?
+                ],
+            )?;
+            tx.commit()?;
+        }
+        Ok(TrafficConfiguration{gate,page_gate,reference_gate,query_budget})
     }
 
     fn audit(&self, config: &StorageNodeConfig, device: &DeviceId) -> Result<(u64, usize)> {
@@ -458,75 +492,7 @@ impl StorageTrafficLedger {
         bytes: u64,
         at: u64,
     ) -> Result<()> {
-        config.validate()?;
-        if !config.enabled
-            || !matches!(direction, "ingress" | "egress")
-            || (direction == "ingress" && at >= config.expires_at_ms)
-            || bytes > config.max_request_bytes
-        {
-            return Err(JournalError::Invariant(
-                "storage traffic expired/invalid charge",
-            ));
-        }
-        let tx =
-            rusqlite::Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        let (before, count) = self.audit(config, device)?;
-        let old: Option<u64> = tx
-            .query_row(
-                "SELECT bytes FROM traffic WHERE request=?1 AND content=?2 AND direction=?3",
-                params![request.as_str(), chunk.as_str(), direction],
-                |row| sql_nonnegative(row.get::<_, i64>(0)?, 0),
-            )
-            .optional()?;
-        if let Some(old) = old {
-            if old != bytes {
-                return Err(JournalError::Invariant("traffic retry charge differs"));
-            }
-            tx.commit()?;
-            return Ok(());
-        }
-        if count >= config.max_metadata_entries
-            || before
-                .checked_add(bytes)
-                .is_none_or(|sum| sum > config.max_traffic_bytes)
-        {
-            return Err(JournalError::Invariant("storage traffic quota exhausted"));
-        }
-        *self
-            .gate
-            .lock()
-            .map_err(|_| JournalError::Invariant("storage traffic gate poisoned"))? = Some((
-            request.to_string(),
-            chunk.to_string(),
-            direction.to_owned(),
-            bytes,
-            at,
-        ));
-        let outcome = tx.execute(
-            "INSERT INTO traffic VALUES(?1,?2,?3,?4,?5)",
-            params![
-                request.as_str(),
-                chunk.as_str(),
-                direction,
-                crate::sql_integer(bytes)?,
-                crate::sql_integer(at)?
-            ],
-        );
-        *self
-            .gate
-            .lock()
-            .map_err(|_| JournalError::Invariant("storage traffic gate poisoned"))? = None;
-        if outcome? != 1 {
-            return Err(JournalError::Invariant("storage traffic exact insert"));
-        }
-        let (after, rows) = self.audit(config, device)?;
-        if after != before + bytes || rows != count + 1 {
-            return Err(JournalError::Invariant(
-                "storage traffic exact postwrite receipt",
-            ));
-        }
-        tx.commit()?;
-        Ok(())
+        operations::TrafficOperations::with_ordinary(self,|operations|operations.charge(config,device,request,chunk,direction,bytes,at))
     }
 
     pub fn charged_bytes(&self, config: &StorageNodeConfig, device: &DeviceId) -> Result<u64> {
@@ -541,88 +507,10 @@ impl StorageTrafficLedger {
         envelope: &ForwardedPageEnvelope,
         at: u64,
     ) -> Result<ContentId> {
-        config.admits(
-            &envelope.origin.device_id,
-            &envelope.forwarder.device_id,
-            at,
-        )?;
-        Self::approved_envelope(config, device, envelope)?;
-        let id = envelope
-            .signed_page
-            .page
-            .storage_id()
-            .map_err(|_| JournalError::Invariant("storage page stable identity"))?;
-        let json = serde_json::to_string(envelope)?;
-        if json.len() > 2 * 1024 * 1024 {
-            return Err(JournalError::Invariant("storage page envelope bytes"));
-        }
-        let digest = ContentId::hash(json.as_bytes());
-        let tx =
-            rusqlite::Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        self.audit(config, device)?;
-        let old: Option<String> = tx
-            .query_row(
-                "SELECT envelope FROM pages WHERE storage_id=?1",
-                [id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(old) = old {
-            let prior: ForwardedPageEnvelope = serde_json::from_str(&old)?;
-            // A new channel envelope must preserve the exact independently signed page.
-            if prior
-                .signed_page
-                .page
-                .storage_id()
-                .map_err(|_| JournalError::Invariant("storage prior page identity"))?
-                != id
-                || prior.signed_page.page.operations != envelope.signed_page.page.operations
-                || prior.origin.public_key != envelope.origin.public_key
-                || prior.receiver.public_key != envelope.receiver.public_key
-            {
-                return Err(JournalError::Invariant("storage page collision"));
-            }
-            tx.commit()?;
-            return Ok(id);
-        }
-        let (_, count) = self.audit(config, device)?;
-        let bytes: u64 = tx.query_row(
-            "SELECT COALESCE(SUM(length(CAST(envelope AS BLOB))),0) FROM
-             (SELECT envelope FROM pages UNION ALL SELECT envelope FROM snapshots)",
-            [],
-            |row| sql_nonnegative(row.get::<_, i64>(0)?, 0),
-        )?;
-        if count >= config.max_metadata_entries
-            || bytes
-                .checked_add(json.len() as u64)
-                .is_none_or(|sum| sum > config.max_metadata_entries as u64 * 1024)
-        {
-            return Err(JournalError::Invariant(
-                "storage durable page metadata quota",
-            ));
-        }
-        *self
-            .page_gate
-            .lock()
-            .map_err(|_| JournalError::Invariant("storage page gate poisoned"))? =
-            Some((id.to_string(), digest.to_string(), at));
-        let outcome = tx.execute(
-            "INSERT INTO pages VALUES(?1,?2,?3,?4)",
-            params![id.as_str(), json, digest.as_str(), crate::sql_integer(at)?],
-        );
-        *self
-            .page_gate
-            .lock()
-            .map_err(|_| JournalError::Invariant("storage page gate poisoned"))? = None;
-        if outcome? != 1 {
-            return Err(JournalError::Invariant("storage durable page exact insert"));
-        }
-        self.audit(config, device)?;
-        tx.commit()?;
-        Ok(id)
+        operations::TrafficOperations::with_ordinary(self,|operations|operations.retain_page(config,device,envelope,at))
     }
 
-    fn approved_envelope(
+    pub(crate) fn approved_envelope(
         config: &StorageNodeConfig,
         device: &DeviceId,
         envelope: &ForwardedPageEnvelope,
@@ -681,74 +569,7 @@ impl StorageTrafficLedger {
         envelope: &ForwardedSnapshotEnvelope,
         at: u64,
     ) -> Result<ContentId> {
-        config.admits(
-            &envelope.origin.device_id,
-            &envelope.forwarder.device_id,
-            at,
-        )?;
-        Self::approved_snapshot(config, device, envelope)?;
-        let id = envelope
-            .report_id()
-            .map_err(|_| JournalError::Invariant("storage snapshot durable identity"))?;
-        let json = serde_json::to_string(envelope)?;
-        if json.len() > 8 * 1024 * 1024 + 128 * 1024 {
-            return Err(JournalError::Invariant("storage snapshot metadata bytes"));
-        }
-        let digest = ContentId::hash(json.as_bytes());
-        let tx =
-            rusqlite::Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        let (_, count) = self.audit(config, device)?;
-        let old: Option<String> = tx
-            .query_row(
-                "SELECT envelope FROM snapshots WHERE storage_id=?1",
-                [id.as_str()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(old) = old {
-            let prior: ForwardedSnapshotEnvelope = serde_json::from_str(&old)?;
-            if prior.signed_report != envelope.signed_report {
-                return Err(JournalError::Invariant(
-                    "storage snapshot identity collision",
-                ));
-            }
-            tx.commit()?;
-            return Ok(id);
-        }
-        let bytes: u64 = tx.query_row(
-            "SELECT COALESCE(SUM(length(CAST(envelope AS BLOB))),0) FROM
-             (SELECT envelope FROM pages UNION ALL SELECT envelope FROM snapshots)",
-            [],
-            |row| sql_nonnegative(row.get::<_, i64>(0)?, 0),
-        )?;
-        if count >= config.max_metadata_entries
-            || bytes
-                .checked_add(json.len() as u64)
-                .is_none_or(|sum| sum > config.max_metadata_entries as u64 * 1024)
-        {
-            return Err(JournalError::Invariant(
-                "storage snapshot aggregate metadata quota",
-            ));
-        }
-        *self
-            .page_gate
-            .lock()
-            .map_err(|_| JournalError::Invariant("storage snapshot gate poisoned"))? =
-            Some((id.to_string(), digest.to_string(), at));
-        let outcome = tx.execute(
-            "INSERT INTO snapshots VALUES(?1,?2,?3,?4)",
-            params![id.as_str(), json, digest.as_str(), crate::sql_integer(at)?],
-        );
-        *self
-            .page_gate
-            .lock()
-            .map_err(|_| JournalError::Invariant("storage snapshot gate poisoned"))? = None;
-        if outcome? != 1 {
-            return Err(JournalError::Invariant("storage snapshot exact insert"));
-        }
-        self.audit(config, device)?;
-        tx.commit()?;
-        Ok(id)
+        operations::TrafficOperations::with_ordinary(self,|operations|operations.retain_snapshot(config,device,envelope,at))
     }
 
     fn approved_snapshot(

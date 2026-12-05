@@ -6,6 +6,26 @@ use sync_extend_reconcile::StorageNode;
 #[cfg(target_os = "linux")]
 #[derive(Subcommand)]
 pub enum LinuxOwnerAction {
+    /// Receive one signed page containing no content, then close that same graph.
+    /// This does not create a listener or run a general Storage service.
+    ContentFreeReceive {
+        #[arg(long)]
+        page: std::path::PathBuf,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1048576))]
+        max_output_bytes: u32,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1048575))]
+        terminal_output_reserve_bytes: u32,
+    },
+    /// Receive one finite plan on the same registered node, then close once.
+    /// No socket/listener, async session or content-bearing CAS is selected.
+    ContentFreeReceivePlan {
+        #[arg(long)]
+        plan: std::path::PathBuf,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1048576))]
+        max_output_bytes: u32,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1048575))]
+        terminal_output_reserve_bytes: u32,
+    },
     /// Run the actual acquired ordinary owner on its acquiring thread. This does
     /// not import a sealed installation or enable recovered Storage admission.
     Run {
@@ -173,6 +193,14 @@ pub fn run_linux_owner_before_threads(
         return run_acquired_linux_service(config_path, forwarder, 0, 1, *max_lifetime_secs,
             *max_output_bytes, *terminal_output_reserve_bytes, Some((output.as_path(), limits.as_path())));
     }
+    if let LinuxOwnerAction::ContentFreeReceive { page, max_output_bytes, terminal_output_reserve_bytes } = action {
+        return super::storage_content_free_owner::run(config_path, page, entered, owner_timeout_ms,
+            *max_output_bytes, *terminal_output_reserve_bytes);
+    }
+    if let LinuxOwnerAction::ContentFreeReceivePlan { plan, max_output_bytes, terminal_output_reserve_bytes } = action {
+        return super::storage_content_free_owner::run_plan(config_path, plan, entered, owner_timeout_ms,
+            *max_output_bytes, *terminal_output_reserve_bytes);
+    }
     // The ordinary operator branch has one absolute command budget. Bootstrap,
     // initialization, node loans and owner release never restart that clock.
     let budget=sync_extend_platform_fs::LinuxStorageCloseBudget::from_deadline(
@@ -180,7 +208,7 @@ pub fn run_linux_owner_before_threads(
     check_owner_invocation(budget)?;
     // Parse both complete typed inputs and IDs before owner/native acquisition.
     let parsed = match action {
-        LinuxOwnerAction::Run { .. } | LinuxOwnerAction::Capture { .. } => unreachable!("handled before ordinary owner inspection"),
+        LinuxOwnerAction::Run { .. } | LinuxOwnerAction::Capture { .. } | LinuxOwnerAction::ContentFreeReceive { .. } | LinuxOwnerAction::ContentFreeReceivePlan { .. } => unreachable!("handled before ordinary owner inspection"),
         LinuxOwnerAction::BootstrapBudget => ParsedLinuxOwnerAction::BootstrapBudget,
         LinuxOwnerAction::Init => ParsedLinuxOwnerAction::Init,
         LinuxOwnerAction::Status => ParsedLinuxOwnerAction::Status,

@@ -9,6 +9,7 @@ impl LinuxStorageNodeAcquireFailure{
         budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
         error: ReconcileError, stage: &'static str) -> Self {
         let mut terminal=LinuxStorageNodeCloseFailure{
+            service_probe:owner.service_probe(),
             first:None,later:Vec::new(),original:Some(Originals{journal:None,cas:None,traffic:None,
                 lock:None,identity:None,owner:Some(owner),config,device:None}),
             cas_failure:None,journal_failure:None,traffic_failure:None,native_failures:Vec::new(),
@@ -25,6 +26,8 @@ impl LinuxStorageNodeAcquireFailure{
     pub fn has_retained_originals(&self)->bool{self.terminal.has_retained_originals()}
     pub fn actual_control_prefix_recorded(&self)->bool{self.terminal.actual_control_prefix_recorded()}
     pub fn terminal_failure(&self)->&LinuxStorageNodeCloseFailure{&self.terminal}
+    pub(crate) fn service_closed_loan(&self,probe:&sync_extend_platform_fs::LinuxStorageServiceProbe)
+        ->Option<ClosedLinuxStorageNodeLoan>{self.terminal.service_closed_loan(probe)}
     pub fn close_remaining_with_budget(mut self,parent:sync_extend_platform_fs::LinuxStorageCloseBudget)->Self{
         self.terminal.budget=self.terminal.budget.tighten(parent);self.terminal.advance();self
     }
@@ -40,7 +43,9 @@ impl StorageNode{
         budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
     ) -> LinuxStorageNodeAcquireFailure {
         let Self{journal,cas,traffic,config,device,_lock,linux_identity_control,linux_storage_owner,..}=self;
+        let service_probe=linux_storage_owner.as_ref().and_then(|owner|owner.service_probe());
         let mut terminal=LinuxStorageNodeCloseFailure{
+            service_probe,
             first:None,later:Vec::new(),original:Some(Originals{journal:Some(journal),cas:Some(cas),
                 traffic:Some(traffic),lock:Some(_lock),identity:linux_identity_control,
                 owner:linux_storage_owner,config,device:Some(device)}),
@@ -130,6 +135,7 @@ impl StorageNode{
         restored_archive: Option<&crate::unix_node_archive::VerifiedStorageArchive>)
         ->std::result::Result<Self,LinuxStorageNodeAcquireFailure>{
         let mut stage=LinuxStorageNodeCloseFailure{
+            service_probe:owner.service_probe(),
             first:None,later:Vec::new(),original:Some(Originals{journal:None,cas:None,traffic:None,
                 lock:None,identity:None,owner:Some(owner),config,device:None}),
             cas_failure:None,journal_failure:None,traffic_failure:None,native_failures:Vec::new(),
@@ -143,6 +149,7 @@ impl StorageNode{
             use std::fs;
             let original=stage.original.as_mut().expect("same acquiring graph");
             let owner=original.owner.as_ref().expect("same acquired owner");
+            owner.check_service_phase(sync_extend_platform_fs::LinuxStorageServicePhase::Work)?;
             owner.bind_parent_close_budget(budget)?;
             if budget.remaining().is_zero(){return Err(ReconcileError::Invariant("original Storage acquisition budget exhausted with owner retained"))}
             original.config.validate()?;owner.verify_config(&original.config,create)?;

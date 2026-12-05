@@ -83,6 +83,13 @@ impl Gate {
         }
         Ok(gate)
     }
+    /// Same actual registered gate only. Service boundaries must report a
+    /// poisoned cleanup as a later typed error, not rely on Permit::drop.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn clear_checked(&self)->Result<()> {
+        let mut held=self.0.lock().map_err(|_|JournalError::Invariant("original issuer cleanup poisoned"))?;
+        *held=None;Ok(())
+    }
     pub(crate) fn permit(&self, values: Vec<Value>) -> Result<Permit> {
         let mut held = self
             .0
@@ -327,6 +334,37 @@ impl Journal {
         proof: &RemotePublicationProof,
         approved: &[u8; 32],
     ) -> Result<bool> {
+        self.read_view().retain_original_provenance_shared(self.max_storage_entries,
+            &self.original_operation_issuance,None,proof,approved)
+    }
+
+    pub fn original_provenance(
+        &self,
+        space: &SpaceId,
+        origin: &DeviceId,
+        sequence: u64,
+    ) -> Result<Option<RemotePublicationProof>> {
+        let bounds = self.writer_capacity_limits(self.max_storage_entries)?;
+        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
+        self.read_view().audit_original_provenance_capacity(
+            space,
+            crate::limits::MAX_ENTRIES,
+            bounds,
+        )?;
+        let result = audit(&self.connection)?.into_iter().find(|p| {
+            p.operation.payload.space_id == *space
+                && p.operation.payload.origin_device_id == *origin
+                && p.operation.payload.origin_seq == sequence
+        });
+        tx.commit()?;
+        Ok(result)
+    }
+}
+
+impl crate::JournalReadView<'_> {
+    pub(crate) fn retain_original_provenance_shared(&self,maximum:usize,gate:&Gate,
+        commits:Option<&crate::receive_operations::ReceiveCommitFacts>,
+        proof:&RemotePublicationProof,approved:&[u8;32])->Result<bool>{
         if &proof.public_key != approved {
             return Err(JournalError::Invariant(
                 "original approved source key differs",
@@ -334,17 +372,17 @@ impl Journal {
         }
         let values = columns(proof)?;
         let space = &proof.operation.payload.space_id;
-        let bounds = self.writer_capacity_limits(self.max_storage_entries)?;
-        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        if self.state("space_id")?.as_ref() != Some(&space.to_string())
-            || self.state("device_id")?.as_ref()
+        let bounds = crate::storage_policy::capacity_limits(maximum)?;
+        let tx = Transaction::new_unchecked(self.connection, TransactionBehavior::Immediate)?;
+        if self.audited_state("space_id")?.as_ref() != Some(&space.to_string())
+            || self.audited_state("device_id")?.as_ref()
                 == Some(&proof.operation.payload.origin_device_id.to_string())
         {
             return Err(JournalError::Invariant(
                 "original receiver independent identity",
             ));
         }
-        let before = self.read_view().audit_original_provenance_capacity(
+        let before = self.audit_original_provenance_capacity(
             space,
             crate::limits::MAX_ENTRIES,
             bounds,
@@ -360,7 +398,7 @@ impl Journal {
             if &old != new {
                 return Err(JournalError::Invariant("original provenance equivocation"));
             }
-            tx.commit()?;
+            crate::receive_operations::commit(tx,commits)?;
             return Ok(false);
         }
         if !before.report.within_accounted_limits() {
@@ -390,7 +428,7 @@ impl Journal {
                 "original prospective capacity exceeded",
             ));
         }
-        let _permit = self.original_operation_issuance.permit(values.clone())?;
+        let _permit = gate.permit(values.clone())?;
         if tx.execute(
             "INSERT INTO main.original_operation_provenance VALUES(?1,?2,?3,?4,?5,?6)",
             rusqlite::params_from_iter(&values),
@@ -400,7 +438,7 @@ impl Journal {
                 "original provenance insert differs",
             ));
         }
-        let after = self.read_view().audit_original_provenance_capacity(
+        let after = self.audit_original_provenance_capacity(
             space,
             crate::limits::MAX_ENTRIES,
             bounds,
@@ -443,29 +481,7 @@ impl Journal {
                 "original exact all-table postwrite receipt",
             ));
         }
-        tx.commit()?;
+        crate::receive_operations::commit(tx,commits)?;
         Ok(true)
-    }
-
-    pub fn original_provenance(
-        &self,
-        space: &SpaceId,
-        origin: &DeviceId,
-        sequence: u64,
-    ) -> Result<Option<RemotePublicationProof>> {
-        let bounds = self.writer_capacity_limits(self.max_storage_entries)?;
-        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
-        self.read_view().audit_original_provenance_capacity(
-            space,
-            crate::limits::MAX_ENTRIES,
-            bounds,
-        )?;
-        let result = audit(&self.connection)?.into_iter().find(|p| {
-            p.operation.payload.space_id == *space
-                && p.operation.payload.origin_device_id == *origin
-                && p.operation.payload.origin_seq == sequence
-        });
-        tx.commit()?;
-        Ok(result)
     }
 }

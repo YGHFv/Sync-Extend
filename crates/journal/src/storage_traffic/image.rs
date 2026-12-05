@@ -7,30 +7,43 @@ use rusqlite::{Connection, MAIN_DB};
 pub(super) struct TrafficRead<'a> {
     connection: &'a Connection,
     native: Option<&'a StorageTrafficLedger>,
+    service_budget:Option<&'a guard::QueryBudget>,
+    service_verify:Option<&'a dyn Fn()->Result<()>>,
 }
 impl<'a> TrafficRead<'a> {
     pub(super) fn native(ledger: &'a StorageTrafficLedger) -> Self {
         Self {
             connection: &ledger.connection,
             native: Some(ledger),
+            service_budget:None,
+            service_verify:None,
         }
+    }
+    #[cfg(target_os="linux")]
+    pub(super) fn service(connection:&'a Connection,query:&'a guard::QueryBudget,verify:&'a dyn Fn()->Result<()>)->Self{
+        Self{connection,native:None,service_budget:Some(query),service_verify:Some(verify)}
     }
     fn require_work_remaining(&self) -> Result<()> {
         inspection_deadline::check()?;
         if let Some(native) = self.native {
             native.require_work_remaining()?;
         }
+        if let Some(budget)=self.service_budget{guard::require_query_remaining(budget)?;}
         Ok(())
     }
     fn verify_native(&self) -> Result<()> {
         if let Some(native) = self.native {
             native.verify_native()?;
         }
+        if let Some(verify)=self.service_verify{verify()?;}
         self.require_work_remaining()
     }
     fn begin_query(&self, config: &StorageNodeConfig, device: &DeviceId) -> Result<usize> {
         if let Some(native) = self.native {
             return native.begin_query(config, device);
+        }
+        if let Some(budget)=self.service_budget{
+            config.validate()?;guard::reset_query(budget,config)?;self.verify_native()?;
         }
         guard::validate_read_policy(self.connection, config, device, &|| {
             self.require_work_remaining()
@@ -309,6 +322,8 @@ impl VerifiedStorageTrafficImage {
                 let reader = TrafficRead {
                     connection: &transaction,
                     native: None,
+                    service_budget:None,
+                    service_verify:None,
                 };
                 let (charged_bytes, _) = reader.audit(config, device)?;
                 let pages = reader.pages_inner(config, device)?;

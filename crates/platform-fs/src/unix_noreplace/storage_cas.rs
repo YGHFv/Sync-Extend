@@ -415,6 +415,41 @@ struct Graph {
     owner: Arc<LinuxNamespaceCapability>,
 }
 
+/// Capture a lower original's first cleanup purpose from its actual namespace
+/// owner, never from a caller deadline or a directory/path reconstruction.
+/// Retries keep this same phase/generation even after the original graph was
+/// disassembled into a truthful descriptor-close prefix.
+fn begin_cas_native_close(
+    purpose: &mut Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>,
+    probe: Option<crate::LinuxStorageServiceProbe>,
+) -> io::Result<Option<crate::LinuxStorageServiceStamp>> {
+    if purpose.is_none() {
+        if let Some(probe) = probe {
+            *purpose = Some(crate::linux_storage_service_envelope::ServiceNativeClosePurpose::capture(&probe)?);
+        }
+    }
+    purpose.as_ref().map(crate::linux_storage_service_envelope::ServiceNativeClosePurpose::begin).transpose()
+}
+
+#[derive(Debug)]
+struct CasAuditPostcheckFailure { first: io::Error, later: io::Error }
+impl std::fmt::Display for CasAuditPostcheckFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{}; later original CAS phase postcheck: {}", self.first, self.later)
+    }
+}
+impl std::error::Error for CasAuditPostcheckFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(&self.first) }
+}
+fn finish_cas_audit(result: io::Result<()>, stamp: Option<crate::LinuxStorageServiceStamp>) -> io::Result<()> {
+    let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
+    match (result, post) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(first), Err(later)) => Err(io::Error::other(CasAuditPostcheckFailure { first, later })),
+        (Err(error), _) | (_, Err(error)) => Err(error),
+    }
+}
+
 impl Graph {
     fn tighten_budget(&mut self, parent: crate::LinuxStorageCloseBudget) -> crate::LinuxStorageCloseBudget {
         let budget = self.invocation_budget.map_or(parent, |original| original.tighten(parent));
@@ -422,6 +457,12 @@ impl Graph {
         budget
     }
     fn verify(&self) -> io::Result<()> {
+        let probe = self.owner.service_probe();
+        let stamp = probe.as_ref().map(|probe| probe.begin(probe.phase()?)).transpose()?;
+        let result = self.verify_original();
+        finish_cas_audit(result, stamp)
+    }
+    fn verify_original(&self) -> io::Result<()> {
         crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
         self.owner.verify()?;
         if self.owner.owner_generation() != self.generation
@@ -551,7 +592,7 @@ impl Graph {
             let _ = Box::leak(Box::new(self));
             return Err(refuse("base graph requires its actual CAS terminal owner"));
         }
-        LinuxStorageCasDirectoryGuard { graph: Some(self) }.close()
+        LinuxStorageCasDirectoryGuard { graph: Some(self), service_close: None }.close()
     }
 }
 
@@ -885,6 +926,7 @@ impl LinuxStorageCas {
     pub fn directory_guard(&self) -> io::Result<LinuxStorageCasDirectoryGuard> {
         Ok(LinuxStorageCasDirectoryGuard {
             graph: Some(self.graph.duplicate()?),
+            service_close: None,
         })
     }
 
@@ -1237,6 +1279,7 @@ impl LinuxStorageCas {
         let budget = self.graph.tighten_budget(budget);
         let mut terminal = LinuxStorageCasCloseFailure {
             budget,
+            service_close: None,
             first: None,
             later: Vec::new(),
             original: Some(self),
@@ -1286,6 +1329,7 @@ impl LinuxStorageCas {
 /// Same base graph and lease, then an accumulated actual native close prefix.
 pub struct LinuxStorageCasCloseFailure {
     budget: crate::LinuxStorageCloseBudget,
+    service_close: Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>,
     first: Option<io::Error>,
     later: Vec<io::Error>,
     original: Option<LinuxStorageCas>,
@@ -1331,6 +1375,9 @@ impl LinuxStorageCasCloseFailure {
         }
     }
     fn deadline(&mut self) -> bool {
+        if let Some(purpose) = &self.service_close {
+            if let Err(error) = purpose.remaining() { self.note(error); return false; }
+        }
         if self.budget.remaining().is_zero() {
             self.note(io::Error::new(io::ErrorKind::TimedOut,
                 "original CAS close parent deadline exhausted; same graph retained"));
@@ -1338,6 +1385,17 @@ impl LinuxStorageCasCloseFailure {
         } else { true }
     }
     fn advance(&mut self) {
+        let probe = self.original.as_ref().and_then(|original| original.graph.owner.service_probe())
+            .or_else(|| self.owner.as_ref().and_then(|owner| owner.service_probe()));
+        let stamp = match begin_cas_native_close(&mut self.service_close, probe) {
+            Ok(stamp) => stamp, Err(error) => { self.note(error); return; }
+        };
+        self.advance_original();
+        // Even a native failure/early prefix return completes the admitted
+        // unit. Late actual closes stay counted while their error is retained.
+        if let Err(error) = stamp.map_or(Ok(()), |stamp| stamp.finish()) { self.note(error); }
+    }
+    fn advance_original(&mut self) {
         if !self.deadline() { return; }
         if let Some(mut original) = self.original.take() {
             original.graph.tighten_budget(self.budget);
@@ -1613,6 +1671,9 @@ fn open_file_at_with_budget(
 
 pub struct LinuxStorageCasDirectoryGuard {
     graph: Option<Graph>,
+    // A directory prefix returned by an actual file terminal keeps that same
+    // original cleanup phase/generation; it may not borrow a later clock.
+    service_close: Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>,
 }
 
 impl LinuxStorageCasDirectoryGuard {
@@ -1622,10 +1683,13 @@ impl LinuxStorageCasDirectoryGuard {
             .map_or(0, |graph| 5 + usize::from(graph.lost_found.is_some()))
     }
     pub fn verify(&self) -> io::Result<()> {
-        self.graph
+        let stamp = self.service_close.as_ref()
+            .map(crate::linux_storage_service_envelope::ServiceNativeClosePurpose::begin).transpose()?;
+        let result = self.graph
             .as_ref()
-            .ok_or_else(|| refuse("original directory guard ended"))?
-            .verify()
+            .ok_or_else(|| refuse("original directory guard ended"))
+            .and_then(Graph::verify);
+        finish_cas_audit(result, stamp)
     }
 
     pub fn close_retaining(self) -> Result<(), LinuxStorageCasDirectoryCloseFailure> {
@@ -1636,6 +1700,7 @@ impl LinuxStorageCasDirectoryGuard {
         let mut failure = LinuxStorageCasDirectoryCloseFailure {
             first: None,
             budget,
+            service_close: self.service_close.take(),
             later: Vec::new(),
             graph: self.graph.take(),
             owner: None,
@@ -1661,7 +1726,8 @@ impl Drop for LinuxStorageCasDirectoryGuard {
     fn drop(&mut self) {
         if let Some(graph) = self.graph.take() {
             if let Err(failure) =
-                (LinuxStorageCasDirectoryGuard { graph: Some(graph) }).close_retaining()
+                (LinuxStorageCasDirectoryGuard { graph: Some(graph),
+                    service_close: self.service_close.take() }).close_retaining()
             {
                 let _ = Box::leak(Box::new(failure));
             }
@@ -1838,6 +1904,7 @@ impl LinuxStorageCasFileGuard {
             first: None,
             later: Vec::new(),
             budget,
+            service_close: None,
             original: Some(self),
             lease_failure: None,
             native_failures: Vec::new(),
@@ -1903,6 +1970,7 @@ impl Drop for LinuxStorageCasFileGuard {
 pub struct LinuxStorageCasDirectoryCloseFailure {
     first: Option<io::Error>,
     budget: crate::LinuxStorageCloseBudget,
+    service_close: Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>,
     later: Vec<io::Error>,
     graph: Option<Graph>,
     owner: Option<Arc<LinuxNamespaceCapability>>,
@@ -1920,6 +1988,9 @@ impl LinuxStorageCasDirectoryCloseFailure {
         }
     }
     fn deadline(&mut self) -> bool {
+        if let Some(purpose) = &self.service_close {
+            if let Err(error) = purpose.remaining() { self.note(error); return false; }
+        }
         if self.budget.remaining().is_zero() {
             self.note(io::Error::new(io::ErrorKind::TimedOut,
                 "original CAS directory close parent deadline exhausted; same prefix retained"));
@@ -1927,6 +1998,15 @@ impl LinuxStorageCasDirectoryCloseFailure {
         } else { true }
     }
     fn advance(&mut self) {
+        let probe = self.graph.as_ref().and_then(|graph| graph.owner.service_probe())
+            .or_else(|| self.owner.as_ref().and_then(|owner| owner.service_probe()));
+        let stamp = match begin_cas_native_close(&mut self.service_close, probe) {
+            Ok(stamp) => stamp, Err(error) => { self.note(error); return; }
+        };
+        self.advance_original();
+        if let Err(error) = stamp.map_or(Ok(()), |stamp| stamp.finish()) { self.note(error); }
+    }
+    fn advance_original(&mut self) {
         if !self.deadline() { return; }
         if !self.native_failures.is_empty() {
             return;
@@ -2066,6 +2146,7 @@ pub struct LinuxStorageCasFileCloseFailure {
     first: Option<io::Error>,
     later: Vec<io::Error>,
     budget: crate::LinuxStorageCloseBudget,
+    service_close: Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>,
     original: Option<LinuxStorageCasFileGuard>,
     lease_failure: Option<crate::linux_write_lease::OriginalWriteLeaseCloseFailure>,
     native_failures: Vec<crate::UnixOriginalResourceCloseFailure>,
@@ -2099,6 +2180,15 @@ impl LinuxStorageCasFileCloseFailure {
         }
     }
     fn advance(&mut self) {
+        let probe = self.original.as_ref().and_then(|original| original.graph.as_ref())
+            .and_then(|graph| graph.owner.service_probe());
+        let stamp = match begin_cas_native_close(&mut self.service_close, probe) {
+            Ok(stamp) => stamp, Err(error) => { self.note(error); return; }
+        };
+        self.advance_original();
+        if let Err(error) = stamp.map_or(Ok(()), |stamp| stamp.finish()) { self.note(error); }
+    }
+    fn advance_original(&mut self) {
         if !self.native_failures.is_empty() {
             return;
         }
@@ -2106,9 +2196,7 @@ impl LinuxStorageCasFileCloseFailure {
             return;
         };
         macro_rules! deadline {
-            () => { if self.budget.remaining().is_zero() {
-                self.note(io::Error::new(io::ErrorKind::TimedOut,
-                    "original CAS file close parent deadline exhausted; same prefix retained"));
+            () => { if !self.deadline() {
                 self.original = Some(original); return;
             } };
         }
@@ -2169,7 +2257,19 @@ impl LinuxStorageCasFileCloseFailure {
         self.directory = original
             .graph
             .take()
-            .map(|graph| LinuxStorageCasDirectoryGuard { graph: Some(graph) });
+            .map(|graph| LinuxStorageCasDirectoryGuard {
+                graph: Some(graph), service_close: self.service_close.clone(),
+            });
+    }
+    fn deadline(&mut self) -> bool {
+        if let Some(purpose) = &self.service_close {
+            if let Err(error) = purpose.remaining() { self.note(error); return false; }
+        }
+        if self.budget.remaining().is_zero() {
+            self.note(io::Error::new(io::ErrorKind::TimedOut,
+                "original CAS file close parent deadline exhausted; same prefix retained"));
+            false
+        } else { true }
     }
     pub fn take_actual_directory_prefix(&mut self) -> Option<LinuxStorageCasDirectoryGuard> {
         if self.original.is_none() && self.native_failures.is_empty() {

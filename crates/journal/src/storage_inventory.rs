@@ -176,6 +176,39 @@ impl Journal {
             .map(|r| r.0)
     }
 
+    /// Complete bounded inventory and immutable Storage identity in one held
+    /// read snapshot. This is metadata observation, not native owner authority.
+    #[cfg(target_os = "linux")]
+    pub fn storage_identity_inventory(
+        &self,
+        space: &SpaceId,
+        device: &sync_extend_core_model::DeviceId,
+        max: usize,
+        bounds: TreeRestoreInventoryLimits,
+    ) -> Result<JournalStorageInventory> {
+        let snapshot = if self.connection.is_autocommit() {
+            Some(Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?)
+        } else { None };
+        // Call the internal reader directly: it joins this transaction, and
+        // retains the entire whole-database preflight and every typed audit.
+        let (inventory, _) = self.audit_storage_inventory(space, max, bounds)?;
+        // The union of Journal::state's independent history checks stays
+        // explicit, even if an inventory audit also verifies related rows.
+        crate::history_reservation::validate_cancellation_connection(&self.connection)?;
+        crate::history_reservation::validate_native_liability_connection(&self.connection)?;
+        crate::history_reservation::validate_native_phase_connection(&self.connection)?;
+        let mut identity = Vec::with_capacity(3);
+        for row in inventory.rows().iter().filter(|row| row.table() == "local_state") {
+            if identity.len() == 3 {
+                return Err(invalid("storage-only Journal has unknown identity rows"));
+            }
+            identity.push(row.clone());
+        }
+        Self::validate_fresh_storage_identity_rows(&identity, space, device)?;
+        if let Some(snapshot) = snapshot { snapshot.commit()?; }
+        Ok(inventory)
+    }
+
     pub(crate) fn audit_storage_inventory(
         &self,
         space: &SpaceId,

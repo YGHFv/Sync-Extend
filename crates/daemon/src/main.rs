@@ -34,6 +34,8 @@ mod shutdown;
 mod storage;
 mod storage_pull_plan;
 mod storage_coverage;
+#[cfg(target_os = "linux")]
+mod storage_content_free_owner;
 mod storage_retirement_cli;
 #[cfg(target_os = "linux")]
 mod storage_migration_cli;
@@ -1720,7 +1722,7 @@ fn run() -> ExitCode {
         ) {
             Ok(()) => ExitCode::SUCCESS,
             Err(error) => {
-                if !matches!(action, storage_retirement_cli::LinuxOwnerAction::Run { .. } | storage_retirement_cli::LinuxOwnerAction::Capture { .. }) {
+                if !matches!(action, storage_retirement_cli::LinuxOwnerAction::Run { .. } | storage_retirement_cli::LinuxOwnerAction::Capture { .. } | storage_retirement_cli::LinuxOwnerAction::ContentFreeReceive { .. } | storage_retirement_cli::LinuxOwnerAction::ContentFreeReceivePlan { .. }) {
                     eprintln!("syncd: storage-only owner refused: {error}");
                 }
                 ExitCode::FAILURE

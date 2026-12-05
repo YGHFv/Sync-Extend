@@ -46,13 +46,38 @@ unsafe fn context<'a>(file: *mut ffi::sqlite3_file) -> io::Result<&'a mut OpenFi
 
 fn guarded(state: &State, failure: c_int, action: impl FnOnce() -> io::Result<c_int>) -> c_int {
     match catch_unwind(AssertUnwindSafe(|| {
-        state.verify()?;
-        let result = action()?;
-        state.verify()?;
-        Ok::<_, io::Error>(result)
+        #[cfg(target_os="linux")]
+        let unit=state.service_connection.as_ref()
+            .map(|probe|probe.begin_registration_callback()).transpose()?;
+        let result=state.verify().and_then(|()|action());
+        // Mandatory checks execute on action refusal too; preserve c_int.
+        let after=state.verify();
+        #[cfg(target_os="linux")]
+        let post=unit.map_or(Ok(()),|unit|unit.finish());
+        #[cfg(not(target_os="linux"))]
+        let post:io::Result<()>=Ok(());
+        let (first,value)=match result{Ok(value)=>(None,Some(value)),Err(error)=>(Some(error),None)};
+        let mut errors=first.into_iter().chain(after.err()).chain(post.err()).collect::<Vec<_>>();
+        if errors.is_empty(){Ok(value.expect("successful callback result preserved"))}
+        else{
+            let first=errors.remove(0);
+            Err(io::Error::new(first.kind(),crate::protected_artifact_unix::UnixIoErrorChain{
+                first,later:errors,actual_closed_descriptors:0,uncertain_close_attempts:0,retained_parent_scopes:1}))
+        }
     })) {
         Ok(Ok(result)) => result,
-        _ => {
+        error => {
+            #[cfg(target_os="linux")]
+            if state.service_connection.is_some(){
+                let actual=match error{
+                    Ok(Err(error))=>error,
+                    Err(_)=>refused("actual traffic callback panicked; original unit abandoned"),
+                    Ok(Ok(_))=>unreachable!("successful callback already returned"),
+                };
+                state.service_errors.record(actual);
+            }
+            #[cfg(not(target_os="linux"))]
+            let _=error;
             state.poisoned.store(true, Ordering::Release);
             failure
         }
@@ -142,6 +167,10 @@ unsafe extern "C" fn open(
         {
             return Err(refused("Unix ledger SQLite file class/flags rejected"));
         }
+        #[cfg(target_os="linux")]
+        if class==0{
+            if let Some(probe)=&state.service_connection{probe.claim_main_open()?;}
+        }
         let opened = Box::new(OpenFile {
             state: state.clone(),
             class,
@@ -163,16 +192,33 @@ unsafe extern "C" fn close(file: *mut ffi::sqlite3_file) -> c_int {
     if file.is_null() {
         return ffi::SQLITE_IOERR_CLOSE;
     }
+    // Preserve the ordinary VFS's original context-only close behavior.
     // SAFETY: only xOpen creates this sized NativeFile.
-    let native = unsafe { &mut *file.cast::<NativeFile>() };
-    if !native.context.is_null() {
-        // SAFETY: xOpen transferred one unique Box; this close consumes it once.
-        unsafe { drop(Box::from_raw(native.context)) };
-        native.context = ptr::null_mut();
+    let native=unsafe{&mut *file.cast::<NativeFile>()};
+    if native.context.is_null(){native.base.pMethods=ptr::null();return ffi::SQLITE_OK}
+    // SAFETY: actual initialized context retains its distinct registration.
+    let state=match unsafe{context(file)}{Ok(opened)=>opened.state.clone(),Err(_)=>return ffi::SQLITE_IOERR_CLOSE};
+    #[cfg(target_os="linux")]
+    let is_service=state.service_connection.is_some();
+    #[cfg(not(target_os="linux"))]
+    let is_service=false;
+    if !is_service{
+        // SAFETY: ordinary close consumes only its original xOpen Box.
+        unsafe{drop(Box::from_raw(native.context))};
+        native.context=ptr::null_mut();native.base.pMethods=ptr::null();return ffi::SQLITE_OK;
     }
-    native.base.pMethods = ptr::null();
-    // No file modification, checkpoint, sidecar deletion or implicit lock release.
-    ffi::SQLITE_OK
+    let result=guarded(&state,ffi::SQLITE_IOERR_CLOSE,||{
+        // SAFETY: only xOpen creates this sized NativeFile and original Box.
+        let native=unsafe{&mut *file.cast::<NativeFile>()};
+        if native.context.is_null(){return Err(refused("same ledger xClose context absent"))}
+        // This only ends actual xOpen memory, not its retained FD/lease parents.
+        unsafe{drop(Box::from_raw(native.context))};
+        native.context=ptr::null_mut();native.base.pMethods=ptr::null();
+        Ok(ffi::SQLITE_OK)
+    });
+    #[cfg(target_os="linux")]
+    if result!=ffi::SQLITE_OK{state.service_close_failed.store(true,Ordering::Release);}
+    result
 }
 
 fn range(offset: i64, amount: c_int, maximum: u64) -> io::Result<(u64, usize)> {
@@ -493,34 +539,55 @@ unsafe extern "C" fn full_path(
 }
 
 unsafe extern "C" fn randomness(
-    _: *mut ffi::sqlite3_vfs,
+    vfs: *mut ffi::sqlite3_vfs,
     length: c_int,
     output: *mut c_char,
 ) -> c_int {
-    if output.is_null() || !(0..=1024 * 1024).contains(&length) {
+    if vfs.is_null() || output.is_null() || !(0..=1024 * 1024).contains(&length) {
         return 0;
     }
-    // SAFETY: SQLite allocated this counted writable randomness buffer.
-    let bytes = unsafe { std::slice::from_raw_parts_mut(output.cast::<u8>(), length as usize) };
-    if getrandom::fill(bytes).is_ok() {
-        length
-    } else {
-        bytes.fill(0);
-        0
-    }
+    // SAFETY: live registration retains the exact same State.
+    let state=unsafe{owner(vfs)};
+    auxiliary(&state,0,||{
+        // SAFETY: SQLite allocated this counted writable randomness buffer.
+        let bytes = unsafe { std::slice::from_raw_parts_mut(output.cast::<u8>(), length as usize) };
+        if getrandom::fill(bytes).is_ok(){Ok(length)}else{bytes.fill(0);Ok(0)}
+    })
 }
 
-unsafe extern "C" fn sleep(_: *mut ffi::sqlite3_vfs, micros: c_int) -> c_int {
-    let micros = micros.clamp(0, 1_000_000);
-    std::thread::sleep(Duration::from_micros(micros as u64));
-    micros
+// Ordinary registrations retain their previous auxiliary behavior. Service
+// registrations also need their original callback purpose and full pre/post.
+fn auxiliary(state:&State,failure:c_int,action:impl FnOnce()->io::Result<c_int>)->c_int{
+    #[cfg(target_os="linux")]
+    if state.service_connection.is_some(){return guarded(state,failure,action)}
+    let _=state;
+    action().unwrap_or(failure)
 }
 
-unsafe extern "C" fn current_time_int64(_: *mut ffi::sqlite3_vfs, output: *mut i64) -> c_int {
-    if output.is_null() {
+unsafe extern "C" fn sleep(vfs: *mut ffi::sqlite3_vfs, micros: c_int) -> c_int {
+    if vfs.is_null(){return 0}
+    // SAFETY: actual live registration only.
+    let state=unsafe{owner(vfs)};
+    auxiliary(&state,0,||{
+        let wait=Duration::from_micros(micros.clamp(0,1_000_000) as u64);
+        #[cfg(target_os="linux")]
+        let wait=match &state.service{
+            Some(context)=>wait.min(context.probe.deadline()?.saturating_duration_since(std::time::Instant::now())),
+            None=>wait,
+        };
+        std::thread::sleep(wait);
+        Ok(wait.as_micros() as c_int)
+    })
+}
+
+unsafe extern "C" fn current_time_int64(vfs: *mut ffi::sqlite3_vfs, output: *mut i64) -> c_int {
+    if vfs.is_null() || output.is_null() {
         return ffi::SQLITE_ERROR;
     }
-    let value = SystemTime::now()
+    // SAFETY: actual live registration only.
+    let state=unsafe{owner(vfs)};
+    auxiliary(&state,ffi::SQLITE_ERROR,||{
+        let value = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .ok()
         .and_then(|time| i64::try_from(time.as_millis()).ok())
@@ -529,16 +596,21 @@ unsafe extern "C" fn current_time_int64(_: *mut ffi::sqlite3_vfs, output: *mut i
         Some(value) => {
             // SAFETY: SQLite supplies a writable signed Julian-millisecond output.
             unsafe { *output = value };
-            ffi::SQLITE_OK
+            Ok(ffi::SQLITE_OK)
         }
-        None => ffi::SQLITE_ERROR,
+        None => Ok(ffi::SQLITE_ERROR),
     }
+    })
 }
 
 unsafe extern "C" fn current_time(vfs: *mut ffi::sqlite3_vfs, output: *mut f64) -> c_int {
-    if output.is_null() {
+    if vfs.is_null() || output.is_null() {
         return ffi::SQLITE_ERROR;
     }
+    // SAFETY: actual live registration only; outer unit includes the final
+    // floating output write, not just the nested integer clock callback.
+    let state=unsafe{owner(vfs)};
+    auxiliary(&state,ffi::SQLITE_ERROR,||{
     let mut millis = 0;
     // SAFETY: this wrapper passes a sized local integer output.
     let result = unsafe { current_time_int64(vfs, &mut millis) };
@@ -546,7 +618,8 @@ unsafe extern "C" fn current_time(vfs: *mut ffi::sqlite3_vfs, output: *mut f64) 
         // SAFETY: caller supplies the sized floating-point output.
         unsafe { *output = millis as f64 / 86_400_000.0 };
     }
-    result
+    Ok(result)
+    })
 }
 
 static IO_METHODS: ffi::sqlite3_io_methods = ffi::sqlite3_io_methods {

@@ -2083,9 +2083,20 @@ impl StorageNode {
 
     pub(super) fn verify_storage(&self) -> Result<()> {
         #[cfg(target_os = "linux")]
-        {
+        if let Some(owner)=&self.linux_storage_owner {
+            owner.check_service_phase(sync_extend_platform_fs::LinuxStorageServicePhase::Work)?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let original_identity_verified = false;
+        #[cfg(target_os = "linux")]
+        let original_identity_verified = {
+            let mut verified = false;
             if let Some(owner) = &self.linux_storage_owner {
-                owner.verify_journal(&self.journal, &self.device)?;
+                let (space, device) = owner.verify_journal(&self.journal, &self.device)?;
+                if space != self.config.space_id || device != self.device {
+                    return Err(ReconcileError::Invariant("storage immutable role identity differs"));
+                }
+                verified = true;
                 owner.verify_original_identity_control(
                     self.linux_identity_control
                         .as_ref()
@@ -2096,15 +2107,16 @@ impl StorageNode {
                 )?;
             }
             self.cas.verify_inside_owner()?;
-        }
+            verified
+        };
         self.data_identity.verify(&self.config.data_dir)?;
         for (path, identity) in &self.file_identities {
             identity.verify(path)?;
         }
-        if self.journal.state("space_id")?.as_deref() != Some(self.config.space_id.as_str())
+        if !original_identity_verified && (self.journal.state("space_id")?.as_deref() != Some(self.config.space_id.as_str())
             || self.journal.state("device_id")?.as_deref() != Some(self.device.as_str())
             || self.journal.state("worktree")?.is_some()
-            || self.journal.state("storage_role")?.as_deref() != Some("storage-v1")
+            || self.journal.state("storage_role")?.as_deref() != Some("storage-v1"))
         {
             return Err(ReconcileError::Invariant(
                 "storage immutable role identity differs",

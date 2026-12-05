@@ -1247,7 +1247,7 @@ impl LinuxStorageRetirementBoundary {
         if let Some(error) = first {
             return combine_close(Err(error), graph.close(false));
         }
-        Ok(LinuxStorageCasDirectoryGuard { graph: Some(graph) })
+        Ok(LinuxStorageCasDirectoryGuard { graph: Some(graph), service_close: None })
     }
 }
 
@@ -1402,6 +1402,6 @@ impl LinuxStorageRetirementClosedBoundary {
         if let Err(error) = closed {
             return combine_close(Err(error), graph.close(false));
         }
-        Ok(LinuxStorageCasDirectoryGuard { graph: Some(graph) })
+        Ok(LinuxStorageCasDirectoryGuard { graph: Some(graph), service_close: None })
     }
 }

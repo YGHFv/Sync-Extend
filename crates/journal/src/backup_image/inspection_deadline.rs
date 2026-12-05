@@ -243,6 +243,16 @@ pub(crate) fn restore_after_migration(connection: &mut rusqlite::Connection) -> 
     }
     Ok(())
 }
+
+/// The actual mutable owner decides how a hook is composed. A scoped service
+/// view must keep its guard even when a migration cleared its local handler.
+pub(crate) fn restore_after_owned_migration<C: crate::sqlite_mutation::SqliteMutation>(connection: &mut C) -> Result<()> {
+    check()?;
+    if CURRENT.with(|current| current.get().is_some()) {
+        connection.progress_handler(1_000, Some(progress))?;
+    }
+    check()
+}
 impl super::JournalBackupImage {
     /// Keep one absolute inspection cap while an existing same-thread future
     /// runs. The cap is installed only during each poll, never across a yield.

@@ -5,12 +5,12 @@ use super::{key, name, UnixDirectory, UnixFileKey};
 use crate::{linux_write_lease::OriginalWriteLease, LinuxNamespaceCapability, LinuxNativeAttempt};
 use std::{
     collections::BTreeMap,
-    ffi::CString,
+    ffi::{CString, OsStr},
     fs::{File, OpenOptions},
     io,
     os::{
         fd::{AsRawFd, FromRawFd},
-        unix::fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt},
+        unix::{ffi::OsStrExt, fs::{FileExt, FileTypeExt, MetadataExt, OpenOptionsExt}},
     },
     path::{Path, PathBuf},
     sync::{
@@ -176,6 +176,7 @@ struct StorageExt4Profile {
 
 struct State {
     invocation_budget: Option<crate::LinuxStorageCloseBudget>,
+    service_probe: Option<crate::LinuxStorageServiceProbe>,
     directory: File,
     directory_path: PathBuf,
     directory_key: UnixFileKey,
@@ -203,6 +204,23 @@ struct State {
 
 fn refuse(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
+}
+fn check_acquisition_budget(parent: Option<crate::LinuxStorageCloseBudget>,
+    service: Option<&crate::LinuxStorageServiceProbe>) -> io::Result<()> {
+    crate::linux_write_lease::check_optional_storage_budget(parent)?;
+    if let Some(probe) = service { probe.check(crate::LinuxStorageServicePhase::Work)?; }
+    Ok(())
+}
+fn acquire_metadata_lease(file: &File, parent: Option<crate::LinuxStorageCloseBudget>,
+    service: Option<&crate::LinuxStorageServiceProbe>) -> io::Result<OriginalWriteLease> {
+    match service {
+        Some(probe) => OriginalWriteLease::acquire_until_for_service(file,
+            parent.map_or_else(|| probe.root_budget(), Ok)?, Some(probe.clone())),
+        None => match parent {
+            Some(parent) => OriginalWriteLease::acquire_until(file, parent),
+            None => OriginalWriteLease::acquire(file),
+        }
+    }
 }
 
 fn file_blocks(file: &File) -> io::Result<u64> {
@@ -452,6 +470,11 @@ fn mount_identity(file: &File) -> io::Result<u64> {
 }
 
 impl State {
+    fn check_budget(&self) -> io::Result<()> {
+        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
+        if let Some(probe) = &self.service_probe { probe.check_current()?; }
+        Ok(())
+    }
     fn poison(&self, error: &io::Error) {
         self.poisoned.store(true, Ordering::Release);
         if let Ok(mut receipt) = self.refusal.lock() {
@@ -462,7 +485,13 @@ impl State {
     }
 
     fn verify(&self) -> io::Result<()> {
-        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
+        let stamp = self.service_probe.as_ref().map(|probe| probe.begin(probe.phase()?)).transpose()?;
+        let result = self.verify_original();
+        let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
+        result.and(post)
+    }
+    fn verify_original(&self) -> io::Result<()> {
+        self.check_budget()?;
         if self.poisoned.load(Ordering::Acquire) || self.owner_pid != std::process::id() {
             return Err(refuse(
                 "metadata owner is poisoned or belongs to another process",
@@ -478,7 +507,7 @@ impl State {
         }
         let mut total = 0u64;
         for (index, slot) in self.files.iter().enumerate() {
-            crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
+            self.check_budget()?;
             slot.lease.verify()?;
             let metadata = slot.file.metadata()?;
             // SAFETY: fixed uid query with no arguments or pointers.
@@ -542,7 +571,7 @@ impl State {
             ));
         }
         self.verify_owner_record()?;
-        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)
+        self.check_budget()
     }
 
     fn snapshot(&self) -> io::Result<LinuxMetadataReceipt> {
@@ -957,12 +986,14 @@ impl LinuxMetadataBudget {
         original_directory: Option<&File>,
         parent: Option<crate::LinuxStorageCloseBudget>,
     ) -> io::Result<Self> {
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        let service_probe = owner.service_probe();
+        if let Some(probe) = &service_probe { probe.check(crate::LinuxStorageServicePhase::Work)?; }
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         owner.verify()?;
         if directory_path.to_str().is_none() {
             return Err(refuse("metadata root requires UTF8 encoding"));
         }
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         let named_directory = UnixDirectory::open(directory_path)?.file;
         let directory = if let Some(original) = original_directory {
             if key(&named_directory)? != key(original)? {
@@ -973,7 +1004,7 @@ impl LinuxMetadataBudget {
             // unshare clones mount IDs. Keep the actual preflight original
             // outside-volume parent FD rather than adopting its new pathname
             // mount; every original is created/linked relative to this FD.
-            crate::linux_write_lease::check_optional_storage_budget(parent)?;
+            check_acquisition_budget(parent, service_probe.as_ref())?;
             original.try_clone()?
         } else {
             named_directory
@@ -1053,7 +1084,7 @@ impl LinuxMetadataBudget {
         let mut physical = 0u64;
         let mut sealed = [0u64; 5];
         for (index, capacity) in capacities.into_iter().enumerate() {
-            crate::linux_write_lease::check_optional_storage_budget(parent)?;
+            check_acquisition_budget(parent, service_probe.as_ref())?;
             // SAFETY: O_TMPFILE creates an unnamed original with one owned descriptor.
             let fd = unsafe {
                 libc::openat(
@@ -1077,20 +1108,21 @@ impl LinuxMetadataBudget {
                 let mut offset = 0u64;
                 while offset < capacity {
                     let amount = (capacity - offset).min(zeroes.len() as u64) as usize;
-                    crate::linux_write_lease::check_optional_storage_budget(parent)?;
-                    crate::linux_write_lease::write_storage_original(
+                    check_acquisition_budget(parent, service_probe.as_ref())?;
+                    crate::linux_write_lease::write_storage_original_for_service(
                         &file,
                         &zeroes[..amount],
                         offset,
                         parent,
+                        service_probe.as_ref(),
                     )?;
                     offset += amount as u64;
                 }
-                crate::linux_write_lease::check_optional_storage_budget(parent)?;
+                check_acquisition_budget(parent, service_probe.as_ref())?;
                 file.sync_all()?;
                 verify_materialized(&file, capacity)?;
             } else {
-                crate::linux_write_lease::check_optional_storage_budget(parent)?;
+                check_acquisition_budget(parent, service_probe.as_ref())?;
                 // SAFETY: original generic role keeps KEEP_SIZE and its
                 // original main/WAL physical and logical behavior.
                 if unsafe {
@@ -1124,11 +1156,11 @@ impl LinuxMetadataBudget {
                 "actual whole metadata allocation refused",
             ));
         }
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         owner.verify()?;
         // SHM's fixed mapping extent exists physically and logically for every allowed region.
         if storage_liabilities.is_none() {
-            crate::linux_write_lease::check_optional_storage_budget(parent)?;
+            check_acquisition_budget(parent, service_probe.as_ref())?;
             prepared[2].set_len(capacities[2])?;
         }
         let initial_logical = [0, 0, capacities[2], 0, owner_record::RECORD_BYTES as u64];
@@ -1147,13 +1179,14 @@ impl LinuxMetadataBudget {
             storage_sealed: storage_liabilities.map(|_| sealed),
             cas_receive_state: owner_record::CAS_RECEIVE_CLEAN,
         };
-        crate::linux_write_lease::write_storage_original(
+        crate::linux_write_lease::write_storage_original_for_service(
             &prepared[4],
             &owner_record.encode()?,
             0,
             parent,
+            service_probe.as_ref(),
         )?;
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         prepared[4].sync_all()?;
         if storage_liabilities.is_some() {
             for (index, file) in prepared.iter().enumerate() {
@@ -1167,10 +1200,10 @@ impl LinuxMetadataBudget {
         let empty = CString::new("").expect("fixed empty component");
         let mut files = Vec::with_capacity(5);
         for (index, file) in prepared.into_iter().enumerate() {
-            crate::linux_write_lease::check_optional_storage_budget(parent)?;
+            check_acquisition_budget(parent, service_probe.as_ref())?;
             owner.verify()?;
             let component = name(&components[index])?;
-            crate::linux_write_lease::check_optional_storage_budget(parent)?;
+            check_acquisition_budget(parent, service_probe.as_ref())?;
             // SAFETY: link only this original O_TMPFILE; AT_EMPTY_PATH never adopts an occupant.
             if unsafe {
                 libc::linkat(
@@ -1190,10 +1223,7 @@ impl LinuxMetadataBudget {
             } else {
                 file.metadata()?.len()
             };
-            let lease = match parent {
-                Some(parent) => OriginalWriteLease::acquire_until(&file, parent)?,
-                None => OriginalWriteLease::acquire(&file)?,
-            };
+            let lease = acquire_metadata_lease(&file, parent, service_probe.as_ref())?;
             files.push(MetadataFile {
                 file,
                 identity,
@@ -1213,6 +1243,7 @@ impl LinuxMetadataBudget {
         directory.sync_all()?;
         let state = Arc::new(State {
             invocation_budget: parent,
+            service_probe: service_probe.clone(),
             directory,
             directory_path: directory_path.to_owned(),
             directory_key,
@@ -1243,7 +1274,7 @@ impl LinuxMetadataBudget {
             owner_record_lock: Mutex::new(()),
         });
         state.verify()?;
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         Ok(Self {
             state,
             storage_only: original_directory.is_some(),
@@ -1338,12 +1369,14 @@ impl LinuxMetadataBudget {
         original_directory: Option<&File>,
         parent: Option<crate::LinuxStorageCloseBudget>,
     ) -> io::Result<Self> {
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        let service_probe = owner.service_probe();
+        if let Some(probe) = &service_probe { probe.check(crate::LinuxStorageServicePhase::Work)?; }
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         owner.verify()?;
         if directory_path.to_str().is_none() {
             return Err(refuse("metadata root requires UTF8 encoding"));
         }
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         let named_directory = UnixDirectory::open(directory_path)?.file;
         let directory = if let Some(original) = original_directory {
             if key(&named_directory)? != key(original)? {
@@ -1351,7 +1384,7 @@ impl LinuxMetadataBudget {
                     "storage original metadata directory changed before reopen",
                 ));
             }
-            crate::linux_write_lease::check_optional_storage_budget(parent)?;
+            check_acquisition_budget(parent, service_probe.as_ref())?;
             original.try_clone()?
         } else {
             named_directory
@@ -1406,7 +1439,7 @@ impl LinuxMetadataBudget {
         ];
         let open = |component: &str| -> io::Result<File> {
             let component = name(component)?;
-            crate::linux_write_lease::check_optional_storage_budget(parent)?;
+            check_acquisition_budget(parent, service_probe.as_ref())?;
             // SAFETY: exact held parent, bounded component and no-follow open.
             let descriptor = unsafe {
                 libc::openat(
@@ -1423,10 +1456,7 @@ impl LinuxMetadataBudget {
         };
         let record_file = open(&components[4])?;
         super::held_volume::private(&record_file, false)?;
-        let record_lease = match parent {
-            Some(parent) => OriginalWriteLease::acquire_until(&record_file, parent)?,
-            None => OriginalWriteLease::acquire(&record_file)?,
-        };
+        let record_lease = acquire_metadata_lease(&record_file, parent, service_probe.as_ref())?;
         let record = if original_directory.is_some() {
             owner_record::Record::read_storage_only(&record_file)?
         } else {
@@ -1461,14 +1491,11 @@ impl LinuxMetadataBudget {
             {
                 return Err(refuse("persistent metadata original file was substituted"));
             }
-            let lease = match parent {
-                Some(parent) => OriginalWriteLease::acquire_until(&file, parent)?,
-                None => OriginalWriteLease::acquire(&file)?,
-            };
+            let lease = acquire_metadata_lease(&file, parent, service_probe.as_ref())?;
             opened.push((file, lease));
         }
         opened.push((record_file, record_lease));
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         owner.verify()?;
         let mut files = Vec::with_capacity(5);
         let mut physical = 0u64;
@@ -1522,6 +1549,7 @@ impl LinuxMetadataBudget {
         }
         let state = Arc::new(State {
             invocation_budget: parent,
+            service_probe: service_probe.clone(),
             directory,
             directory_path: directory_path.to_owned(),
             directory_key,
@@ -1556,20 +1584,21 @@ impl LinuxMetadataBudget {
         // cleared only after all original files and leases have been acquired.
         let zeroes = [0u8; 32 * 1024];
         for offset in (0..capacities[2]).step_by(zeroes.len()) {
-            crate::linux_write_lease::write_storage_original(
+            crate::linux_write_lease::write_storage_original_for_service(
                 &state.files[2].file,
                 &zeroes,
                 offset,
                 parent,
+                service_probe.as_ref(),
             )?;
         }
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         state.files[2].file.sync_all()?;
         state.persist_owner_record()?;
         state.verify()?;
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         owner.verify()?;
-        crate::linux_write_lease::check_optional_storage_budget(parent)?;
+        check_acquisition_budget(parent, service_probe.as_ref())?;
         Ok(Self {
             state,
             storage_only: original_directory.is_some(),
@@ -1609,6 +1638,8 @@ impl LinuxMetadataBudget {
         let budget = self.state.invocation_budget.map_or(budget, |original| original.tighten(budget));
         let mut terminal = LinuxMetadataBudgetCloseFailure {
             budget,
+            service_probe: self.state.service_probe.clone(),
+            service_close: None,
             first: None,
             later: Vec::new(),
             original: Some(self),
@@ -1644,6 +1675,12 @@ impl LinuxMetadataBudget {
                 .expect("validated metadata UTF8 path"),
         )
     }
+    /// Only the root authority already embedded before actual acquisition.
+    /// A phase cutoff is never materialized as a replacement parent budget.
+    pub fn service_root_budget(&self) -> io::Result<crate::LinuxStorageCloseBudget> {
+        self.state.service_probe.as_ref().ok_or_else(|| refuse("registered service metadata required"))?
+            .root_budget()
+    }
     pub fn validate_native_attempt(&self, attempt: &LinuxNativeAttempt<'_>) -> io::Result<()> {
         attempt.verify()?;
         self.verify()?;
@@ -1670,6 +1707,9 @@ impl LinuxMetadataBudget {
         }
         owner.verify()
     }
+    /// Fixed actual acquisition mode, not a constructor or permission token.
+    /// Raw Journal compatibility openers must refuse before registration.
+    pub fn is_service_registered(&self) -> bool { self.state.service_probe.is_some() }
     pub fn register_vfs(&self) -> io::Result<LinuxMetadataVfs> {
         self.verify()?;
         LinuxMetadataVfs::register(self.state.clone())
@@ -1692,6 +1732,8 @@ struct ClosingMetadataFile {
 /// prefix. Uncertain consumed descriptors are recorded, never reopened/retried.
 pub struct LinuxMetadataBudgetCloseFailure {
     budget: crate::LinuxStorageCloseBudget,
+    service_probe: Option<crate::LinuxStorageServiceProbe>,
+    service_close: Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>,
     first: Option<io::Error>,
     later: Vec<io::Error>,
     original: Option<LinuxMetadataBudget>,
@@ -1712,6 +1754,11 @@ impl std::fmt::Debug for LinuxMetadataBudgetCloseFailure {
     }
 }
 impl LinuxMetadataBudgetCloseFailure {
+    fn check_budget(&self) -> io::Result<()> {
+        crate::linux_write_lease::check_optional_storage_budget(Some(self.budget))?;
+        if let Some(purpose) = &self.service_close { purpose.remaining()?; }
+        Ok(())
+    }
     fn note(&mut self, error: io::Error) {
         if self.first.is_none() {
             self.first = Some(error);
@@ -1733,8 +1780,21 @@ impl LinuxMetadataBudgetCloseFailure {
         }
     }
     fn advance(&mut self) {
-        if self.budget.remaining().is_zero() {
-            self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata close parent deadline exhausted; exact graph retained"));
+        let admitted = (|| -> io::Result<_> {
+            let Some(probe) = &self.service_probe else { return Ok(None); };
+            if self.service_close.is_none() {
+                probe.check(crate::LinuxStorageServicePhase::Owner)?;
+                self.service_close = Some(crate::linux_storage_service_envelope::ServiceNativeClosePurpose::capture(probe)?);
+            }
+            self.service_close.as_ref().expect("same metadata close purpose").begin().map(Some)
+        })();
+        let stamp = match admitted { Ok(stamp) => stamp, Err(error) => { self.note(error); return; } };
+        self.advance_original();
+        if let Err(error) = stamp.map_or(Ok(()), |stamp| stamp.finish()) { self.note(error); }
+    }
+    fn advance_original(&mut self) {
+        if let Err(error) = self.check_budget() {
+            self.note(error);
             return;
         }
         if let Some(mut original) = self.original.take() {
@@ -1752,8 +1812,8 @@ impl LinuxMetadataBudgetCloseFailure {
                     return;
                 }
             };
-            if self.budget.remaining().is_zero() {
-                self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata checkpoint exhausted parent deadline; exact graph retained"));
+            if let Err(error) = self.check_budget() {
+                self.note(error);
                 self.original = Some(original);
                 return;
             }
@@ -1785,10 +1845,10 @@ impl LinuxMetadataBudgetCloseFailure {
         }
         let mut remaining = std::mem::take(&mut self.files).into_iter();
         while let Some(mut slot) = remaining.next() {
-            if self.budget.remaining().is_zero() {
+            if let Err(error) = self.check_budget() {
                 self.files.push(slot);
                 self.files.extend(remaining);
-                self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata child close parent deadline exhausted; original slots retained"));
+                self.note(error);
                 return;
             }
             if let Some(failure) = slot.lease_failure.take() {
@@ -1819,10 +1879,10 @@ impl LinuxMetadataBudgetCloseFailure {
                     }
                 }
             }
-            if self.budget.remaining().is_zero() {
+            if let Err(error) = self.check_budget() {
                 self.files.push(slot);
                 self.files.extend(remaining);
-                self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata lease close exhausted parent deadline; original files retained"));
+                self.note(error);
                 return;
             }
             if let Some(file) = slot.file.take() {
@@ -1833,8 +1893,8 @@ impl LinuxMetadataBudgetCloseFailure {
         if self.files.iter().any(|slot| slot.file.is_some()) || !self.native_failures.is_empty() {
             return;
         }
-        if self.budget.remaining().is_zero() {
-            self.note(io::Error::new(io::ErrorKind::TimedOut, "metadata directory close parent deadline exhausted; original retained"));
+        if let Err(error) = self.check_budget() {
+            self.note(error);
             return;
         }
         if let Some(directory) = self.directory.take() {
@@ -1919,12 +1979,14 @@ pub struct LinuxMetadataVfs {
     table: Option<Box<abi::Vfs>>,
     name: Option<CString>,
     registration: Arc<VfsRegistration>,
+    service_owner: Option<crate::linux_storage_service_envelope::ServiceConnectionOwner>,
 }
 
 struct VfsRegistration {
     state: Arc<State>,
     active_files: AtomicU64,
     close_failed: AtomicBool,
+    service_connection: Option<crate::linux_storage_service_envelope::ServiceConnectionProbe>,
 }
 
 // SAFETY: the registered table/name/app are stable heap allocations. All mutable
@@ -1933,6 +1995,9 @@ unsafe impl Send for LinuxMetadataVfs {}
 
 impl LinuxMetadataVfs {
     fn register(state: Arc<State>) -> io::Result<Self> {
+        let service_owner = state.service_probe.clone()
+            .map(crate::linux_storage_service_envelope::ServiceConnectionOwner::for_registration).transpose()?;
+        let service_connection = service_owner.as_ref().map(|owner| owner.probe());
         let mut random = [0u8; 16];
         getrandom::fill(&mut random).map_err(|_| refuse("VFS name randomness unavailable"))?;
         let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -1942,6 +2007,7 @@ impl LinuxMetadataVfs {
             state,
             active_files: AtomicU64::new(0),
             close_failed: AtomicBool::new(false),
+            service_connection,
         });
         let mut table = callbacks::vfs_table();
         table.name = name.as_ptr();
@@ -1954,6 +2020,7 @@ impl LinuxMetadataVfs {
             table: Some(table),
             name: Some(name),
             registration,
+            service_owner,
         })
     }
     pub fn name(&self) -> &str {
@@ -1962,6 +2029,24 @@ impl LinuxMetadataVfs {
             .expect("retained VFS name")
             .to_str()
             .expect("ASCII VFS name")
+    }
+    pub fn is_service_registered(&self) -> bool {
+        self.registration.service_connection.is_some()
+    }
+    /// The actual unique registration selects the original path and VFS name,
+    /// then transfers its one owner into the sealed actual SQLite slot. There
+    /// is no API to attach that key to an externally supplied raw Connection.
+    pub fn open_service_connection(&mut self) -> Result<crate::LinuxServiceSqliteConnection,
+        crate::LinuxServiceSqliteOpenFailure>
+    {
+        // A repeated/unregistered call refuses without another SQLite open.
+        let Some(owner) = self.service_owner.take() else {
+            return Err(crate::LinuxServiceSqliteOpenFailure::before_open(
+                refuse("unique service VFS SQLite owner absent or already consumed")));
+        };
+        crate::linux_storage_service_sqlite::LinuxServiceSqliteConnection::open_retaining(
+            Path::new(OsStr::from_bytes(self.registration.state.files[0].path.to_bytes())),
+            self.name(), owner)
     }
     pub fn verify(&self) -> io::Result<()> {
         self.registration.state.verify()
@@ -1976,6 +2061,7 @@ impl LinuxMetadataVfs {
         let budget = self.registration.state.invocation_budget.map_or(budget, |original| original.tighten(budget));
         let mut failure = LinuxMetadataVfsCloseFailure {
             error: None,
+            service_close: None,
             budget,
             later_errors: Vec::new(),
             original: Some(self),
@@ -2002,6 +2088,7 @@ pub struct LinuxMetadataVfsCloseFailure {
     budget: crate::LinuxStorageCloseBudget,
     later_errors: Vec<io::Error>,
     original: Option<LinuxMetadataVfs>,
+    service_close: Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>,
 }
 
 impl std::fmt::Debug for LinuxMetadataVfsCloseFailure {
@@ -2015,6 +2102,11 @@ impl std::fmt::Debug for LinuxMetadataVfsCloseFailure {
 }
 
 impl LinuxMetadataVfsCloseFailure {
+    fn check_budget(&self) -> io::Result<()> {
+        crate::linux_write_lease::check_optional_storage_budget(Some(self.budget))?;
+        if let Some(purpose) = &self.service_close { purpose.remaining()?; }
+        Ok(())
+    }
     fn note(&mut self, error: io::Error) {
         if self.error.is_none() {
             self.error = Some(error);
@@ -2023,11 +2115,24 @@ impl LinuxMetadataVfsCloseFailure {
         }
     }
     fn advance(&mut self) {
+        let admitted = (|| -> io::Result<_> {
+            let Some(probe) = self.original.as_ref().and_then(|original| original.registration.state.service_probe.as_ref())
+                else { return Ok(None); };
+            if self.service_close.is_none() {
+                self.service_close = Some(crate::linux_storage_service_envelope::ServiceNativeClosePurpose::capture(probe)?);
+            }
+            self.service_close.as_ref().expect("same original VFS close purpose").begin().map(Some)
+        })();
+        let stamp = match admitted { Ok(stamp) => stamp, Err(error) => { self.note(error); return; } };
+        self.advance_original();
+        if let Err(error) = stamp.map_or(Ok(()), |stamp| stamp.finish()) { self.note(error); }
+    }
+    fn advance_original(&mut self) {
         let Some(mut original) = self.original.take() else {
             return;
         };
-        macro_rules! deadline { () => { if self.budget.remaining().is_zero() {
-            self.note(io::Error::new(io::ErrorKind::TimedOut,"original VFS parent deadline; registration retained"));
+        macro_rules! deadline { () => { if let Err(error) = self.check_budget() {
+            self.note(error);
             self.original=Some(original);return;
         } }; }
         deadline!();
@@ -2045,6 +2150,19 @@ impl LinuxMetadataVfsCloseFailure {
             self.note(refuse("actual metadata SQLite xClose failed"));
             self.original = Some(original);
             return;
+        }
+        // The owner is still here only when this exact registration never
+        // transferred it to a SQLite constructor. Seal that private history;
+        // no path, empty active-file count or caller boolean can stand in for it.
+        if let Some(owner) = &mut original.service_owner {
+            if let Err(error) = owner.seal_never_entered() {
+                self.note(error); self.original = Some(original); return;
+            }
+        }
+        if let Some(probe) = &original.registration.service_connection {
+            if let Err(error) = probe.require_sqlite_child_ended() {
+                self.note(error); self.original = Some(original); return;
+            }
         }
         deadline!();
         let Some(table) = original.table.as_mut() else {

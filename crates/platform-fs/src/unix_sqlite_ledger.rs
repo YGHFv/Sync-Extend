@@ -20,6 +20,10 @@ use std::{
 };
 
 mod callbacks;
+#[cfg(target_os="linux")]
+mod service;
+#[cfg(target_os="linux")]
+pub use service::{LinuxServiceTrafficSqlite,LinuxServiceTrafficOpenFailure,LinuxServiceTrafficClosed,LinuxServiceTrafficCloseObservation};
 
 #[derive(Clone, Copy)]
 enum LedgerKind {
@@ -259,6 +263,14 @@ struct State {
     process: u32,
     poisoned: AtomicBool,
     transport_roots: Option<UnixTransportAttemptRoots>,
+    #[cfg(target_os="linux")]
+    service: Option<service::ServiceAcquisition>,
+    #[cfg(target_os="linux")]
+    service_connection: Option<crate::linux_storage_service_envelope::ServiceConnectionProbe>,
+    #[cfg(target_os="linux")]
+    service_close_failed: AtomicBool,
+    #[cfg(target_os="linux")]
+    service_errors:service::CallbackErrors,
 }
 
 impl State {
@@ -297,6 +309,23 @@ impl State {
     }
 
     fn verify(&self) -> io::Result<()> {
+        #[cfg(target_os="linux")]
+        let stamp=self.service.as_ref().map(service::ServiceAcquisition::begin_current).transpose()?;
+        let result=self.verify_original();
+        #[cfg(target_os="linux")]
+        let post=stamp.map_or(Ok(()),|stamp|stamp.finish());
+        #[cfg(not(target_os="linux"))]
+        let post=Ok(());
+        match (result,post){
+            (Ok(()),Ok(()))=>Ok(()),
+            (Err(first),Err(later))=>Err(io::Error::new(first.kind(),crate::protected_artifact_unix::UnixIoErrorChain{
+                first,later:vec![later],actual_closed_descriptors:0,uncertain_close_attempts:0,retained_parent_scopes:1})),
+            (Err(error),_)|(_,Err(error))=>Err(error),
+        }
+    }
+    fn verify_original(&self)->io::Result<()> {
+        #[cfg(target_os="linux")]
+        if let Some(context)=&self.service{context.owner.verify()?;}
         if let Some(roots) = &self.transport_roots {
             roots.verify()?;
         }
@@ -394,6 +423,10 @@ pub struct UnixSqliteLedger {
     state: Arc<State>,
     registered: bool,
     close_uncertain: bool,
+    #[cfg(target_os="linux")]
+    service_owner: Option<crate::linux_storage_service_envelope::ServiceConnectionOwner>,
+    #[cfg(target_os="linux")]
+    service_descriptor_close: Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>,
 }
 
 #[derive(Clone, Debug)]
@@ -540,8 +573,22 @@ struct LedgerCloseOriginal {
 /// private stage. An uncertain child close retains all actual parent scopes.
 struct LedgerAcquiring {
     pending:Option<File>,directories:Vec<HeldDirectory>,state:Option<State>,shared:Option<Arc<State>>,
+    completed:Option<UnixSqliteLedger>,
+    #[cfg(target_os="linux")]
+    service:Option<service::ServiceAcquisition>,
+    #[cfg(target_os="linux")]
+    service_close:Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>,
 }
-impl LedgerAcquiring{fn new()->Self{Self{pending:None,directories:Vec::new(),state:None,shared:None}}}
+impl LedgerAcquiring{
+    fn new()->Self{Self{pending:None,directories:Vec::new(),state:None,shared:None,completed:None,
+        #[cfg(target_os="linux")]service:None,
+        #[cfg(target_os="linux")]service_close:None}}
+    fn check_service_work(&self)->io::Result<()> {
+        #[cfg(target_os="linux")]
+        if let Some(context)=&self.service{context.check_work()?;}
+        Ok(())
+    }
+}
 pub struct UnixSqliteLedgerOpenFailure{
     deadline:Option<std::time::Instant>,
     first:Option<io::Error>,later:Vec<io::Error>,acquired:LedgerAcquiring,
@@ -552,7 +599,8 @@ impl UnixSqliteLedgerOpenFailure{
     pub fn first_error(&self)->&io::Error{self.first.as_ref().expect("original ledger acquisition first error")}
     pub fn later_errors(&self)->&[io::Error]{&self.later}
     pub fn has_retained_originals(&self)->bool{self.uncertain_close_attempts!=0||self.acquired.pending.is_some()
-        ||!self.acquired.directories.is_empty()||self.acquired.state.is_some()||self.acquired.shared.is_some()}
+        ||!self.acquired.directories.is_empty()||self.acquired.state.is_some()||self.acquired.shared.is_some()
+        ||self.acquired.completed.is_some()}
     pub fn actual_closed_descriptors(&self)->usize{self.actual_closed_descriptors}
     pub fn uncertain_close_attempts(&self)->usize{self.uncertain_close_attempts}
     fn close_one(&mut self,file:File)->bool{match close_descriptor(file){Ok(())=>{self.actual_closed_descriptors+=1;true},Err(error)=>{
@@ -562,24 +610,53 @@ impl UnixSqliteLedgerOpenFailure{
     pub fn close_remaining_with_budget(mut self,budget:crate::LinuxStorageCloseBudget)->Self {
         self.deadline=tighten_close_deadline(self.deadline,budget);self.close_remaining()
     }
-    fn close_allowed(&mut self)->bool {match check_close_deadline(self.deadline){Ok(())=>true,Err(error)=>{self.note(error);false}}}
+    fn close_allowed(&mut self)->bool {
+        #[cfg(target_os="linux")]
+        if let Some(purpose)=&self.acquired.service_close{
+            if let Err(error)=purpose.remaining(){self.note(error);return false}
+        }
+        match check_close_deadline(self.deadline){Ok(())=>true,Err(error)=>{self.note(error);false}}
+    }
     pub fn close_remaining(mut self)->Self{
-        if !self.close_allowed(){return self}
-        if self.uncertain_close_attempts!=0{return self}
+        #[cfg(target_os="linux")]
+        let stamp={
+            let admitted=(||->io::Result<Option<crate::LinuxStorageServiceStamp>>{
+                let Some(context)=&self.acquired.service else{return Ok(None)};
+                if self.acquired.service_close.is_none(){self.acquired.service_close=Some(
+                    crate::linux_storage_service_envelope::ServiceNativeClosePurpose::capture(&context.probe)?);}
+                self.acquired.service_close.as_ref().expect("same acquiring traffic close purpose").begin().map(Some)
+            })();
+            match admitted{Ok(stamp)=>stamp,Err(error)=>{self.note(error);return self}}
+        };
+        self.close_remaining_original();
+        #[cfg(target_os="linux")]
+        if let Err(error)=stamp.map_or(Ok(()),|stamp|stamp.finish()){self.note(error)}
+        self
+    }
+    fn close_remaining_original(&mut self){
+        if !self.close_allowed(){return}
+        if self.uncertain_close_attempts!=0{return}
+        if let Some(ledger)=&mut self.acquired.completed{
+            #[cfg(target_os="linux")]
+            if ledger.service_descriptor_close.is_none(){ledger.service_descriptor_close=self.acquired.service_close.clone();}
+            let(done,errors,closed,uncertain)=ledger.close_original_descriptors_step_before(self.deadline);
+            self.actual_closed_descriptors+=closed;self.uncertain_close_attempts+=uncertain;
+            for error in errors{self.note(error)}
+            if done{self.acquired.completed=None}else{return}
+        }
         if let Some(shared)=self.acquired.shared.take(){match Arc::try_unwrap(shared){
-            Ok(state)=>self.acquired.state=Some(state),Err(shared)=>{self.acquired.shared=Some(shared);self.note(refused("actual acquiring ledger still borrowed"));return self}
+            Ok(state)=>self.acquired.state=Some(state),Err(shared)=>{self.acquired.shared=Some(shared);self.note(refused("actual acquiring ledger still borrowed"));return}
         }}
-        if !self.close_allowed(){return self}
-        if let Some(file)=self.acquired.pending.take(){if !self.close_one(file){return self}}
+        if !self.close_allowed(){return}
+        if let Some(file)=self.acquired.pending.take(){if !self.close_one(file){return}}
         if let Some(mut state)=self.acquired.state.take(){
-            for index in (0..3).rev(){if !self.close_allowed(){self.acquired.state=Some(state);return self}if let Some(file)=state.files[index].take(){if !self.close_one(file.file){self.acquired.state=Some(state);return self}}}
-            while !state.directories.is_empty(){if !self.close_allowed(){self.acquired.state=Some(state);return self}let directory=state.directories.pop().expect("same retained parent");if !self.close_one(directory.file){self.acquired.state=Some(state);return self}}
+            for index in (0..3).rev(){if !self.close_allowed(){self.acquired.state=Some(state);return}if let Some(file)=state.files[index].take(){if !self.close_one(file.file){self.acquired.state=Some(state);return}}}
+            while !state.directories.is_empty(){if !self.close_allowed(){self.acquired.state=Some(state);return}let directory=state.directories.pop().expect("same retained parent");if !self.close_one(directory.file){self.acquired.state=Some(state);return}}
             // The retaining constructor is exclusively StorageTraffic; it
             // never borrows another role's transport roots.
-            if state.transport_roots.is_some(){self.acquired.state=Some(state);self.note(refused("unexpected acquiring transport roots retained"));return self}
+            if state.transport_roots.is_some(){self.acquired.state=Some(state);self.note(refused("unexpected acquiring transport roots retained"));return}
         }
-        while !self.acquired.directories.is_empty(){if !self.close_allowed(){return self}let directory=self.acquired.directories.pop().expect("same acquired parent");if !self.close_one(directory.file){return self}}
-        self
+        while !self.acquired.directories.is_empty(){if !self.close_allowed(){return}let directory=self.acquired.directories.pop().expect("same acquired parent");if !self.close_one(directory.file){return}}
     }
     pub fn into_error_pair(mut self)->(io::Error,Self){
         let first=self.first.take().expect("ledger acquisition first error");let later=std::mem::take(&mut self.later);
@@ -858,6 +935,14 @@ impl UnixSqliteLedger {
 
     fn open_kind_staged(kind:LedgerKind,path:&Path,max_bytes:u64,fresh:bool,read_only:bool,
         transport_roots:Option<UnixTransportAttemptRoots>,acquired:&mut LedgerAcquiring)->io::Result<Self>{
+        acquired.check_service_work()?;
+        #[cfg(target_os="linux")]
+        let service=acquired.service.clone();
+        let check_service=||->io::Result<()>{
+            #[cfg(target_os="linux")]
+            if let Some(context)=&service{context.check_work()?;}
+            Ok(())
+        };
         let file_name = kind.basename();
         if matches!(kind, LedgerKind::TransportAttempt) != transport_roots.is_some() {
             return Err(refused(
@@ -882,6 +967,7 @@ impl UnixSqliteLedger {
         let parent = path
             .parent()
             .ok_or_else(|| refused("Unix ledger parent absent"))?;
+        check_service()?;
         // SAFETY: terminated root and flags that never follow a symlink.
         acquired.pending=Some(descriptor(unsafe {
             libc::open(c"/".as_ptr(),libc::O_RDONLY|libc::O_CLOEXEC|libc::O_DIRECTORY|libc::O_NOFOLLOW)
@@ -890,6 +976,7 @@ impl UnixSqliteLedger {
         acquired.directories.push(HeldDirectory{key,file:acquired.pending.take().expect("same root"),component:None});
         let directories=&mut acquired.directories;
         for part in parent.components() {
+            check_service()?;
             match part {
                 Component::RootDir => {}
                 Component::Normal(part) => {
@@ -953,6 +1040,14 @@ impl UnixSqliteLedger {
             process: std::process::id(),
             poisoned: AtomicBool::new(false),
             transport_roots,
+            #[cfg(target_os="linux")]
+            service:service.clone(),
+            #[cfg(target_os="linux")]
+            service_connection:None,
+            #[cfg(target_os="linux")]
+            service_close_failed:AtomicBool::new(false),
+            #[cfg(target_os="linux")]
+            service_errors:service::CallbackErrors::new(),
         });
         let state=acquired.state.as_mut().expect("same acquiring native state");
         let shm = component(format!("{file_name}-shm").as_bytes())?;
@@ -984,6 +1079,7 @@ impl UnixSqliteLedger {
             }
         }
         for class in 0..3 {
+            check_service()?;
             let present = state.observe(&state.names[class])?;
             if present.is_none() && (read_only || class == 0 && !fresh) {
                 if class == 0 {
@@ -1016,6 +1112,7 @@ impl UnixSqliteLedger {
             if present.is_none() {
                 flags |= libc::O_CREAT | libc::O_EXCL;
             }
+            check_service()?;
             // SAFETY: retained directory and exact component; owner-only mode for O_CREAT.
             acquired.pending=Some(descriptor(unsafe {
                 libc::openat(state.parent().as_raw_fd(),state.names[class].as_ptr(),flags,0o600 as libc::mode_t)
@@ -1045,6 +1142,7 @@ impl UnixSqliteLedger {
                 };
                 let started = Instant::now();
                 loop {
+                    check_service()?;
                     // SAFETY: retained main descriptor and a nonblocking advisory lock.
                     if unsafe { libc::flock(file.as_raw_fd(), operation | libc::LOCK_NB) } == 0 {
                         break;
@@ -1057,14 +1155,23 @@ impl UnixSqliteLedger {
                         return Err(error);
                     }
                     std::thread::sleep(Duration::from_millis(10));
+                    check_service()?;
                 }
             }
         }
         state.verify()?;
         if !read_only {
+            check_service()?;
             state.file(0)?.file.sync_all()?;
+            check_service()?;
             state.parent().sync_all()?;
         }
+        check_service()?;
+        #[cfg(target_os="linux")]
+        let service_owner=service.as_ref().map(|context|
+            crate::linux_storage_service_envelope::ServiceConnectionOwner::for_registration(context.probe.clone())).transpose()?;
+        #[cfg(target_os="linux")]
+        {state.service_connection=service_owner.as_ref().map(|owner|owner.probe());}
         acquired.shared=Some(Arc::new(acquired.state.take().expect("same verified state")));
         let state=acquired.shared.as_ref().expect("same original state");
         let sequence = NEXT_VFS
@@ -1085,6 +1192,7 @@ impl UnixSqliteLedger {
         let mut registration = callbacks::registration();
         registration.zName = name.as_ptr();
         registration.pAppData = Arc::as_ptr(state).cast_mut().cast();
+        check_service()?;
         // SAFETY: boxed table/name/state stay alive until unregister after connection close.
         if unsafe { ffi::sqlite3_vfs_register(&mut *registration, 0) } != ffi::SQLITE_OK {
             return Err(refused("Unix ledger VFS registration refused"));
@@ -1095,6 +1203,10 @@ impl UnixSqliteLedger {
             state:acquired.shared.take().expect("same registered native state"),
             registered: true,
             close_uncertain: false,
+            #[cfg(target_os="linux")]
+            service_owner,
+            #[cfg(target_os="linux")]
+            service_descriptor_close:None,
         })
     }
 
@@ -1145,8 +1257,56 @@ impl UnixSqliteLedger {
         self.close_original_descriptors_step_before(None)
     }
     fn close_original_descriptors_step_before(&mut self,deadline:Option<std::time::Instant>)->(bool,Vec<io::Error>,usize,usize) {
+        #[cfg(target_os="linux")]
+        let stamp={
+            let admitted=(||->io::Result<Option<crate::LinuxStorageServiceStamp>>{
+                let Some(context)=&self.state.service else{return Ok(None)};
+                if self.service_descriptor_close.is_none(){self.service_descriptor_close=Some(
+                    crate::linux_storage_service_envelope::ServiceNativeClosePurpose::capture(&context.probe)?);}
+                self.service_descriptor_close.as_ref().expect("same traffic descriptor purpose").begin().map(Some)
+            })();
+            match admitted{Ok(stamp)=>stamp,Err(error)=>return(false,vec![error],0,0)}
+        };
+        let(completed,mut errors,closed,uncertain)=self.close_original_descriptors_original_step_before(deadline);
+        #[cfg(target_os="linux")]
+        if let Err(error)=stamp.map_or(Ok(()),|stamp|stamp.finish()){
+            errors.push(error);
+            // Preserve actual closure/counts when completed=true. The caller
+            // still receives the late error; this is not product success.
+        }
+        (completed,errors,closed,uncertain)
+    }
+    fn check_descriptor_close_phase(&self)->io::Result<()> {
+        #[cfg(target_os="linux")]
+        if let Some(purpose)=&self.service_descriptor_close{purpose.remaining()?;}
+        Ok(())
+    }
+    fn close_original_descriptors_original_step_before(&mut self,deadline:Option<std::time::Instant>)->(bool,Vec<io::Error>,usize,usize) {
         let mut errors = Vec::new();
-        if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,0,0);}
+        if let Err(error)=self.check_descriptor_close_phase(){return(false,vec![error],0,0)}
+        // Clone only the fixed first-purpose capability, not native custody.
+        // This avoids borrowing self across the later mutable State loan.
+        #[cfg(target_os="linux")]
+        let purpose=self.service_descriptor_close.clone();
+        let allowed=||->io::Result<()>{
+            #[cfg(target_os="linux")]
+            if let Some(purpose)=&purpose{purpose.remaining()?;}
+            check_close_deadline(deadline)
+        };
+        #[cfg(target_os="linux")]
+        if self.state.service_close_failed.load(Ordering::Acquire){
+            errors.push(self.state.service_errors.result().err().unwrap_or_else(||
+                refused("same traffic SQLite callback close failed; native originals retained")));
+            return(false,errors,0,0);
+        }
+        #[cfg(target_os="linux")]
+        if let Some(probe)=&self.state.service_connection{
+            if let Some(owner)=&mut self.service_owner{
+                if let Err(error)=owner.seal_never_entered(){errors.push(error);return(false,errors,0,0)}
+            }
+            if let Err(error)=probe.require_sqlite_child_ended(){errors.push(error);return(false,errors,0,0)}
+        }
+        if let Err(error)=allowed(){errors.push(error);return (false,errors,0,0);}
         if self.close_uncertain {
             return (false, errors, 0, 0);
         }
@@ -1157,6 +1317,7 @@ impl UnixSqliteLedger {
             return (false, errors, 0, 0);
         }
         if self.registered {
+            if let Err(error)=allowed(){errors.push(error);return(false,errors,0,0)}
             // SAFETY: the same SQLite connection closed successfully and no
             // xOpen context remains. A failed unregister keeps the table alive.
             if unsafe { ffi::sqlite3_vfs_unregister(&mut *self.registration) } != ffi::SQLITE_OK {
@@ -1185,13 +1346,13 @@ impl UnixSqliteLedger {
             }
         }
         for held in &mut state.files {
-            if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,closed,uncertain);}
+            if let Err(error)=allowed(){errors.push(error);return (false,errors,closed,uncertain);}
             if let Some(original) = held.as_ref() {
                 if !state.read_only {
                     if let Err(error) = original.file.sync_all() {errors.push(error);}
                 }
             }
-            if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,closed,uncertain);}
+            if let Err(error)=allowed(){errors.push(error);return (false,errors,closed,uncertain);}
             if let Some(held)=held.take(){close_one(held.file,&mut errors,&mut closed,&mut uncertain);}
             if uncertain!=0{self.close_uncertain=true;return (false,errors,closed,uncertain);}
         }
@@ -1200,7 +1361,7 @@ impl UnixSqliteLedger {
             return (false, errors, closed, uncertain);
         }
         while !state.directories.is_empty() {
-            if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,closed,uncertain);}
+            if let Err(error)=allowed(){errors.push(error);return (false,errors,closed,uncertain);}
             let directory=state.directories.pop().expect("same retained directory");
             close_one(directory.file, &mut errors, &mut closed, &mut uncertain);
             if uncertain != 0 {
@@ -1211,7 +1372,7 @@ impl UnixSqliteLedger {
         if let Some(roots) = state.transport_roots.as_mut() {
             for directories in [&mut roots.control, &mut roots.data] {
                 while !directories.is_empty() {
-                    if let Err(error)=check_close_deadline(deadline){errors.push(error);return (false,errors,closed,uncertain);}
+                    if let Err(error)=allowed(){errors.push(error);return (false,errors,closed,uncertain);}
                     let directory=directories.pop().expect("same retained transport directory");
                     close_one(directory.file, &mut errors, &mut closed, &mut uncertain);
                     if uncertain != 0 {
@@ -1234,6 +1395,8 @@ impl UnixSqliteLedger {
         let opened = (|| -> rusqlite::Result<()> {
             let original = state.original.as_mut().expect("same acquiring ledger");
             let vfs = original.vfs.as_ref().expect("same original VFS");
+            #[cfg(target_os="linux")]
+            if vfs.state.service.is_some(){return Err(rusqlite::Error::InvalidQuery)}
             // This retaining entry is deliberately for writable Storage acquisition.
             if vfs.state.read_only { return Err(rusqlite::Error::InvalidQuery); }
             original.connection = Some(Connection::open_with_flags_and_vfs(
@@ -1253,6 +1416,12 @@ impl UnixSqliteLedger {
     }
 
     pub fn open_connection(self) -> rusqlite::Result<UnixSqliteLedgerConnection> {
+        #[cfg(target_os="linux")]
+        if self.state.service.is_some(){
+            // Legacy ownership/Deref cannot receive an actual service key.
+            let _=Box::leak(Box::new(self));
+            return Err(rusqlite::Error::InvalidQuery);
+        }
         let flags = OpenFlags::SQLITE_OPEN_NO_MUTEX
             | if self.state.read_only {
                 OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI
@@ -1293,6 +1462,16 @@ impl Drop for UnixSqliteLedger {
     fn drop(&mut self) {
         if !self.registered {
             return;
+        }
+        #[cfg(target_os="linux")]
+        if self.state.service.is_some(){
+            // Drop cannot manufacture same-SQLite close or VFS unregister.
+            // Preserve stable registered addresses/state rather than releasing
+            // a real service child's native parents under an unproven close.
+            let table=std::mem::replace(&mut self.registration,Box::new(unsafe{std::mem::zeroed()}));
+            let name=std::mem::replace(&mut self.name,CString::new("").expect("empty placeholder"));
+            let _=Box::leak(Box::new((table,name,self.state.clone(),self.service_owner.take())));
+            self.registered=false;return;
         }
         // SAFETY: the caller drops SQLite first; live IO contexts independently retain State.
         unsafe { ffi::sqlite3_vfs_unregister(&mut *self.registration) };

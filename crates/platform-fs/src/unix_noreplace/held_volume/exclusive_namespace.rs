@@ -95,6 +95,7 @@ pub struct LinuxNamespaceCapability {
     pub(crate) publication: std::sync::Mutex<crate::publication_epoch::PublicationCursor>,
     released: AtomicBool,
     close_budget: Option<LinuxStorageCloseBudget>,
+    service_probe: Option<crate::LinuxStorageServiceProbe>,
     acquisition_closed_descriptors: usize,
 }
 
@@ -103,6 +104,9 @@ impl LinuxNamespaceCapability {
         &mut self,
         parent: LinuxStorageCloseBudget,
     ) -> io::Result<()> {
+        if self.service_probe.is_some() {
+            return Err(refusal("registered service namespace cannot clear invocation authority"));
+        }
         let startup = self
             .close_budget
             .ok_or_else(|| refusal("bounded daemon startup required"))?;
@@ -134,7 +138,7 @@ impl LinuxNamespaceCapability {
         expected: Option<UnixFileKey>,
     ) -> io::Result<Self> {
         let budget = LinuxStorageCloseBudget::compatibility();
-        match Self::acquire_private_ext4_image_impl(image_path, mount_path, expected, budget) {
+        match Self::acquire_private_ext4_image_impl(image_path, mount_path, expected, budget, None) {
             Ok(mut owner) => {
                 // A legacy caller has no actor lifetime budget. This startup
                 // budget is not a deadline for a future independent release.
@@ -154,7 +158,7 @@ impl LinuxNamespaceCapability {
         mount_path: &Path,
         budget: LinuxStorageCloseBudget,
     ) -> Result<Self, LinuxNamespaceAcquireFailure> {
-        Self::acquire_private_ext4_image_impl(image_path, mount_path, None, budget)
+        Self::acquire_private_ext4_image_impl(image_path, mount_path, None, budget, None)
     }
 
     pub fn acquire_storage_only_private_ext4_image_retaining(
@@ -163,7 +167,7 @@ impl LinuxNamespaceCapability {
         expected_image: UnixFileKey,
         budget: LinuxStorageCloseBudget,
     ) -> Result<Self, LinuxNamespaceAcquireFailure> {
-        Self::acquire_private_ext4_image_impl(image_path, mount_path, Some(expected_image), budget)
+        Self::acquire_private_ext4_image_impl(image_path, mount_path, Some(expected_image), budget, None)
     }
 
     pub fn acquire_storage_only_private_ext4_image_with_parent_budget(
@@ -175,13 +179,27 @@ impl LinuxNamespaceCapability {
         Self::acquire_storage_only_private_ext4_image_retaining(image_path, mount_path, expected_image, budget)
     }
 
+    /// New original only. Registration exists before the first native acquisition;
+    /// there is no attach/reset API for an already acquired namespace.
+    pub fn acquire_storage_only_private_ext4_image_for_service(
+        image_path: &Path, mount_path: &Path, expected_image: UnixFileKey,
+        budget: LinuxStorageCloseBudget, probe: crate::LinuxStorageServiceProbe,
+    ) -> Result<Self, LinuxNamespaceAcquireFailure> {
+        Self::acquire_private_ext4_image_impl(image_path, mount_path, Some(expected_image), budget, Some(probe))
+    }
+    pub fn service_probe(&self) -> Option<crate::LinuxStorageServiceProbe> {
+        self.service_probe.clone()
+    }
+
     fn acquire_private_ext4_image_impl(
         image_path: &Path,
         mount_path: &Path,
         storage_original: Option<UnixFileKey>,
         budget: LinuxStorageCloseBudget,
+        service_probe: Option<crate::LinuxStorageServiceProbe>,
     ) -> Result<Self, LinuxNamespaceAcquireFailure> {
         let mut prefix = NamespacePrefix::new(mount_path.to_owned(), budget);
+        prefix.service_probe = service_probe.clone();
         let mut stage = LinuxNamespaceAcquireStage::Preflight;
         let result = (|| -> io::Result<Self> {
             prefix.check_budget()?;
@@ -443,6 +461,7 @@ impl LinuxNamespaceCapability {
                 ),
                 released: AtomicBool::new(false),
                 close_budget: Some(budget),
+                service_probe: service_probe.clone(),
                 acquisition_closed_descriptors: prefix.closed_descriptors,
             };
             stage = LinuxNamespaceAcquireStage::FinalOwnerAudit;
@@ -455,13 +474,23 @@ impl LinuxNamespaceCapability {
             }
             Ok(capability)
         })();
-        result.map_err(|error| LinuxNamespaceAcquireFailure {
-            stage,
-            terminal: LinuxNamespaceCloseFailure::new(error, prefix),
+        result.map_err(|error| {
+            // Factory cleanup of an actual partial prefix uses Owner only after
+            // its private controller has selected that legitimate partial path.
+            prefix.service_cleanup = true;
+            LinuxNamespaceAcquireFailure {
+                stage, terminal: LinuxNamespaceCloseFailure::new(error, prefix),
+            }
         })
     }
 
     pub fn verify(&self) -> io::Result<()> {
+        let stamp = self.service_probe.as_ref().map(|probe| probe.begin(probe.phase()?)).transpose()?;
+        let result = self.verify_original();
+        let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
+        result.and(post)
+    }
+    fn verify_original(&self) -> io::Result<()> {
         if self.released.load(Ordering::Acquire) || std::process::id() != self.owner_pid {
             return Err(refusal("original namespace owner is terminal or foreign"));
         }
@@ -616,6 +645,7 @@ impl LinuxNamespaceCapability {
             .close_budget
             .map_or(budget, |original| original.tighten(budget));
         let original_gate = (|| {
+            if let Some(probe) = &self.service_probe { probe.check(crate::LinuxStorageServicePhase::Owner)?; }
             check_parent_budget(budget)?;
             self.verify()?;
             let cursor = self
@@ -657,6 +687,7 @@ impl LinuxNamespaceCapability {
             .close_budget
             .map_or(budget, |original| original.tighten(budget));
         let original_gate = (|| {
+            if let Some(probe) = &self.service_probe { probe.check(crate::LinuxStorageServicePhase::Owner)?; }
             check_parent_budget(budget)?;
             self.verify()?;
             terminal.verify_owner(&self)?;
@@ -792,6 +823,8 @@ enum LeaseChild {
 
 struct NamespacePrefix {
     budget: LinuxStorageCloseBudget,
+    service_probe: Option<crate::LinuxStorageServiceProbe>,
+    service_cleanup: bool,
     mount_path: PathBuf,
     volume: Option<HeldPrivateVolume>,
     volume_root: Option<File>,
@@ -840,6 +873,8 @@ impl NamespacePrefix {
     fn new(mount_path: PathBuf, budget: LinuxStorageCloseBudget) -> Self {
         Self {
             budget,
+            service_probe: None,
+            service_cleanup: false,
             mount_path,
             volume: None,
             volume_root: None,
@@ -873,6 +908,8 @@ impl NamespacePrefix {
             .close_budget
             .map_or(budget, |original| original.tighten(budget));
         let mut prefix = Self::new(owner.volume.path.clone(), budget);
+        prefix.service_probe = owner.service_probe.clone();
+        prefix.service_cleanup = true;
         prefix.volume = Some(owner.volume);
         prefix.image = Some(owner.image);
         prefix.lease = Some(LeaseChild::Live(owner.image_lease));
@@ -908,10 +945,14 @@ impl NamespacePrefix {
         }
     }
     fn check_budget(&self) -> io::Result<()> {
+        if let Some(probe) = &self.service_probe {
+            probe.check(if self.service_cleanup { crate::LinuxStorageServicePhase::Owner }
+                else { crate::LinuxStorageServicePhase::Work })?;
+        }
         check_parent_budget(self.budget)
     }
     fn acquire_lease(&mut self) -> io::Result<()> {
-        match OriginalWriteLease::acquire_retaining(self.image(), self.budget) {
+        match OriginalWriteLease::acquire_retaining_for_service(self.image(), self.budget, self.service_probe.clone()) {
             Ok(lease) => {
                 self.lease = Some(LeaseChild::Live(lease));
                 Ok(())
@@ -1241,6 +1282,17 @@ impl LinuxNamespaceCloseFailure {
             .is_some_and(|original| original.mounted || original.loop_configured)
     }
     fn advance(&mut self) {
+        let admitted = (|| -> io::Result<_> {
+            let Some(original) = &self.prefix else { return Ok(None); };
+            if original.actual_closed() { return Ok(None); }
+            original.service_probe.as_ref()
+                .map(|probe| probe.begin(crate::LinuxStorageServicePhase::Owner)).transpose()
+        })();
+        let stamp = match admitted { Ok(stamp) => stamp, Err(error) => { self.note(error); return; } };
+        self.advance_original();
+        if let Err(error) = stamp.map_or(Ok(()), |stamp| stamp.finish()) { self.note(error); }
+    }
+    fn advance_original(&mut self) {
         let Some(mut original) = self.prefix.take() else {
             return;
         };
@@ -1372,6 +1424,7 @@ impl LinuxNamespaceCloseFailure {
             }
             // Only the actual terminated lease/watcher permits parent close.
             // Each taken File is consumed in one syscall; an error stops here.
+            let service_probe = original.service_probe.clone();
             for slot in [
                 &mut original.loop_device,
                 &mut original.volume_root,
@@ -1383,6 +1436,7 @@ impl LinuxNamespaceCloseFailure {
                 &mut original.mount_slot,
                 &mut original.mount_parent,
             ] {
+                if let Some(probe) = &service_probe { probe.check(crate::LinuxStorageServicePhase::Owner)?; }
                 if original.budget.remaining().is_zero() {
                     return Err(io::Error::new(
                         io::ErrorKind::TimedOut,

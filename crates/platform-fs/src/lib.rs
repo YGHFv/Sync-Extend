@@ -17,6 +17,8 @@ pub use unix_sqlite_ledger::{
     UnixSqliteLedger, UnixSqliteLedgerCloseFailure, UnixSqliteLedgerOpenFailure, UnixSqliteLedgerClosed,
     UnixSqliteLedgerConnection, UnixSqliteLedgerFileObservation, UnixSqliteLedgerObservation,
 };
+#[cfg(target_os="linux")]
+pub use unix_sqlite_ledger::{LinuxServiceTrafficSqlite,LinuxServiceTrafficOpenFailure,LinuxServiceTrafficClosed,LinuxServiceTrafficCloseObservation};
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]
@@ -90,6 +92,18 @@ pub use publication_epoch::{
 mod linux_write_lease;
 #[cfg(target_os = "linux")]
 pub use linux_write_lease::LinuxStorageCloseBudget;
+
+#[cfg(target_os = "linux")]
+mod linux_storage_service_envelope;
+#[cfg(target_os = "linux")]
+pub use linux_storage_service_envelope::{LinuxStorageServiceController, LinuxStorageServiceProbe,
+    LinuxStorageServicePhase, LinuxStorageServiceStamp};
+
+#[cfg(target_os = "linux")]
+mod linux_storage_service_sqlite;
+#[cfg(target_os = "linux")]
+pub use linux_storage_service_sqlite::{LinuxServiceSqliteConnection, LinuxServiceSqliteOpenFailure,
+    LinuxServiceSqliteWork};
 
 #[cfg(target_os = "linux")]
 #[allow(unsafe_code)]

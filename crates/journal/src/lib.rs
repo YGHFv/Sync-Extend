@@ -337,6 +337,12 @@ mod storage_traffic;
 pub use storage_traffic::{StorageTrafficLedger, VerifiedStorageTrafficImage, StorageCoverageReferenceRecord};
 #[cfg(target_os = "linux")]
 pub use storage_traffic::{StorageTrafficLedgerCloseFailure, StorageTrafficLedgerClosed};
+#[cfg(target_os="linux")]
+pub use storage_traffic::{LinuxServiceTrafficPreparation,LinuxServiceTrafficPreparationFailure};
+#[cfg(target_os="linux")]
+pub use storage_traffic::{LinuxServiceTrafficActor,LinuxServiceTrafficOperation,LinuxServiceTrafficActorFailure};
+#[cfg(target_os="linux")]
+pub use storage_traffic::LinuxServiceTrafficPageAdmission;
 mod storage_pull_attempt_budget;
 pub use storage_pull_attempt_budget::{
     StoragePullAttemptLedger, StoragePullAttemptPolicy, StoragePullAttemptStatus,
@@ -855,6 +861,9 @@ impl Journal {
         unix_worktree: Option<(&Path, Option<&std::fs::File>)>,
         original_cas: Option<sync_extend_platform_fs::LinuxStorageCasCoordinationLoan>,
     ) -> Result<Self> {
+        if budget.is_service_registered() {
+            return Err(JournalError::Invariant("registered metadata requires sealed service SQLite opener"));
+        }
         storage_policy::validate(max_storage_entries)?;
         budget.verify()?;
         // Exclude original owners before VFS registration, SQLite open, and
@@ -912,6 +921,12 @@ impl Journal {
         max_storage_entries: usize,
         original: sync_extend_platform_fs::LinuxStorageCasCoordinationLoan,
     ) -> Result<Self> {
+        if budget.is_service_registered() {
+            // Preserve the already supplied original coordination loan in the
+            // retaining error owner. Never drop it on a compatibility refusal.
+            return Self::open_linux_storage_retaining(budget, max_storage_entries, Some(original))
+                .map_err(LinuxStorageJournalOpenFailure::retain_and_report);
+        }
         if !budget.is_storage_only() {
             return Err(JournalError::Invariant(
                 "original Linux CAS coordination requires storage-only metadata",
@@ -1174,7 +1189,28 @@ impl Journal {
         #[cfg(target_os = "linux")] linux_metadata_vfs: &mut Option<sync_extend_platform_fs::LinuxMetadataVfs>,
         #[cfg(target_os = "linux")] storage_bootstrap_memory: bool,
     ) -> Result<Self> {
-        let connection = connection_slot.as_mut().expect("same acquired SQLite connection");
+        let construct = {
+            let raw = connection_slot.as_mut().expect("same acquired SQLite connection");
+            let mut connection = sqlite_mutation::OrdinarySqliteMutation(raw);
+            Self::initialize_connection_fields(path, max_storage_entries, &mut connection,
+                #[cfg(target_os = "linux")] linux_metadata_vfs,
+                #[cfg(target_os = "linux")] storage_bootstrap_memory)?
+        };
+        Ok(construct.assemble(connection_slot.take().expect("configured original connection").into(),
+            JournalNativeConstruction {
+                #[cfg(target_os = "linux")]
+                metadata_vfs: linux_metadata_vfs.take(),
+            }))
+    }
+
+    // Shared configuration logic never owns/replaces a raw SQLite connection.
+    // The returned constructor captures only owned audited gates and metadata;
+    // it cannot retain a borrow or async loan of the actual connection view.
+    fn initialize_connection_fields<C: sqlite_mutation::SqliteMutation>(
+        path: &Path, max_storage_entries: usize, connection: &mut C,
+        #[cfg(target_os = "linux")] linux_metadata_vfs: &mut Option<sync_extend_platform_fs::LinuxMetadataVfs>,
+        #[cfg(target_os = "linux")] storage_bootstrap_memory: bool,
+    ) -> Result<JournalConnectionConstruction> {
         backup_image::inspection_deadline::check()?;
         // Retain bounded bytecode and committed descriptive read proofs only
         // after the original identity and Linux VFS opening checks.
@@ -1202,28 +1238,28 @@ impl Journal {
         }
         if opening_version == 72 {
             connection.pragma_update(None, "foreign_keys", true)?;
-            backup_image::native_history_persistence::migrate_schema73(&mut *connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+            backup_image::native_history_persistence::migrate_schema73_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
         if matches!(opening_version, 72 | 73) {
             connection.pragma_update(None, "foreign_keys", true)?;
-            backup_image::native_history_persistence::migrate_schema74(&mut *connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+            backup_image::native_history_persistence::migrate_schema74_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
         if matches!(opening_version, 72 | 73 | 74) {
             connection.pragma_update(None, "foreign_keys", true)?;
-            backup_image::native_history_persistence::migrate_schema75(&mut *connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+            backup_image::native_history_persistence::migrate_schema75_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
         if matches!(opening_version, 72 | 73 | 74 | 75) {
             connection.pragma_update(None, "foreign_keys", true)?;
-            backup_image::native_history_persistence::migrate_schema76(&mut *connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+            backup_image::native_history_persistence::migrate_schema76_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
         if matches!(opening_version, 72 | 73 | 74 | 75 | 76) {
             connection.pragma_update(None, "foreign_keys", true)?;
-            backup_image::native_history_persistence::migrate_schema77(&mut *connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+            backup_image::native_history_persistence::migrate_schema77_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
         if opening_version == SCHEMA_VERSION {
             backup_image::validate_current_catalog(&connection)?;
@@ -1611,23 +1647,23 @@ impl Journal {
             tx.commit()?;
         }
         if version < 73 {
-            backup_image::native_history_persistence::migrate_schema73(&mut *connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+            backup_image::native_history_persistence::migrate_schema73_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
         if version < 74 {
-            backup_image::native_history_persistence::migrate_schema74(&mut *connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+            backup_image::native_history_persistence::migrate_schema74_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
         if version < 75 {
-            backup_image::native_history_persistence::migrate_schema75(&mut *connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+            backup_image::native_history_persistence::migrate_schema75_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
         if version < 76 {
-            backup_image::native_history_persistence::migrate_schema76(&mut *connection)?;
-            backup_image::inspection_deadline::restore_after_migration(&mut *connection)?;
+            backup_image::native_history_persistence::migrate_schema76_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
         let latest_version:u32=connection.pragma_query_value(None,"user_version",|row|row.get(0))?;
-        if latest_version==76 { backup_image::native_history_persistence::migrate_schema77(&mut *connection)?; }
+        if latest_version==76 { backup_image::native_history_persistence::migrate_schema77_owned(&mut *connection)?; }
 
         backup_image::native_history_persistence::schema::validate(&connection)?;
         deletion_retention::validate_schema(&connection)?;
@@ -1778,11 +1814,16 @@ impl Journal {
             #[cfg(not(target_os = "linux"))]
             std::fs::canonicalize(path)?
         };
-        Ok(Self {
-            connection: connection_slot.take().expect("configured original connection").into(),
+        #[cfg(target_os = "linux")]
+        let service_original_operation_issuance = original_operation_issuance.clone();
+        Ok(JournalConnectionConstruction {
+            #[cfg(target_os = "linux")]
+            service_original_operation_issuance,
+            assemble: Box::new(move |connection, _native| Self {
+            connection,
             webdav_native_read_charges: webdav_native::DavReadChargeCache::default(),
             #[cfg(target_os = "linux")]
-            linux_metadata_vfs: linux_metadata_vfs.take(),
+            linux_metadata_vfs: _native.metadata_vfs,
             #[cfg(target_os = "linux")]
             original_linux_cas_coordination: None,
             original_local_history_issuer: std::sync::Arc::new(()),
@@ -1849,22 +1890,11 @@ impl Journal {
             remote_delete_issuance,
             #[cfg(windows)]
             remote_replace_issuance,
-        })
+        }) })
     }
 
     pub fn state(&self, key: &str) -> Result<Option<String>> {
-        let _original_state_snapshot = if self.connection.is_autocommit() {
-            Some(Transaction::new_unchecked(
-                &self.connection,
-                rusqlite::TransactionBehavior::Deferred,
-            )?)
-        } else {
-            None
-        };
-        history_reservation::validate_cancellation_connection(&self.connection)?;
-        history_reservation::validate_native_liability_connection(&self.connection)?;
-        history_reservation::validate_native_phase_connection(&self.connection)?;
-        self.read_view().state(key)
+        self.read_view().audited_state(key)
     }
 
     pub fn initialize(&mut self, space: &SpaceId, device: &DeviceId, root: &str) -> Result<()> {
@@ -1880,19 +1910,7 @@ impl Journal {
 
     /// A storage identity has no worktree row or local file-authoring entry point.
     pub fn initialize_storage(&mut self, space: &SpaceId, device: &DeviceId) -> Result<()> {
-        if self.state("worktree")?.is_some() {
-            return Err(JournalError::Invariant(
-                "client identity cannot become a storage identity",
-            ));
-        }
-        self.initialize_identity(
-            space,
-            &[
-                ("space_id", space.as_str()),
-                ("device_id", device.as_str()),
-                ("storage_role", "storage-v1"),
-            ],
-        )
+        self.read_view().initialize_storage_shared(self.max_storage_entries,None,space,device)
     }
 
     /// Preflight the only Journal family currently supported by Storage restore.
@@ -1995,51 +2013,7 @@ impl Journal {
     }
 
     fn initialize_identity(&mut self, space: &SpaceId, identity: &[(&str, &str)]) -> Result<()> {
-        let bounds = storage_policy::capacity_limits(self.max_storage_entries)?;
-        if identity
-            .iter()
-            .any(|(_, value)| value.len() > MAX_OPERATION_BYTES)
-        {
-            return Err(JournalError::Invariant("local root metadata limit"));
-        }
-        let tx =
-            Transaction::new_unchecked(&self.connection, rusqlite::TransactionBehavior::Immediate)?;
-        let view = self.read_view();
-        let before = view.audit_history_capacity(space, bounds)?;
-        let mut present = 0;
-        for &(key, value) in identity {
-            let old: Option<String> = tx
-                .query_row("SELECT value FROM local_state WHERE key=?1", [key], |row| {
-                    row.get(0)
-                })
-                .optional()?;
-            if old.as_deref().is_some_and(|old| old != value) {
-                return Err(JournalError::Invariant("local identity/root mismatch"));
-            }
-            present += usize::from(old.is_some());
-        }
-        if present == identity.len() {
-            tx.commit()?;
-            return Ok(());
-        }
-        if present != 0 || before.rows.iter().any(|row| row.table() == "local_state") {
-            return Err(JournalError::Invariant("incomplete local identity"));
-        }
-        storage_policy::history::within(&before.report)?;
-        for &(key, value) in identity {
-            if tx.execute(
-                "INSERT OR IGNORE INTO local_state VALUES (?1, ?2)",
-                params![key, value],
-            )? != 1
-            {
-                return Err(JournalError::Invariant("local identity changed"));
-            }
-        }
-        let after = view.audit_history_capacity(space, bounds)?;
-        storage_policy::history::initialized(&before, &after, identity)?;
-        storage_policy::history::within(&after.report)?;
-        tx.commit()?;
-        Ok(())
+        self.read_view().initialize_identity_shared(self.max_storage_entries,None,space,identity)
     }
 
     pub fn current(&self, space: &SpaceId) -> Result<Option<Manifest>> {
@@ -2603,77 +2577,7 @@ impl Journal {
     }
 
     fn receive_inner(&mut self, op: &Operation, storage: bool, archived_planning: Option<(NodeInspectionBounds, bool)>) -> Result<ReceiveOutcome> {
-        op.validate()?;
-        let json = serde_json::to_string(op)?;
-        if json.len() > MAX_OPERATION_BYTES || op.payload.origin_seq > i64::MAX as u64 {
-            return Err(JournalError::Invariant("operation resource limit"));
-        }
-        let bounds = storage_policy::capacity_limits(self.max_storage_entries)?;
-        let tx =
-            Transaction::new_unchecked(&self.connection, rusqlite::TransactionBehavior::Immediate)?;
-        let view = self.read_view();
-        let before = if let Some((bounds, planning)) = archived_planning {
-            if planning { backup_image::audit_archived_capacity(&tx, &op.payload.space_id, bounds)? }
-            else { JournalReadView { connection: &tx, dav_read_charge_cache: None }
-                .audit_original_provenance_capacity(&op.payload.space_id, bounds.max_entries, bounds.capacity)? }
-        } else if storage {
-            view.audit_storage_receive_capacity(&op.payload.space_id, bounds)?
-        } else {
-            view.audit_receive_capacity(&op.payload.space_id, bounds)?
-        };
-        storage_policy::receive::tree_gate(&before)?;
-        if let Some(existing) = tx
-            .query_row(
-                "SELECT payload FROM operations WHERE op_id=?1",
-                [op.op_id.as_str()],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-        {
-            if existing != json {
-                return Err(JournalError::Invariant("operation ID collision"));
-            }
-            tx.commit()?;
-            return Ok(ReceiveOutcome::Duplicate);
-        }
-        storage_policy::receive::completion_gate(&before)?;
-        let pending: i64 = tx.query_row(
-            "SELECT count(*) FROM operations WHERE state='pending'",
-            [],
-            |r| r.get(0),
-        )?;
-        if pending >= MAX_PENDING_OPS as i64 {
-            return Err(JournalError::Invariant("pending queue full"));
-        }
-        let projection = storage_policy::receive::project(&before, op, &json)?;
-        tx.execute(
-            "INSERT INTO operations VALUES (?1,?2,?3,?4,?5,'pending')",
-            params![
-                op.op_id.as_str(),
-                op.payload.space_id.as_str(),
-                op.payload.origin_device_id.as_str(),
-                sql_integer(op.payload.origin_seq)?,
-                json
-            ],
-        )?;
-        promote_pending(&tx, &projection)?;
-        let state: String = tx.query_row(
-            "SELECT state FROM operations WHERE op_id=?1",
-            [op.op_id.as_str()],
-            |r| r.get(0),
-        )?;
-        let after = if let Some((bounds, planning)) = archived_planning {
-            if planning { backup_image::audit_archived_capacity(&tx, &op.payload.space_id, bounds)? }
-            else { JournalReadView { connection: &tx, dav_read_charge_cache: None }
-                .audit_original_provenance_capacity(&op.payload.space_id, bounds.max_entries, bounds.capacity)? }
-        } else if storage {
-            view.audit_storage_receive_capacity(&op.payload.space_id, bounds)?
-        } else {
-            view.audit_receive_capacity(&op.payload.space_id, bounds)?
-        };
-        let outcome = projection.receipt(&before, &after, op, &json, &state)?;
-        tx.commit()?;
-        Ok(outcome)
+        self.read_view().receive_shared(self.max_storage_entries,None,op,storage,archived_planning)
     }
 
     pub fn commit_local(
@@ -4020,6 +3924,41 @@ mod original_coordination;
 
 #[cfg(any(windows, target_os = "linux"))]
 mod journal_connection_owner;
+mod sqlite_mutation;
+mod identity_operations;
+mod receive_operations;
+#[cfg(target_os = "linux")]
+mod linux_service_sqlite;
+#[cfg(target_os = "linux")]
+pub use linux_service_sqlite::{LinuxServiceJournalPreparation, LinuxServiceJournalPreparationFailure,
+    LinuxServiceMetadataActor,LinuxServiceMetadataActorFailure,LinuxServiceMetadataOperation,LinuxServiceStorageIdentity,
+    LinuxServiceMetadataPageOutcome,LinuxServiceMetadataPageFailure};
+
+// The SQL configuration builder captures audited owned gates only. Actual VFS
+// custody stays explicit and can be closed even before a Journal is assembled.
+struct JournalNativeConstruction {
+    #[cfg(target_os = "linux")]
+    metadata_vfs: Option<sync_extend_platform_fs::LinuxMetadataVfs>,
+}
+// Same gate alias captured from the one actual registration. It is not a
+// native owner, an independent registration or a permission to assemble one.
+struct JournalConnectionConstruction {
+    // Linux preparation failures may own this builder inside a private
+    // Mutex custody slot. Capture only Send owned configuration/gates; actual
+    // SQL/VFS access remains subject to its original acquiring-thread probe.
+    #[cfg(target_os = "linux")]
+    assemble: Box<dyn FnOnce(journal_connection_owner::JournalConnectionOwner,
+        JournalNativeConstruction) -> Journal + Send>,
+    #[cfg(not(target_os = "linux"))]
+    assemble: Box<dyn FnOnce(journal_connection_owner::JournalConnectionOwner,
+        JournalNativeConstruction) -> Journal>,
+    #[cfg(target_os = "linux")]
+    service_original_operation_issuance: original_provenance::Gate,
+}
+impl JournalConnectionConstruction {
+    fn assemble(self,connection:journal_connection_owner::JournalConnectionOwner,
+        native:JournalNativeConstruction)->Journal { (self.assemble)(connection,native) }
+}
 #[cfg(any(windows, target_os = "linux"))]
 mod original_observation_budget;
 

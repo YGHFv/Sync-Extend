@@ -53,6 +53,22 @@ pub(crate) fn migrate_schema76(connection: &mut Connection) -> Result<()> {
     super::native_history_source_audit::migrate_schema76(connection)
 }
 
+pub(crate) fn migrate_schema73_owned<C: crate::sqlite_mutation::SqliteMutation>(connection: &mut C) -> Result<()> {
+    super::native_history_source_audit::migrate_schema73_owned(connection)
+}
+pub(crate) fn migrate_schema74_owned<C: crate::sqlite_mutation::SqliteMutation>(connection: &mut C) -> Result<()> {
+    super::native_history_source_audit::migrate_schema74_owned(connection)
+}
+pub(crate) fn migrate_schema75_owned<C: crate::sqlite_mutation::SqliteMutation>(connection: &mut C) -> Result<()> {
+    super::native_history_source_audit::migrate_schema75_owned(connection)
+}
+pub(crate) fn migrate_schema76_owned<C: crate::sqlite_mutation::SqliteMutation>(connection: &mut C) -> Result<()> {
+    super::native_history_source_audit::migrate_schema76_owned(connection)
+}
+pub(crate) fn migrate_schema77_owned<C: crate::sqlite_mutation::SqliteMutation>(connection: &mut C) -> Result<()> {
+    super::native_history_source_audit::migrate_schema77_owned(connection)
+}
+
 /// The complete native-history persistence inventory. Storage-role capacity
 /// audits may accept these rows only when the exact fresh-writer/source
 /// contract below owns every one of them.

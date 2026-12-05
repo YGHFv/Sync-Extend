@@ -36,6 +36,17 @@ unsafe fn state(vfs: *mut Vfs) -> Arc<State> {
     // SAFETY: the live registration owns the same shared metadata budget.
     unsafe { registration(vfs) }.state.clone()
 }
+fn registration_operation<T>(registration: &VfsRegistration,
+    action: impl FnOnce() -> io::Result<T>) -> io::Result<T> {
+    let unit = registration.service_connection.as_ref()
+        .map(|probe| probe.begin_registration_callback()).transpose()?;
+    let result = catch_unwind(AssertUnwindSafe(action));
+    let post = unit.map_or(Ok(()), |unit| unit.finish());
+    match result {
+        Ok(result) => result.and_then(|value| post.map(|()| value)),
+        Err(_) => Err(io::Error::other("registered metadata VFS callback panicked")),
+    }
+}
 unsafe fn context<'a>(file: *mut SqliteFile) -> io::Result<&'a mut OpenFile> {
     if file.is_null() {
         return Err(refuse("SQLite original file pointer absent"));
@@ -60,12 +71,19 @@ unsafe fn guarded(
         Err(_) => return failure,
     };
     let state = context.state.clone();
+    let unit = match context.registration.service_connection.as_ref()
+        .map(|probe| probe.begin_callback()).transpose() {
+        Ok(unit) => unit,
+        Err(error) => { state.poison(&error); return failure; }
+    };
     let result = catch_unwind(AssertUnwindSafe(|| {
         state.verify()?;
         let result = action(context)?;
         state.verify()?;
         Ok::<_, io::Error>(result)
     }));
+    let post = unit.map_or(Ok(()), |unit| unit.finish());
+    let result = result.map(|result| result.and_then(|value| post.map(|()| value)));
     match result {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
@@ -97,6 +115,16 @@ unsafe extern "C" fn open(
     // SAFETY: live registration and terminated SQLite filename.
     let registration = unsafe { registration(vfs) };
     let state = registration.state.clone();
+    let unit = (|| -> io::Result<_> {
+        if let Some(probe) = &registration.service_connection {
+            if flags & OPEN_MAIN_DB != 0 { probe.claim_main_open()?; }
+            Ok(Some(probe.begin_callback()?))
+        } else { Ok(None) }
+    })();
+    let unit = match unit {
+        Ok(unit) => unit,
+        Err(error) => { state.poison(&error); return CANTOPEN; }
+    };
     let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
         state.verify()?;
         // SAFETY: SQLite supplies a terminated filename valid for this call.
@@ -160,6 +188,8 @@ unsafe extern "C" fn open(
         }
         Ok(())
     }));
+    let post = unit.map_or(Ok(()), |unit| unit.finish());
+    let result = result.map(|result| result.and_then(|value| post.map(|()| value)));
     match result {
         Ok(Ok(())) => OK,
         Ok(Err(error)) => {
@@ -182,6 +212,19 @@ unsafe extern "C" fn close(file: *mut SqliteFile) -> c_int {
     if native.context.is_null() {
         return OK;
     }
+    // On entry refusal SQLite may discard NativeFile after xClose returns.
+    // Keep its raw Box/context and registration live; do not manufacture a
+    // decrement or a closed original from the caller's freed allocation.
+    let retained = unsafe { &*native.context };
+    let unit = match retained.registration.service_connection.as_ref()
+        .map(|probe| probe.begin_callback()).transpose() {
+        Ok(unit) => unit,
+        Err(error) => {
+            retained.registration.close_failed.store(true, Ordering::Release);
+            retained.state.poison(&error);
+            return IOERR;
+        }
+    };
     // SAFETY: xOpen transferred this unique Box, consumed exactly once by xClose.
     let mut opened = unsafe { Box::from_raw(native.context) };
     native.context = ptr::null_mut();
@@ -243,6 +286,9 @@ unsafe extern "C" fn close(file: *mut SqliteFile) -> c_int {
         failure = Some(refuse(
             "SQLite metadata actual close context count underflow",
         ));
+    }
+    if let Err(error) = unit.map_or(Ok(()), |unit| unit.finish()) {
+        failure.get_or_insert(error);
     }
     if let Some(error) = failure {
         opened
@@ -318,11 +364,12 @@ unsafe extern "C" fn write(
             let (offset, amount) = range(offset, amount, slot.capacity)?;
             // SAFETY: SQLite supplies this readable counted xWrite input.
             let input = std::slice::from_raw_parts(input.cast::<u8>(), amount);
-            crate::linux_write_lease::write_storage_original(
+            crate::linux_write_lease::write_storage_original_for_service(
                 &slot.file,
                 input,
                 offset,
                 opened.state.invocation_budget,
+                opened.state.service_probe.as_ref(),
             )?;
             slot.logical_bytes
                 .fetch_max(offset + amount as u64, Ordering::AcqRel);
@@ -349,11 +396,12 @@ unsafe extern "C" fn truncate(file: *mut SqliteFile, size: i64) -> c_int {
                 // allocated block. No ftruncate/unlink ever releases the reservation.
                 let bytes = slot.file.metadata()?.len().min(32) as usize;
                 if bytes != 0 {
-                    crate::linux_write_lease::write_storage_original(
+                    crate::linux_write_lease::write_storage_original_for_service(
                         &slot.file,
                         &[0u8; 32][..bytes],
                         0,
                         opened.state.invocation_budget,
+                        opened.state.service_probe.as_ref(),
                     )?;
                 }
                 crate::linux_write_lease::check_optional_storage_budget(
@@ -648,8 +696,9 @@ unsafe extern "C" fn delete(vfs: *mut Vfs, filename: *const c_char, _: c_int) ->
         return IOERR;
     }
     // SAFETY: live VFS and terminated SQLite filename.
-    let state = unsafe { state(vfs) };
-    let result = catch_unwind(AssertUnwindSafe(|| -> io::Result<()> {
+    let registration = unsafe { registration(vfs) };
+    let state = registration.state.clone();
+    let result = catch_unwind(AssertUnwindSafe(|| registration_operation(&registration, || -> io::Result<()> {
         state.verify()?;
         // SAFETY: SQLite supplies a terminated filename for its delete operation.
         let filename = unsafe { CStr::from_ptr(filename) };
@@ -671,18 +720,19 @@ unsafe extern "C" fn delete(vfs: *mut Vfs, filename: *const c_char, _: c_int) ->
         let slot = &state.files[class];
         let amount = slot.file.metadata()?.len().min(32) as usize;
         if amount != 0 {
-            crate::linux_write_lease::write_storage_original(
+            crate::linux_write_lease::write_storage_original_for_service(
                 &slot.file,
                 &[0u8; 32][..amount],
                 0,
                 state.invocation_budget,
+                state.service_probe.as_ref(),
             )?;
         }
         slot.file.sync_all()?;
         slot.logical_bytes.store(0, Ordering::Release);
         state.persist_owner_record()?;
         state.verify()
-    }));
+    })));
     match result {
         Ok(Ok(())) => OK,
         Ok(Err(error)) => {
@@ -705,11 +755,10 @@ unsafe extern "C" fn access(
         return IOERR;
     }
     // SAFETY: registered VFS, terminated input and writable output.
-    let state = unsafe { state(vfs) };
-    if let Err(error) = state.verify() {
-        state.poison(&error);
-        return IOERR;
-    }
+    let registration = unsafe { registration(vfs) };
+    let state = registration.state.clone();
+    let result = registration_operation(&registration, || {
+    state.verify()?;
     // SAFETY: SQLite supplied terminated filename and writable access output.
     unsafe {
         let filename = CStr::from_ptr(filename);
@@ -718,7 +767,9 @@ unsafe extern "C" fn access(
                 && (class == 0 || slot.logical_bytes.load(Ordering::Acquire) != 0)
         }));
     }
-    OK
+    Ok(())
+    });
+    match result { Ok(()) => OK, Err(error) => { state.poison(&error); IOERR } }
 }
 unsafe extern "C" fn full_path(
     vfs: *mut Vfs,
@@ -730,7 +781,9 @@ unsafe extern "C" fn full_path(
         return CANTOPEN;
     }
     // SAFETY: registered VFS and SQLite's terminated filename.
-    let state = unsafe { state(vfs) };
+    let registration = unsafe { registration(vfs) };
+    let state = registration.state.clone();
+    let result = registration_operation(&registration, || {
     // SAFETY: terminated filename supplied by SQLite.
     let filename = unsafe { CStr::from_ptr(filename) };
     if !state
@@ -739,7 +792,7 @@ unsafe extern "C" fn full_path(
         .any(|slot| slot.path.as_c_str() == filename)
         || filename.to_bytes_with_nul().len() > size as usize
     {
-        return CANTOPEN;
+        return Err(refuse("SQLite metadata full pathname outside original registration"));
     }
     // SAFETY: counted terminated input fits the SQLite output allocation.
     unsafe {
@@ -749,7 +802,9 @@ unsafe extern "C" fn full_path(
             filename.to_bytes_with_nul().len(),
         );
     }
-    OK
+    Ok(())
+    });
+    match result { Ok(()) => OK, Err(error) => { state.poison(&error); CANTOPEN } }
 }
 unsafe extern "C" fn dl_open(_: *mut Vfs, _: *const c_char) -> *mut c_void {
     ptr::null_mut()
@@ -770,43 +825,50 @@ unsafe extern "C" fn dl_sym(
     None
 }
 unsafe extern "C" fn dl_close(_: *mut Vfs, _: *mut c_void) {}
-unsafe extern "C" fn randomness(_: *mut Vfs, size: c_int, output: *mut c_char) -> c_int {
-    if output.is_null() || !(1..=4096).contains(&size) {
+unsafe extern "C" fn randomness(vfs: *mut Vfs, size: c_int, output: *mut c_char) -> c_int {
+    if vfs.is_null() || output.is_null() || !(1..=4096).contains(&size) {
         return 0;
     }
-    // SAFETY: SQLite allocated this counted randomness output.
-    let output = unsafe { std::slice::from_raw_parts_mut(output.cast::<u8>(), size as usize) };
-    if getrandom::fill(output).is_ok() {
-        size
-    } else {
-        0
-    }
+    let registration = unsafe { registration(vfs) };
+    let result = registration_operation(&registration, || {
+        // SAFETY: SQLite allocated this counted randomness output.
+        let output = unsafe { std::slice::from_raw_parts_mut(output.cast::<u8>(), size as usize) };
+        getrandom::fill(output).map_err(|_| refuse("metadata randomness unavailable"))
+    });
+    match result { Ok(()) => size, Err(error) => { registration.state.poison(&error); 0 } }
 }
-unsafe extern "C" fn sleep(_: *mut Vfs, micros: c_int) -> c_int {
-    let micros = micros.clamp(0, 1_000_000);
-    std::thread::sleep(Duration::from_micros(micros as u64));
-    micros
+unsafe extern "C" fn sleep(vfs: *mut Vfs, micros: c_int) -> c_int {
+    if vfs.is_null() { return 0; }
+    let registration = unsafe { registration(vfs) };
+    let result = registration_operation(&registration, || {
+        let mut wait = Duration::from_micros(micros.clamp(0, 1_000_000) as u64);
+        if let Some(probe) = &registration.state.service_probe {
+            wait = wait.min(probe.deadline()?.saturating_duration_since(std::time::Instant::now()));
+        }
+        std::thread::sleep(wait);
+        Ok(wait.as_micros().min(c_int::MAX as u128) as c_int)
+    });
+    match result { Ok(wait) => wait, Err(error) => { registration.state.poison(&error); 0 } }
 }
-unsafe extern "C" fn current_time_int64(_: *mut Vfs, output: *mut i64) -> c_int {
-    if output.is_null() {
+unsafe extern "C" fn current_time_int64(vfs: *mut Vfs, output: *mut i64) -> c_int {
+    if vfs.is_null() || output.is_null() {
         return ERROR;
     }
-    let value = match SystemTime::now().duration_since(UNIX_EPOCH) {
-        Ok(value) => value.as_millis(),
-        Err(_) => return ERROR,
-    };
-    let value = match i64::try_from(value)
+    let registration = unsafe { registration(vfs) };
+    let result = registration_operation(&registration, || {
+    let value = SystemTime::now().duration_since(UNIX_EPOCH)
+        .map_err(|_| refuse("metadata system time precedes epoch"))?.as_millis();
+    let value = i64::try_from(value)
         .ok()
         .and_then(|v| v.checked_add(210_866_760_000_000))
-    {
-        Some(value) => value,
-        None => return ERROR,
-    };
+        .ok_or_else(|| refuse("metadata SQLite time overflow"))?;
     // SAFETY: SQLite supplies one writable int64 time output.
     unsafe {
         *output = value;
     }
-    OK
+    Ok(())
+    });
+    match result { Ok(()) => OK, Err(error) => { registration.state.poison(&error); ERROR } }
 }
 unsafe extern "C" fn current_time(vfs: *mut Vfs, output: *mut f64) -> c_int {
     if output.is_null() {

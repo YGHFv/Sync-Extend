@@ -2258,6 +2258,10 @@ fn audit_purpose_inner(
 /// Migration checks the unchanged schema-72 snapshot before allocating temporary
 /// copies. The caller holds its migration transaction, so any error rolls back.
 pub(super) fn migrate_schema73(database: &mut Connection) -> Result<()> {
+    migrate_schema73_owned(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database))
+}
+
+pub(crate) fn migrate_schema73_owned<C: crate::sqlite_mutation::SqliteMutation>(database: &mut C) -> Result<()> {
     super::inspection_deadline::check()?;
     use std::sync::{
         Arc,
@@ -2505,31 +2509,43 @@ pub(super) fn audit_projected_target(
 /// No row rewriting: exact schema73/data audit, three trigger replacements and
 /// exact schema74/data comparison share a single rollback-capable transaction.
 pub(super) fn migrate_schema74(database: &mut Connection) -> Result<()> {
+    migrate_schema74_owned(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database))
+}
+pub(crate) fn migrate_schema74_owned<C: crate::sqlite_mutation::SqliteMutation>(database: &mut C) -> Result<()> {
     migrate_registered_catalog(database, 73, 74, journal_sql!("migration-074.sql"), None)
 }
 
 /// Preserve every original typed row and nested source in the same bounded,
 /// rollback-capable transaction that installs the exact schema75 catalog.
 pub(super) fn migrate_schema75(database: &mut Connection) -> Result<()> {
+    migrate_schema75_owned(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database))
+}
+pub(crate) fn migrate_schema75_owned<C: crate::sqlite_mutation::SqliteMutation>(database: &mut C) -> Result<()> {
     migrate_registered_catalog(database, 74, 75, journal_sql!("migration-075.sql"), None)
 }
 
 /// Rebuild only the registered catalog; all source rows, holds and original
 /// cells retain the existing bounded atomic before/after comparison.
 pub(super) fn migrate_schema77(database:&mut Connection)->Result<()> {
+    migrate_schema77_owned(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database))
+}
+pub(crate) fn migrate_schema77_owned<C: crate::sqlite_mutation::SqliteMutation>(database:&mut C)->Result<()> {
     migrate_registered_catalog(database,76,77,journal_sql!("migration-077.sql"),None)
 }
 pub(super) fn migrate_schema77_before(database:&mut Connection,deadline:std::time::Instant,max_vm_instructions:u64)->Result<()> {
     if max_vm_instructions<1_000 || std::time::Instant::now()>=deadline {return Err(invalid("portable migration original budget exhausted"));}
-    migrate_registered_catalog(database,76,77,journal_sql!("migration-077.sql"),Some((deadline,max_vm_instructions)))
+    migrate_registered_catalog(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database),76,77,journal_sql!("migration-077.sql"),Some((deadline,max_vm_instructions)))
 }
 pub(super) fn migrate_schema76(database: &mut Connection) -> Result<()> {
+    migrate_schema76_owned(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database))
+}
+pub(crate) fn migrate_schema76_owned<C: crate::sqlite_mutation::SqliteMutation>(database: &mut C) -> Result<()> {
     migrate_registered_catalog(database, 75, 76, journal_sql!("migration-076.sql"), None)
 }
 
 #[cfg(windows)]
 pub(crate) fn prepare_windows_schema76(database: &mut Connection) -> Result<()> {
-    migrate_registered_catalog(database, 77, 76, journal_sql!("migration-076.sql"), None)
+    migrate_registered_catalog(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database), 77, 76, journal_sql!("migration-076.sql"), None)
 }
 
 /// An independent memory-copy caller may reduce the migration budget only.
@@ -2543,7 +2559,7 @@ pub(super) fn migrate_schema75_before(
         return Err(invalid("portable migration original budget exhausted"));
     }
     migrate_registered_catalog(
-        database, 74, 75, journal_sql!("migration-075.sql"),
+        &mut crate::sqlite_mutation::OrdinarySqliteMutation(database), 74, 75, journal_sql!("migration-075.sql"),
         Some((deadline, max_vm_instructions)),
     )
 }
@@ -2558,7 +2574,7 @@ pub(super) fn migrate_schema76_before(
         return Err(invalid("portable migration original budget exhausted"));
     }
     migrate_registered_catalog(
-        database, 75, 76, journal_sql!("migration-076.sql"),
+        &mut crate::sqlite_mutation::OrdinarySqliteMutation(database), 75, 76, journal_sql!("migration-076.sql"),
         Some((deadline, max_vm_instructions)),
     )
 }
@@ -2576,8 +2592,8 @@ fn reject_legacy_storage_generation(database: &Connection, version: u32) -> Resu
     Ok(())
 }
 
-fn migrate_registered_catalog(
-    database: &mut Connection,
+fn migrate_registered_catalog<C: crate::sqlite_mutation::SqliteMutation>(
+    database: &mut C,
     from: u32,
     to: u32,
     script: &str,

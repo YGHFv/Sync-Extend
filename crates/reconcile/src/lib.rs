@@ -101,6 +101,14 @@ mod storage;
 mod storage_linux_cas;
 #[cfg(target_os = "linux")]
 mod storage_linux_owner;
+#[cfg(target_os = "linux")]
+mod storage_content_free_service;
+#[cfg(target_os = "linux")]
+mod storage_content_free_invocation;
+#[cfg(target_os = "linux")]
+pub use storage_content_free_invocation::{receive_linux_content_free_page_owned,
+    ClosedLinuxContentFreeReceive, LinuxContentFreeReceiveFailure,
+    receive_linux_content_free_plan_owned, LinuxContentFreeReceivePlan};
 mod storage_node;
 #[cfg(target_os = "linux")]
 pub use storage_linux_cas::{

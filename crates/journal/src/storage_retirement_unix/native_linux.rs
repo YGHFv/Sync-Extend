@@ -359,14 +359,10 @@ fn phase(state: &State) -> Result<Phase> {
     })
 }
 
-impl Journal {
-    /// Accounting expectations from the complete immutable family. This object
-    /// grants no CREATE, descriptor custody, recovery or release capability.
-    pub fn unix_storage_retirement_inventory_context(
-        &self,
-        expected: LinuxStorageCasExpectedLayout,
-    ) -> Result<InventoryContext> {
-        let states = self.unix_storage_retirement_native_states()?;
+/// The full original audit and layout/prefix mapping; grants no FD authority.
+pub(crate) fn inventory_context(connection: &rusqlite::Connection,
+    expected: LinuxStorageCasExpectedLayout) -> Result<InventoryContext> {
+        let states = super::audited_native_states(connection)?;
         let mut prefixes = Vec::with_capacity(states.len());
         for state in states {
             let binding = &state.activation.runtime_binding;
@@ -399,6 +395,16 @@ impl Journal {
             });
         }
         Ok(InventoryContext::from_audited_prefixes(expected, prefixes)?)
+}
+
+impl Journal {
+    /// Accounting expectations from the complete immutable family. This object
+    /// grants no CREATE, descriptor custody, recovery or release capability.
+    pub fn unix_storage_retirement_inventory_context(
+        &self,
+        expected: LinuxStorageCasExpectedLayout,
+    ) -> Result<InventoryContext> {
+        inventory_context(&self.connection, expected)
     }
 
     fn native_capacity(&self, config: &StorageNodeConfig) -> Result<CapacitySnapshot> {

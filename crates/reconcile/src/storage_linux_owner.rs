@@ -14,7 +14,7 @@ use std::{
         Arc, Mutex,
     },
 };
-use sync_extend_core_model::{storage_node::StorageNodeConfig, ContentId, DeviceId};
+use sync_extend_core_model::{storage_node::StorageNodeConfig, ContentId, DeviceId, SpaceId};
 use sync_extend_journal::{
     Journal, JournalError, StorageJournalBootstrapBudget, TreeRestoreInventoryLimits,
 };
@@ -602,6 +602,7 @@ pub struct LinuxStorageOwner {
     // Some only for an explicitly bounded invocation; legacy daemon lifetime
     // keeps separate successful startup and later close epochs.
     invocation_budget: Option<sync_extend_platform_fs::LinuxStorageCloseBudget>,
+    service_probe: Option<sync_extend_platform_fs::LinuxStorageServiceProbe>,
     config: LinuxStorageOwnerConfig,
     owner: Arc<LinuxNamespaceCapability>,
     budget: LinuxMetadataBudget,
@@ -619,10 +620,75 @@ pub struct LinuxStorageOwner {
     parent_close_budget: Mutex<Option<sync_extend_platform_fs::LinuxStorageCloseBudget>>,
 }
 
+/// Issued only after actual service control terminals move into this owner.
+/// This is a custody handoff, not permission to skip native owner closure.
+pub(crate) struct LinuxServiceControlCloseRecord {
+    probe: sync_extend_platform_fs::LinuxStorageServiceProbe,
+}
+impl LinuxServiceControlCloseRecord {
+    pub(crate) fn matches_service(&self, probe: &sync_extend_platform_fs::LinuxStorageServiceProbe) -> bool {
+        self.probe.same_graph(probe)
+    }
+}
+
 struct OriginalStorageControlClosed {
-    _traffic: sync_extend_journal::StorageTrafficLedgerClosed,
+    _traffic: OriginalStorageTrafficClosed,
     _lock: sync_extend_platform_fs::LinuxStorageOutsideFileClosed,
     _identity: sync_extend_platform_fs::LinuxStorageOutsideFileClosed,
+}
+enum OriginalStorageTrafficClosed {
+    Legacy(sync_extend_journal::StorageTrafficLedgerClosed),
+    Service(sync_extend_platform_fs::LinuxServiceTrafficClosed),
+}
+impl OriginalStorageTrafficClosed {
+    // Both variants own a real successful SQLite/VFS terminal. Preserve the
+    // actual file and directory observations rather than substitute counts.
+    fn original(&self) -> &sync_extend_platform_fs::UnixSqliteLedgerObservation {
+        match self {
+            Self::Legacy(closed) => closed.original(),
+            Self::Service(closed) => closed.original(),
+        }
+    }
+    fn original_duplicate_identity(&self) -> sync_extend_platform_fs::UnixFileKey {
+        match self {
+            Self::Legacy(closed) => closed.original_duplicate_identity(),
+            Self::Service(closed) => closed.duplicate().identity,
+        }
+    }
+}
+
+// Temporary inventory children remain inside the same acquisition failure,
+// never hidden by a raw Connection/VFS Drop or a leaked compatibility result.
+enum RetirementJournalFailure {
+    Service(sync_extend_journal::LinuxServiceJournalPreparationFailure),
+    Open(sync_extend_journal::LinuxStorageJournalOpenFailure),
+    Close(sync_extend_journal::LinuxStorageJournalCloseFailure),
+}
+impl RetirementJournalFailure {
+    fn has_retained_originals(&self) -> bool {
+        match self {
+            Self::Service(failure) => failure.has_retained_originals(),
+            Self::Open(failure) => failure.has_retained_originals(),
+            Self::Close(failure) => failure.has_retained_originals(),
+        }
+    }
+    fn close_remaining(self, parent: sync_extend_platform_fs::LinuxStorageCloseBudget)
+        -> (ReconcileError, Self) {
+        match self {
+            Self::Service(failure) => {
+                let (error, failure) = failure.close_remaining_with_budget(parent).into_error_pair();
+                (error.into(), Self::Service(failure))
+            }
+            Self::Open(failure) => {
+                let (error, failure) = failure.close_remaining_with_budget(parent).into_error_pair();
+                (error.into(), Self::Open(failure))
+            }
+            Self::Close(failure) => {
+                let (error, failure) = failure.close_remaining_with_budget(parent).into_error_pair();
+                (error.into(), Self::Close(failure))
+            }
+        }
+    }
 }
 
 /// The exact owner-preparation prefix reached before an installation refusal.
@@ -634,6 +700,7 @@ struct LinuxStorageOwnerPrepareOriginals {
     metadata: Option<LinuxMetadataBudget>,
     inside_cas: Option<LinuxStorageCas>,
     retirement_inventory: Option<LinuxStorageRetirementInventoryContext>,
+    retirement_journal_failure: Option<Mutex<RetirementJournalFailure>>,
     cas_failure: Option<sync_extend_platform_fs::LinuxStorageCasCloseFailure>,
     coordination_failure: Option<sync_extend_platform_fs::LinuxStorageCasCoordinationCloseFailure>,
     coordination_acquire_failure: Option<sync_extend_platform_fs::LinuxStorageCasCoordinationAcquireFailure>,
@@ -668,6 +735,12 @@ pub struct LinuxStorageOwnerPrepareFailure {
     stage: LinuxStorageOwnerPrepareStage,
     budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
     originals: Option<LinuxStorageOwnerPrepareOriginals>,
+    service_probe: Option<sync_extend_platform_fs::LinuxStorageServiceProbe>,
+}
+
+pub(crate) struct ClosedServicePreparation { probe:sync_extend_platform_fs::LinuxStorageServiceProbe }
+impl ClosedServicePreparation {
+    pub(crate) fn matches_service(&self, probe:&sync_extend_platform_fs::LinuxStorageServiceProbe)->bool { self.probe.same_graph(probe) }
 }
 
 impl LinuxStorageOwnerPrepareFailure {
@@ -682,6 +755,7 @@ impl LinuxStorageOwnerPrepareFailure {
             stage,
             budget,
             originals: None,
+            service_probe: None,
         }
     }
 
@@ -695,6 +769,8 @@ impl LinuxStorageOwnerPrepareFailure {
             || originals.namespace.is_some()
             || originals.coordination.is_some()
             || originals.metadata.is_some()
+            || originals.retirement_journal_failure.as_ref().is_some_and(|failure|
+                failure.lock().map(|failure| failure.has_retained_originals()).unwrap_or(true))
             || originals.inside_cas.is_some()
             || originals.cas_failure.as_ref().is_some_and(|failure| failure.has_retained_originals())
             || originals.coordination_acquire_failure.as_ref().is_some_and(|failure| failure.has_retained_originals())
@@ -706,9 +782,23 @@ impl LinuxStorageOwnerPrepareFailure {
             || originals.native_failure.is_some()
     }
 
+    pub(crate) fn service_prefix_closed(&self, probe:&sync_extend_platform_fs::LinuxStorageServiceProbe)
+        -> Option<ClosedServicePreparation> {
+        if !self.service_probe.as_ref().is_some_and(|actual|actual.same_graph(probe)) || self.has_retained_originals_inner() { return None; }
+        Some(ClosedServicePreparation { probe:probe.clone() })
+    }
     pub fn stage(&self) -> LinuxStorageOwnerPrepareStage { self.stage }
     pub fn first_error(&self) -> &ReconcileError { &self.first }
     pub fn later_errors(&self) -> &[ReconcileError] { &self.later }
+    /// Share the actual typed acquisition error with the assembling node while
+    /// retaining this exact preparation prefix and its original source chain.
+    /// No original resource or diagnostic is cloned into a replacement owner.
+    pub(crate) fn into_error_pair(mut self) -> (ReconcileError, Self) {
+        let actual = std::sync::Arc::new(std::mem::replace(&mut self.first,
+            ReconcileError::Invariant("owner preparation error being transferred")));
+        self.first = ReconcileError::SharedStorageClose(std::sync::Arc::clone(&actual));
+        (ReconcileError::SharedStorageClose(actual), self)
+    }
     pub fn has_retained_originals(&self) -> bool { self.has_retained_originals_inner() }
     pub fn close_budget(&self) -> sync_extend_platform_fs::LinuxStorageCloseBudget { self.budget }
     pub fn namespace_acquire_failure(&self) -> Option<&sync_extend_platform_fs::LinuxNamespaceAcquireFailure> {
@@ -729,6 +819,11 @@ impl LinuxStorageOwnerPrepareFailure {
         parent: sync_extend_platform_fs::LinuxStorageCloseBudget,
     ) -> Self {
         self.budget = self.budget.tighten(parent);
+        if let Some(probe) = &self.service_probe {
+            let result=probe.tighten_root(self.budget).and_then(|()|
+                probe.check(sync_extend_platform_fs::LinuxStorageServicePhase::Owner));
+            if let Err(error)=result { self.note(error.into()); return self; }
+        }
         if self.budget.remaining().is_zero() {
             self.note(ReconcileError::ResourceLimit(
                 "original Storage owner close budget exhausted; typed graph retained",
@@ -746,6 +841,27 @@ impl LinuxStorageOwnerPrepareFailure {
             };
         }
 
+        // Children of the original metadata/coordination must terminate before
+        // releasing CAS, metadata, namespace, or outside root originals.
+        if let Some(failure) = originals.retirement_journal_failure.take() {
+            // The private mutex seals Send-but-not-Sync SQLite/VFS custody.
+            // Consume it before any close: this is not a cross-thread SQL loan.
+            // A poisoned observation must retain the actual original, while
+            // recording the typed refusal after the original acquisition error.
+            let failure = match failure.into_inner() {
+                Ok(failure) => failure,
+                Err(poisoned) => {
+                    self.note(ReconcileError::Invariant("retained retirement Journal custody mutex poisoned"));
+                    poisoned.into_inner()
+                }
+            };
+            let (error, failure) = failure.close_remaining(self.budget);
+            let retained = failure.has_retained_originals();
+            self.note(error);
+            originals.retirement_journal_failure = Some(Mutex::new(failure));
+            if retained { self.originals = Some(originals); return self; }
+        }
+        retain_on_deadline!();
         if let Some(failure) = originals.cas_failure.take() {
             let failure = failure.close_remaining_with_budget(self.budget);
             let (error, failure) = failure.into_error_pair();
@@ -1304,6 +1420,7 @@ impl LinuxStorageOwner {
     pub fn bind_parent_close_budget(
         &self, parent: sync_extend_platform_fs::LinuxStorageCloseBudget,
     ) -> Result<()> {
+        if let Some(probe)=&self.service_probe { probe.tighten_root(parent)?; probe.check_current()?; }
         {
             let mut budget = self.parent_close_budget.lock().map_err(|_| {
                 ReconcileError::Invariant("original Storage parent budget mutex poisoned")
@@ -1371,7 +1488,25 @@ impl LinuxStorageOwner {
     }
     fn prepare(config: LinuxStorageOwnerConfig, initialize: bool,
         parent:Option<sync_extend_platform_fs::LinuxStorageCloseBudget>) -> Result<Self> {
+        Self::prepare_with_service(config,initialize,parent,None)
+    }
+    pub(crate) fn prepare_service_registered(config: LinuxStorageOwnerConfig, initialize: bool,
+        parent: sync_extend_platform_fs::LinuxStorageCloseBudget,
+        probe: sync_extend_platform_fs::LinuxStorageServiceProbe)
+        -> std::result::Result<Self,LinuxStorageOwnerPrepareFailure> {
+        Self::prepare_with_service(config,initialize,Some(parent),Some(probe.clone())).map_err(|error| {
+            let mut failure=match error {
+                ReconcileError::StorageOwnerPrepare(failure)=>*failure,
+                error=>LinuxStorageOwnerPrepareFailure::empty(error,LinuxStorageOwnerPrepareStage::ConfigPreflight,parent),
+            };
+            failure.service_probe=Some(probe); failure
+        })
+    }
+    fn prepare_with_service(config: LinuxStorageOwnerConfig, initialize: bool,
+        parent: Option<sync_extend_platform_fs::LinuxStorageCloseBudget>,
+        service_probe: Option<sync_extend_platform_fs::LinuxStorageServiceProbe>) -> Result<Self> {
         let check_parent=||->Result<()>{
+            if let Some(probe)=&service_probe { probe.check(sync_extend_platform_fs::LinuxStorageServicePhase::Work)?; }
             if parent.is_some_and(|budget|budget.remaining().is_zero()){
                 return Err(ReconcileError::ResourceLimit("original Storage owner acquisition deadline exhausted"));
             }
@@ -1514,6 +1649,7 @@ impl LinuxStorageOwner {
                             metadata: None,
                             inside_cas: None,
                             retirement_inventory: None,
+                            retirement_journal_failure: None,
                             cas_failure: None,
                             coordination_failure: None,
                             coordination_acquire_failure: None,
@@ -1530,12 +1666,15 @@ impl LinuxStorageOwner {
                 }
             };
         let root = root_slot.take().expect("preflight retained same root FD");
-        let owner = match LinuxNamespaceCapability::acquire_storage_only_private_ext4_image_with_parent_budget(
-            &config.backing_image,
-            &config.mount_root,
-            image_identity,
-            preparation_budget,
-        ) {
+        let acquired_namespace = if let Some(probe) = &service_probe {
+            LinuxNamespaceCapability::acquire_storage_only_private_ext4_image_for_service(
+                &config.backing_image, &config.mount_root, image_identity,
+                preparation_budget, probe.clone())
+        } else {
+            LinuxNamespaceCapability::acquire_storage_only_private_ext4_image_with_parent_budget(
+                &config.backing_image, &config.mount_root, image_identity, preparation_budget)
+        };
+        let owner = match acquired_namespace {
             Ok(owner) => Arc::new(owner),
             Err(error) => {
                 let (reported, namespace_failure) = error.into_error_pair();
@@ -1551,6 +1690,7 @@ impl LinuxStorageOwner {
                     metadata: None,
                     inside_cas: None,
                     retirement_inventory: None,
+                            retirement_journal_failure: None,
                     cas_failure: None,
                     coordination_failure: None,
                             coordination_acquire_failure: None,
@@ -1572,6 +1712,7 @@ impl LinuxStorageOwner {
             metadata: None,
             inside_cas: None,
             retirement_inventory: None,
+                            retirement_journal_failure: None,
             cas_failure: None,
             coordination_failure: None,
                             coordination_acquire_failure: None,
@@ -1680,28 +1821,67 @@ impl LinuxStorageOwner {
                     .as_ref()
                     .and_then(|cas| cas.expected_layout.as_ref())
                     .ok_or(ReconcileError::Invariant("inside CAS expectation absent"))?;
-                let journal = Journal::open_with_linux_storage_cas_coordination(
-                    originals.metadata.as_ref()
-                        .ok_or(ReconcileError::Invariant("original Journal metadata absent"))?,
-                    config.storage.max_metadata_entries,
-                    originals.coordination
-                        .as_ref()
-                        .ok_or(ReconcileError::Invariant(
-                            "original retirement catalog requires the reopened coordinator",
-                        ))?
-                        .loan()?,
-                )?;
-                let inventory = sync_extend_journal::JournalBackupImage::with_original_inspection_deadline(
-                    preparation_budget.deadline(), || journal.unix_storage_retirement_inventory_context(expected.platform()),
-                );
-                let closed = journal.close_linux_storage_cas_coordination();
-                let inventory = match (inventory, closed) {
-                    (Ok(inventory), Ok(())) => inventory,
-                    (Err(error), Ok(())) | (Ok(_), Err(error)) => return Err(error.into()),
-                    (Err(error), Err(closed)) => return Err(std::io::Error::other(format!(
-                        "{error}; original retirement catalog connection close also refused: {closed}"
-                    )).into()),
+                let metadata = originals.metadata.as_ref()
+                    .ok_or(ReconcileError::Invariant("original Journal metadata absent"))?;
+                let coordination = originals.coordination.as_ref()
+                    .ok_or(ReconcileError::Invariant("original retirement coordinator absent"))?;
+                // These are the actual metadata and coordinator acquired above
+                // from this retained root and namespace, not supplied identity
+                // strings. Verify their original binding before temporary SQL.
+                coordination.verify()?;
+                let receipt = metadata.receipt()?;
+                if receipt.parent != (UnixFileKey { device: root_identity.device, inode: root_identity.inode })
+                    || receipt.owner_generation != owner.owner_generation()
+                {
+                    return Err(ReconcileError::Invariant("retirement metadata/root/namespace differs"));
+                }
+                let inventory = if service_probe.is_some() {
+                    // A service registration must record its one real SQLite
+                    // constructor through the sealed facade. Legacy raw opens
+                    // deliberately cannot pass claim_main_open's history gate.
+                    let device = config.expected_device.as_ref()
+                        .ok_or(ReconcileError::Invariant("exact retirement service device absent"))?;
+                    let prepared = Journal::prepare_linux_service_storage_sqlite_retaining(
+                        metadata, &config.storage, device,
+                    ).map_err(|failure| {
+                        let (error, failure) = failure.into_error_pair();
+                        originals.retirement_journal_failure = Some(Mutex::new(RetirementJournalFailure::Service(failure)));
+                        ReconcileError::from(error)
+                    })?;
+                    prepared.retirement_inventory_context_and_close(expected.platform()).map_err(|failure| {
+                        let (error, failure) = failure.into_error_pair();
+                        originals.retirement_journal_failure = Some(Mutex::new(RetirementJournalFailure::Service(failure)));
+                        ReconcileError::from(error)
+                    })?
+                } else {
+                    let journal = Journal::open_linux_storage_retaining(
+                        metadata, config.storage.max_metadata_entries, Some(coordination.loan()?),
+                    ).map_err(|failure| {
+                        let (error, failure) = failure.into_error_pair();
+                        originals.retirement_journal_failure = Some(Mutex::new(RetirementJournalFailure::Open(failure)));
+                        ReconcileError::from(error)
+                    })?;
+                    let inventory = sync_extend_journal::JournalBackupImage::with_original_inspection_deadline(
+                        preparation_budget.deadline(), || journal.unix_storage_retirement_inventory_context(expected.platform()),
+                    );
+                    let closed = journal.close_linux_storage_cas_coordination_retaining_with_budget(preparation_budget);
+                    match (inventory, closed) {
+                        (Ok(inventory), Ok(_)) => inventory,
+                        (Err(first), Ok(_)) => return Err(first.into()),
+                        (result, Err(failure)) => {
+                            let (close_error, failure) = failure.into_error_pair();
+                            originals.retirement_journal_failure = Some(Mutex::new(RetirementJournalFailure::Close(failure)));
+                            return Err(match result {
+                                Ok(_) => close_error.into(),
+                                Err(first) => ReconcileError::Terminal { first: Box::new(first.into()), later: vec![close_error.into()] },
+                            });
+                        }
+                    }
                 };
+                // The temporary SQL/VFS has returned its actual closed
+                // terminal; recheck the same native parents before CAS reopen.
+                coordination.verify()?;
+                metadata.verify()?;
                 originals.inside_cas = Some(LinuxStorageCas::reopen_existing_with_retirement_prefixes_until(
                     Arc::clone(owner),
                     cas_limits.ok_or(ReconcileError::Invariant(
@@ -1757,6 +1937,7 @@ impl LinuxStorageOwner {
                         stage: preparation_stage,
                         budget: preparation_budget,
                         originals: Some(originals),
+                        service_probe: service_probe.clone(),
                     },
                 )));
             }
@@ -1772,6 +1953,7 @@ impl LinuxStorageOwner {
             .ok_or(ReconcileError::Invariant("completed Storage namespace owner absent"))?;
         let result = Self {
             invocation_budget: parent,
+            service_probe: service_probe.clone(),
             root_identity,
             config,
             owner,
@@ -1795,7 +1977,12 @@ impl LinuxStorageOwner {
                 LinuxStorageOwnerPrepareStage::FinalOwnerAudit,
                 close_budget,
             );
-            match result.finish_terminal_retaining(close_budget) {
+            let terminal = if service_probe.is_some() {
+                let mut pending=result.pending_terminal(close_budget);
+                pending.note(ReconcileError::Invariant("registered acquired owner awaits same-invocation cleanup"));
+                Err(pending)
+            } else { result.finish_terminal_retaining(close_budget) };
+            match terminal {
                 Ok(_) => {}
                 Err(finish_failure) => {
                     let (close_error, finish_failure) = finish_failure.into_error_pair();
@@ -1807,6 +1994,7 @@ impl LinuxStorageOwner {
                         metadata: None,
                         inside_cas: None,
                         retirement_inventory: None,
+                            retirement_journal_failure: None,
                         cas_failure: None,
                         coordination_failure: None,
                             coordination_acquire_failure: None,
@@ -1828,6 +2016,29 @@ impl LinuxStorageOwner {
     pub(crate) fn budget(&self) -> &LinuxMetadataBudget {
         &self.budget
     }
+
+    /// Crate-private inputs for the typed content-free service node. These
+    /// return the actual retained originals; public config/path data is not a
+    /// namespace or metadata-budget authority.
+    pub(crate) fn service_namespace(&self) -> Result<Arc<LinuxNamespaceCapability>> {
+        let probe=self.service_probe.as_ref().ok_or(ReconcileError::Invariant(
+            "registered service namespace required"))?;
+        probe.check(sync_extend_platform_fs::LinuxStorageServicePhase::Work)?;
+        self.budget.validate_namespace_owner(&self.owner)?;
+        if !self.owner.service_probe().is_some_and(|actual|actual.same_graph(probe)) {
+            return Err(ReconcileError::Invariant("same registered namespace graph required"));
+        }
+        Ok(Arc::clone(&self.owner))
+    }
+    pub(crate) fn service_config(&self) -> Result<&LinuxStorageOwnerConfig> {
+        self.service_probe.as_ref().ok_or(ReconcileError::Invariant(
+            "registered service owner required"))?.check(sync_extend_platform_fs::LinuxStorageServicePhase::Work)?;
+        Ok(&self.config)
+    }
+    pub(crate) fn required_service_probe(&self) -> Result<sync_extend_platform_fs::LinuxStorageServiceProbe> {
+        self.service_probe.clone().ok_or(ReconcileError::Invariant("registered service owner required"))
+    }
+    pub(crate) fn service_initializing(&self) -> bool { self.initialize }
 
     pub(crate) fn issue_original_identity_control_loan(&self) -> Result<File> {
         self.verify()?;
@@ -1950,6 +2161,13 @@ impl LinuxStorageOwner {
         original: &File,
         device: &DeviceId,
     ) -> Result<()> {
+        self.original_identity_signing_key(original, device).map(|_| ())
+    }
+
+    // Same FD/key/metadata checks for verification and transport derivation.
+    // Private callers cannot substitute a pathname load or a new device seed.
+    fn original_identity_signing_key(&self, original: &File, device: &DeviceId)
+        -> Result<ed25519_dalek::SigningKey> {
         self.verify()?;
         LinuxStorageCasCoordination::verify_outside_identity(&self.root, original)?;
         let before = original.metadata()?;
@@ -1966,7 +2184,19 @@ impl LinuxStorageOwner {
             ));
         }
         LinuxStorageCasCoordination::verify_outside_identity(&self.root, original)?;
-        self.verify()
+        self.verify()?;
+        Ok(actual)
+    }
+
+    pub(crate) fn service_transport_identity_from_original(&self, original: &File,
+        device: &DeviceId) -> Result<sync_extend_transport::TransportIdentity> {
+        self.required_service_probe()?.check(sync_extend_platform_fs::LinuxStorageServicePhase::Work)?;
+        let key = self.original_identity_signing_key(original, device)?;
+        let identity = sync_extend_transport::TransportIdentity::from_signing_key(
+            self.config.storage.space_id.clone(), key)?;
+        self.verify_original_identity_control(original, device)?;
+        self.required_service_probe()?.check(sync_extend_platform_fs::LinuxStorageServicePhase::Work)?;
+        Ok(identity)
     }
 
     pub(crate) fn record_original_control_close_retaining(
@@ -2004,11 +2234,50 @@ impl LinuxStorageOwner {
             ));
         }
         *closed = Some(OriginalStorageControlClosed {
-            _traffic: traffic.take().expect("verified actual traffic prefix"),
+            _traffic: OriginalStorageTrafficClosed::Legacy(
+                traffic.take().expect("verified actual traffic prefix")),
             _lock: lock.take().expect("verified actual lock prefix"),
             _identity: identity.take().expect("verified actual identity prefix"),
         });
         Ok(())
+    }
+
+    /// Record a service actor's actual ledger+VFS+duplicate terminal together
+    /// with the original storage lock and identity FDs. This does not infer
+    /// closure from SQL row counts, VFS unregister, or process state.
+    pub(crate) fn record_original_service_control_close_retaining(
+        &self,
+        traffic: &mut Option<sync_extend_platform_fs::LinuxServiceTrafficClosed>,
+        lock: &mut Option<sync_extend_platform_fs::LinuxStorageOutsideFileClosed>,
+        identity: &mut Option<sync_extend_platform_fs::LinuxStorageOutsideFileClosed>,
+    ) -> Result<LinuxServiceControlCloseRecord> {
+        // Capture the actual registered graph before moving any terminal.
+        let probe = self.required_service_probe()?.clone();
+        let (Some(traffic_closed),Some(lock_closed),Some(identity_closed))=(traffic.as_ref(),lock.as_ref(),identity.as_ref()) else {
+            return Err(ReconcileError::Invariant("complete actual service traffic/control close prefix required"));
+        };
+        let observation=traffic_closed.original();
+        let duplicate=traffic_closed.duplicate();
+        if !self.control_loan_issued.load(Ordering::Acquire)
+            || LinuxStorageObjectIdentity::from(observation.parent)!=self.root_identity
+            || observation.active_sqlite_files!=0
+            || observation.files.len()!=3
+            || !observation.files.iter().any(|file|file.identity==duplicate.identity)
+            || lock_closed.identity().device!=self.root_identity.device
+            || identity_closed.identity().device!=self.root_identity.device
+        {
+            return Err(ReconcileError::Invariant(
+                "actual service traffic duplicate and storage controls must be closed"));
+        }
+        let mut closed=self.control_closed.lock()
+            .map_err(|_|ReconcileError::Invariant("original control close mutex poisoned"))?;
+        if closed.is_some(){return Err(ReconcileError::Invariant("original control close already recorded"));}
+        *closed=Some(OriginalStorageControlClosed{
+            _traffic:OriginalStorageTrafficClosed::Service(traffic.take().expect("verified traffic terminal")),
+            _lock:lock.take().expect("verified lock terminal"),
+            _identity:identity.take().expect("verified identity terminal"),
+        });
+        Ok(LinuxServiceControlCloseRecord { probe })
     }
 
     pub(crate) fn has_inside_cas(&self) -> bool {
@@ -2023,6 +2292,10 @@ impl LinuxStorageOwner {
     }
 
     pub(crate) fn open_journal_retaining(&self) -> std::result::Result<Journal, sync_extend_journal::LinuxStorageJournalOpenFailure> {
+        if self.service_probe.is_some() {
+            return Err(sync_extend_journal::LinuxStorageJournalOpenFailure::before_acquisition(
+                sync_extend_journal::JournalError::Invariant("registered owner cannot use legacy Journal opener")));
+        }
         // The caller has already verified the same acquired owner. Any error
         // after the actual coordination loan enters this Journal's own stage.
         if let Err(error)=self.verify(){return Err(sync_extend_journal::LinuxStorageJournalOpenFailure::before_acquisition(
@@ -2035,6 +2308,9 @@ impl LinuxStorageOwner {
     }
 
     pub(crate) fn open_journal(&self) -> Result<Journal> {
+        if self.service_probe.is_some() {
+            return Err(ReconcileError::Invariant("registered owner cannot use legacy Journal opener"));
+        }
         self.verify()?;
         if let Some(original) = &self.cas_coordination {
             Ok(Journal::open_with_linux_storage_cas_coordination(
@@ -2127,7 +2403,14 @@ impl LinuxStorageOwner {
         Ok(())
     }
 
+    pub(crate) fn service_probe(&self) -> Option<sync_extend_platform_fs::LinuxStorageServiceProbe> {
+        self.service_probe.clone()
+    }
+    pub(crate) fn check_service_phase(&self, phase: sync_extend_platform_fs::LinuxStorageServicePhase) -> Result<()> {
+        if let Some(probe)=&self.service_probe { probe.check(phase)?; } Ok(())
+    }
     pub fn verify(&self) -> Result<()> {
+        if let Some(probe)=&self.service_probe { probe.check_current()?; }
         if let Some(parent) = self.invocation_budget {
             custody::check_budget(parent)?;
         }
@@ -2181,13 +2464,12 @@ impl LinuxStorageOwner {
             }
         }
         self.owner.verify()?;
-        if let Some(parent) = self.invocation_budget {
-            custody::check_budget(parent)?;
-        }
+        if let Some(parent) = self.invocation_budget { custody::check_budget(parent)?; }
+        if let Some(probe)=&self.service_probe { probe.check_current()?; }
         Ok(())
     }
 
-    pub(crate) fn verify_journal(&self, journal: &Journal, device: &DeviceId) -> Result<()> {
+    pub(crate) fn verify_journal(&self, journal: &Journal, device: &DeviceId) -> Result<(SpaceId, DeviceId)> {
         self.verify()?;
         if self
             .config
@@ -2213,34 +2495,20 @@ impl LinuxStorageOwner {
             ));
         }
         let max = self.config.storage.max_metadata_entries;
-        let inventory = journal.storage_inventory(
+        journal.storage_identity_inventory(
             &self.config.storage.space_id,
+            device,
             max,
             TreeRestoreInventoryLimits {
                 max_rows: max,
                 max_logical_bytes: (max as u64).saturating_mul(1024),
             },
         )?;
-        let keys: BTreeSet<_> = inventory
-            .rows()
-            .iter()
-            .filter(|row| row.table() == "local_state")
-            .map(|row| row.primary_key().to_vec())
-            .collect();
-        let required: BTreeSet<_> = ["device_id", "space_id", "storage_role"]
-            .into_iter()
-            .map(|key| vec![key.to_owned()])
-            .collect();
-        if keys != required
-            || journal.state("device_id")?.as_deref() != Some(device.as_str())
-            || journal.state("space_id")?.as_deref() != Some(self.config.storage.space_id.as_str())
-            || journal.state("storage_role")?.as_deref() != Some("storage-v1")
-        {
-            return Err(ReconcileError::Invariant(
-                "storage-only Journal requires exactly its original three identity rows",
-            ));
-        }
-        self.verify()
+        // The exact three typed rows were matched in that same read snapshot,
+        // including absence of a worktree or any other local_state key. These
+        // short-lived facts are consumed by the current verification only.
+        self.verify()?;
+        Ok((self.config.storage.space_id.clone(), device.clone()))
     }
 
     pub(crate) fn capture_description(&self)->Result<Vec<u8>> {
@@ -2433,8 +2701,23 @@ impl LinuxStorageOwner {
         self,
         budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
     ) -> std::result::Result<LinuxStorageOwnerTerminal, LinuxStorageOwnerFinishFailure> {
-        let budget = self.tighten_original_close_budget(budget);
-        let mut failure = LinuxStorageOwnerFinishFailure {
+        let mut failure = self.pending_terminal(budget);
+        failure.advance();
+        if failure.first.is_none() && failure.budget.remaining().is_zero() {
+            failure.note(ReconcileError::ResourceLimit("Storage owner original deadline exhausted before terminal return"));
+        }
+        if failure.first.is_none() {
+            Ok(LinuxStorageOwnerTerminal {
+                service_probe: failure.service_probe.clone(),
+                observation: failure.closed_observation.take().expect("all actual owner terminals"),
+                _namespace: failure.namespace_closed.take().expect("actual namespace terminal"),
+            })
+        } else { Err(failure) }
+    }
+    fn pending_terminal(self, budget: sync_extend_platform_fs::LinuxStorageCloseBudget) -> LinuxStorageOwnerFinishFailure {
+        let budget=self.tighten_original_close_budget(budget);
+        LinuxStorageOwnerFinishFailure {
+            service_probe:self.service_probe.clone(),
             first: None,
             later: Vec::new(),
             budget,
@@ -2449,34 +2732,20 @@ impl LinuxStorageOwner {
             closed_observation: None,
             namespace_closed: None,
             all_original_resources_closed: false,
-        };
-        failure.advance();
-        if failure.first.is_none() && failure.budget.remaining().is_zero() {
-            failure.note(ReconcileError::ResourceLimit("Storage owner original deadline exhausted before terminal return"));
-        }
-        if failure.first.is_none() {
-            Ok(LinuxStorageOwnerTerminal {
-                observation: failure
-                    .closed_observation
-                    .take()
-                    .expect("all actual owner terminals"),
-                _namespace: failure
-                    .namespace_closed
-                    .take()
-                    .expect("actual namespace terminal"),
-            })
-        } else {
-            Err(failure)
         }
     }
 }
 
 /// Unforgeable same-owner terminal. Serialized telemetry cannot construct it.
 pub struct LinuxStorageOwnerTerminal {
+    service_probe: Option<sync_extend_platform_fs::LinuxStorageServiceProbe>,
     observation: LinuxStorageOwnerClosed,
     _namespace: sync_extend_platform_fs::LinuxNamespaceReleased,
 }
 impl LinuxStorageOwnerTerminal {
+    pub(crate) fn matches_service(&self, probe:&sync_extend_platform_fs::LinuxStorageServiceProbe)->bool {
+        self.service_probe.as_ref().is_some_and(|actual|actual.same_graph(probe))
+    }
     pub fn observation(&self) -> &LinuxStorageOwnerClosed {
         &self.observation
     }
@@ -2498,6 +2767,7 @@ struct FinishingStorageOwner {
 }
 
 pub struct LinuxStorageOwnerFinishFailure {
+    service_probe: Option<sync_extend_platform_fs::LinuxStorageServiceProbe>,
     first: Option<ReconcileError>,
     later: Vec<ReconcileError>,
     budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
@@ -2536,6 +2806,11 @@ impl LinuxStorageOwnerFinishFailure {
         }
     }
     fn advance(&mut self) {
+        if let Some(probe)=&self.service_probe {
+            let result=probe.tighten_root(self.budget).and_then(|()|
+                probe.check(sync_extend_platform_fs::LinuxStorageServicePhase::Owner));
+            if let Err(error)=result { self.note(error.into()); return; }
+        }
         if self.all_original_resources_closed {
             return;
         }
@@ -2884,6 +3159,12 @@ impl LinuxStorageOwnerFinishFailure {
     }
     pub fn native_failures(&self) -> &[sync_extend_platform_fs::UnixOriginalResourceCloseFailure] {
         &self.native_failures
+    }
+    pub(crate) fn take_service_terminal(&mut self, probe:&sync_extend_platform_fs::LinuxStorageServiceProbe)
+        -> Option<LinuxStorageOwnerTerminal> {
+        if !self.all_original_resources_closed || !self.service_probe.as_ref().is_some_and(|actual|actual.same_graph(probe)) { return None; }
+        Some(LinuxStorageOwnerTerminal { service_probe:self.service_probe.clone(),
+            observation:self.closed_observation.take()?, _namespace:self.namespace_closed.take()? })
     }
     pub fn actual_all_original_resources_closed(&self) -> bool {
         self.all_original_resources_closed

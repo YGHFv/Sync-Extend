@@ -84,6 +84,9 @@ impl Journal {
         original:Option<LinuxStorageCasCoordinationLoan>)->std::result::Result<Self,LinuxStorageJournalOpenFailure>{
         let mut stage=LinuxStorageJournalOpenFailure::new();stage.coordination=original;
         let result=(||->Result<Self>{
+            if budget.is_service_registered() {
+                return Err(JournalError::Invariant("registered metadata requires sealed service SQLite opener"));
+            }
             crate::storage_policy::validate(maximum)?;budget.verify()?;
             if let Some(original)=&stage.coordination{
                 if !budget.is_storage_only(){return Err(JournalError::Invariant("storage-only original coordination required"))}

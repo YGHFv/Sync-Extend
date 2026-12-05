@@ -291,7 +291,7 @@ impl State {
     }
 
     pub(super) fn persist_owner_record(&self) -> io::Result<()> {
-        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
+        self.check_budget()?;
         let _guard = self
             .owner_record_lock
             .lock()
@@ -300,7 +300,7 @@ impl State {
     }
 
     fn persist_owner_record_locked(&self) -> io::Result<()> {
-        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
+        self.check_budget()?;
         let record = Record {
             generation: self.persistent_generation,
             backing_image: self.backing_image,
@@ -315,14 +315,17 @@ impl State {
             storage_sealed: self.storage_sealed,
             cas_receive_state: self.storage_cas_receive.load(Ordering::Acquire),
         };
-        crate::linux_write_lease::write_storage_original(
+        crate::linux_write_lease::write_storage_original_for_service(
             &self.files[4].file,
             &record.encode()?,
             0,
             self.invocation_budget,
+            self.service_probe.as_ref(),
         )?;
-        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
-        self.files[4].file.sync_all()
+        self.check_budget()?;
+        let result = self.files[4].file.sync_all();
+        let post = self.check_budget();
+        result.and(post)
     }
 
     pub(super) fn transition_storage_cas_receive(
@@ -330,6 +333,9 @@ impl State {
         expected: Option<u8>,
         next: u8,
     ) -> io::Result<()> {
+        if next != CAS_RECEIVE_FAILED {
+            if let Some(probe) = &self.service_probe { probe.check(crate::LinuxStorageServicePhase::Work)?; }
+        }
         // Recheck every original lease, namespace and named slot before the
         // record mutex. It serializes this state with all ordinary VFS syncs.
         self.verify()?;
@@ -347,7 +353,7 @@ impl State {
         if current == next {
             return Ok(());
         }
-        crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
+        self.check_budget()?;
         self.storage_cas_receive.store(next, Ordering::Release);
         if let Err(error) = self.persist_owner_record_locked() {
             // Never permit another live clean transition after a failed

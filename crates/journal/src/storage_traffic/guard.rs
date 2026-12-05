@@ -242,11 +242,9 @@ pub(super) fn open_native(
     })
 }
 
-pub(super) fn configure_limits(
-    connection: &mut LedgerConnection,
-    config: &StorageNodeConfig,
-    read_only: bool,
-) -> Result<QueryBudget> {
+pub(super) fn configure_limits_fields<C:crate::sqlite_mutation::SqliteMutation>(
+    connection:&mut C,config:&StorageNodeConfig,read_only:bool,
+)->Result<QueryBudget>{
     for (category, limit) in [
         (Limit::SQLITE_LIMIT_LENGTH, MAX_VALUE_BYTES),
         (Limit::SQLITE_LIMIT_SQL_LENGTH, MAX_SQL_BYTES),
@@ -351,15 +349,7 @@ impl StorageTrafficLedger {
     }
 
     pub(super) fn require_work_remaining(&self) -> Result<()> {
-        let budget = self.query_budget.lock().map_err(|_| {
-            JournalError::Invariant("storage traffic query progress budget poisoned")
-        })?;
-        if budget.0.elapsed() >= QUERY_TIME || budget.1 < 1000 {
-            return Err(JournalError::Invariant(
-                "storage traffic bounded audit work exhausted",
-            ));
-        }
-        Ok(())
+        require_query_remaining(&self.query_budget)
     }
 
     pub(super) fn begin_query(
@@ -368,9 +358,7 @@ impl StorageTrafficLedger {
         device: &DeviceId,
     ) -> Result<usize> {
         config.validate()?;
-        *self.query_budget.lock().map_err(|_| {
-            JournalError::Invariant("storage traffic query progress budget poisoned")
-        })? = (Instant::now(), instruction_limit(config)?);
+        reset_query(&self.query_budget,config)?;
         self.verify_native()?;
         validate_read_policy(&self.connection, config, device, &|| {
             self.require_work_remaining()
@@ -380,6 +368,23 @@ impl StorageTrafficLedger {
     pub(super) fn bounded_row_counts(&self, config: &StorageNodeConfig) -> Result<usize> {
         bounded_row_counts(&self.connection, config, &|| self.require_work_remaining())
     }
+}
+pub(super) fn require_query_remaining(query:&QueryBudget)->Result<()> {
+        let budget = query.lock().map_err(|_| {
+            JournalError::Invariant("storage traffic query progress budget poisoned")
+        })?;
+        if budget.0.elapsed() >= QUERY_TIME || budget.1 < 1000 {
+            return Err(JournalError::Invariant(
+                "storage traffic bounded audit work exhausted",
+            ));
+        }
+        Ok(())
+}
+pub(super) fn reset_query(query:&QueryBudget,config:&StorageNodeConfig)->Result<()> {
+        *query.lock().map_err(|_| {
+            JournalError::Invariant("storage traffic query progress budget poisoned")
+        })? = (Instant::now(), instruction_limit(config)?);
+        Ok(())
 }
 
 pub(super) fn validate_read_policy(

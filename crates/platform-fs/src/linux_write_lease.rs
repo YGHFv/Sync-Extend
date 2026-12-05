@@ -102,6 +102,23 @@ pub(crate) fn write_storage_original(
         None => crate::unix_descriptor_io::write_all(file, input, offset),
     }
 }
+/// Additional phase cutoff remains an operation Instant, never a ParentBudget.
+pub(crate) fn write_storage_original_for_service(file: &File, input: &[u8], offset: u64,
+    parent: Option<LinuxStorageCloseBudget>, service: Option<&crate::LinuxStorageServiceProbe>) -> io::Result<()> {
+    let Some(probe) = service else { return write_storage_original(file, input, offset, parent); };
+    check_optional_storage_budget(parent)?;
+    let stamp = probe.begin(probe.phase()?)?;
+    let result = (|| {
+        let mut deadline = probe.deadline()?;
+        if let Some(parent) = parent {
+            deadline = deadline.min(parent.deadline().checked_sub(parent.terminal_reserve())
+                .ok_or_else(|| io::Error::new(io::ErrorKind::TimedOut, "original storage write reserve"))?);
+        }
+        crate::unix_descriptor_io::write_all_until(file, input, offset, deadline)
+    })();
+    let post = stamp.finish();
+    result.and(post)
+}
 
 pub(crate) fn storage_child_errors(
     errors: Vec<io::Error>,
@@ -125,6 +142,8 @@ pub(crate) fn storage_child_errors(
 
 pub(crate) struct OriginalWriteLease {
     invocation_budget: Option<LinuxStorageCloseBudget>,
+    service_probe: Option<crate::LinuxStorageServiceProbe>,
+    service_close: Arc<Mutex<Option<crate::linux_storage_service_envelope::ServiceNativeClosePurpose>>>,
     file: Option<File>,
     broken: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
@@ -137,6 +156,7 @@ pub(crate) struct OriginalWriteLease {
 
 impl OriginalWriteLease {
     pub(crate) fn complete_daemon_startup(&mut self) {
+        if self.service_probe.is_some() { return; }
         self.invocation_budget = None;
     }
 
@@ -165,9 +185,42 @@ impl OriginalWriteLease {
         original: &File,
         budget: LinuxStorageCloseBudget,
     ) -> Result<Self, OriginalWriteLeaseAcquireFailure> {
+        Self::acquire_retaining_for_service(original, budget, None)
+    }
+    pub(crate) fn acquire_until_for_service(original: &File, budget: LinuxStorageCloseBudget,
+        service: Option<crate::LinuxStorageServiceProbe>) -> io::Result<Self> {
+        Self::acquire_retaining_for_service(original, budget, service)
+            .map_err(OriginalWriteLeaseAcquireFailure::retain_and_report)
+    }
+    pub(crate) fn acquire_retaining_for_service(original: &File, budget: LinuxStorageCloseBudget,
+        service: Option<crate::LinuxStorageServiceProbe>) -> Result<Self, OriginalWriteLeaseAcquireFailure> {
+        let stamp = service.as_ref().map(|probe| probe.begin(crate::LinuxStorageServicePhase::Work))
+            .transpose().map_err(|error| OriginalWriteLeaseAcquireFailure::new(
+                OriginalWriteLeaseAcquireStage::KernelPolicy, error, None, budget))?;
+        let result = Self::acquire_original_impl(original, budget, service);
+        let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
+        match (result, post) {
+            (Ok(lease), Ok(())) => Ok(lease),
+            (Ok(lease), Err(error)) => Err(OriginalWriteLeaseAcquireFailure::new(
+                OriginalWriteLeaseAcquireStage::Verify, error, Some(lease), budget)),
+            (Err(mut failure), post) => {
+                if let Err(error) = post { failure.terminal.note(error); }
+                Err(failure)
+            }
+        }
+    }
+    fn acquire_original_impl(original: &File, budget: LinuxStorageCloseBudget,
+        service_probe: Option<crate::LinuxStorageServiceProbe>) -> Result<Self, OriginalWriteLeaseAcquireFailure> {
         use OriginalWriteLeaseAcquireStage as Stage;
         let before =
             |stage, error| OriginalWriteLeaseAcquireFailure::new(stage, error, None, budget);
+        let check_service = |stage| {
+            if let Some(probe) = &service_probe {
+                probe.check(crate::LinuxStorageServicePhase::Work).map_err(|error| before(stage, error))?;
+            }
+            Ok::<(), OriginalWriteLeaseAcquireFailure>(())
+        };
+        check_service(Stage::KernelPolicy)?;
         if budget.remaining().is_zero() {
             return Err(before(
                 Stage::KernelPolicy,
@@ -193,11 +246,14 @@ impl OriginalWriteLease {
                 io::Error::other("kernel lease break timeout is below the native deadline"),
             ));
         }
+        check_service(Stage::CloneOriginal)?;
         let file = original
             .try_clone()
             .map_err(|error| before(Stage::CloneOriginal, error))?;
         let mut lease = Self {
-            invocation_budget: None,
+            invocation_budget: service_probe.as_ref().map(|_| budget),
+            service_probe,
+            service_close: Arc::new(Mutex::new(None)),
             file: Some(file),
             broken: Arc::new(AtomicBool::new(false)),
             stop: Arc::new(AtomicBool::new(false)),
@@ -205,6 +261,9 @@ impl OriginalWriteLease {
             watcher_file: Arc::new(Mutex::new(None)),
             setup_confirmed: false,
         };
+        if let Err(error) = lease.remaining_original_budget(budget) {
+            return Err(OriginalWriteLeaseAcquireFailure::new(Stage::CloneWatcher, error, Some(lease), budget));
+        }
         let watched = match lease.file.as_ref().expect("retained original").try_clone() {
             Ok(file) => file,
             Err(error) => {
@@ -220,13 +279,10 @@ impl OriginalWriteLease {
             .watcher_file
             .lock()
             .unwrap_or_else(|poison| poison.into_inner()) = Some(watched);
-        if budget.remaining().is_zero() {
+        if let Err(error) = lease.remaining_original_budget(budget) {
             return Err(OriginalWriteLeaseAcquireFailure::new(
                 Stage::SpawnWatcher,
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "original lease watcher spawn parent budget",
-                ),
+                error,
                 Some(lease),
                 budget,
             ));
@@ -234,6 +290,8 @@ impl OriginalWriteLease {
         let watcher_broken = Arc::clone(&lease.broken);
         let watcher_stop = Arc::clone(&lease.stop);
         let watcher_file = Arc::clone(&lease.watcher_file);
+        let watcher_service = lease.service_probe.clone();
+        let watcher_close = Arc::clone(&lease.service_close);
         let (ready, startup) = mpsc::sync_channel(1);
         let watcher = std::thread::Builder::new()
             .name("sync-original-write-lease".into())
@@ -253,7 +311,10 @@ impl OriginalWriteLease {
                 let mask = unsafe {
                     libc::pthread_sigmask(libc::SIG_BLOCK, signals.as_ptr(), std::ptr::null_mut())
                 };
-                let setup = if watcher_stop.load(Ordering::Acquire) {
+                let setup_stamp = watcher_service.as_ref()
+                    .map(|probe| probe.begin(crate::LinuxStorageServicePhase::Work)).transpose();
+                let setup = setup_stamp.and_then(|stamp| {
+                let result = if watcher_stop.load(Ordering::Acquire) {
                     Err(io::Error::new(
                         io::ErrorKind::Interrupted,
                         "original lease startup cancelled",
@@ -270,11 +331,13 @@ impl OriginalWriteLease {
                                 kind: F_OWNER_TID,
                                 pid,
                             };
+                            if let Some(probe) = &watcher_service { probe.check(crate::LinuxStorageServicePhase::Work)?; }
                             // SAFETY: live original fd and correctly laid out f_owner_ex.
                             if unsafe { libc::fcntl(watched.as_raw_fd(), F_SETOWN_EX, &owner) } < 0
                             {
                                 return Err(io::Error::last_os_error());
                             }
+                            if let Some(probe) = &watcher_service { probe.check(crate::LinuxStorageServicePhase::Work)?; }
                             // SAFETY: write lease is acquired on this exact original description.
                             if unsafe {
                                 libc::fcntl(watched.as_raw_fd(), F_SETLEASE, libc::F_WRLCK)
@@ -285,6 +348,9 @@ impl OriginalWriteLease {
                             Ok(())
                         })
                 };
+                let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
+                result.and(post)
+                });
                 let active = setup.is_ok();
                 if ready.send(setup).is_ok() && active {
                     // SAFETY: the signal set was completely initialized above.
@@ -316,7 +382,25 @@ impl OriginalWriteLease {
                 }
                 // The parent joins this task before unlocking the shared open
                 // description, including a startup timeout racing F_SETLEASE.
-                close_original(watched)
+                let close_stamp = (|| {
+                    let purpose = watcher_close.try_lock()
+                        .map_err(|_| io::Error::other("original lease close purpose unavailable"))?.clone();
+                    if let Some(purpose) = purpose { return purpose.begin().map(Some); }
+                    watcher_service.as_ref().map(|probe| probe.begin(crate::LinuxStorageServicePhase::Work)).transpose()
+                })();
+                match close_stamp {
+                    Ok(stamp) => {
+                        let result = close_original(watched);
+                        let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
+                        result.and(post)
+                    }
+                    Err(error) => {
+                        // No close admission: retain the actual original. The
+                        // join returns a real failure, never an actual-close count.
+                        let _ = Box::leak(Box::new((watched, watcher_service)));
+                        Err(error)
+                    }
+                }
             });
         match watcher {
             Ok(watcher) => lease.watcher = Some(watcher),
@@ -329,7 +413,15 @@ impl OriginalWriteLease {
                 ))
             }
         }
-        match startup.recv_timeout(budget.remaining()) {
+        let startup_remaining = match &lease.service_probe {
+            Some(probe) => match probe.deadline() {
+                Ok(deadline) => budget.remaining().min(deadline.saturating_duration_since(Instant::now())),
+                Err(error) => return Err(OriginalWriteLeaseAcquireFailure::new(
+                    Stage::Startup, error, Some(lease), budget)),
+            },
+            None => budget.remaining(),
+        };
+        match startup.recv_timeout(startup_remaining) {
             Ok(Ok(())) => lease.setup_confirmed = true,
             result => {
                 let first = match result {
@@ -371,6 +463,12 @@ impl OriginalWriteLease {
     }
 
     pub(crate) fn verify(&self) -> io::Result<()> {
+        let stamp = self.service_probe.as_ref().map(|probe| probe.begin(probe.phase()?)).transpose()?;
+        let result = self.verify_original();
+        let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
+        result.and(post)
+    }
+    fn verify_original(&self) -> io::Result<()> {
         let file = self.file.as_ref().ok_or_else(|| {
             io::Error::other("original mandatory write lease description has closed")
         })?;
@@ -385,6 +483,25 @@ impl OriginalWriteLease {
             ));
         }
         Ok(())
+    }
+
+    fn remaining_original_budget(&self, budget: LinuxStorageCloseBudget) -> io::Result<Duration> {
+        let mut remaining = budget.remaining();
+        if let Some(probe) = &self.service_probe {
+            let purpose = self.service_close.try_lock()
+                .map_err(|_| io::Error::other("original lease close purpose busy or poisoned"))?.clone();
+            let service_remaining = match purpose {
+                Some(purpose) => purpose.remaining()?,
+                None => {
+                    probe.check(crate::LinuxStorageServicePhase::Work)?;
+                    probe.deadline()?.saturating_duration_since(Instant::now())
+                }
+            };
+            remaining = remaining.min(service_remaining);
+        }
+        if remaining.is_zero() { return Err(io::Error::new(io::ErrorKind::TimedOut,
+            "original lease root or fixed service phase exhausted")); }
+        Ok(remaining)
     }
 
     /// Release only this original lease, join its actual owner task, and close
@@ -530,6 +647,21 @@ impl OriginalWriteLeaseCloseFailure {
         }
     }
     fn advance(&mut self) {
+        let stamp = (|| -> io::Result<_> {
+            let Some(original) = &self.original else { return Ok(None); };
+            let Some(probe) = &original.service_probe else { return Ok(None); };
+            let mut purpose = original.service_close.try_lock()
+                .map_err(|_| io::Error::other("original lease close purpose busy or poisoned"))?;
+            if purpose.is_none() {
+                *purpose = Some(crate::linux_storage_service_envelope::ServiceNativeClosePurpose::capture(probe)?);
+            }
+            purpose.as_ref().expect("captured original lease close purpose").begin().map(Some)
+        })();
+        let stamp = match stamp { Ok(stamp) => stamp, Err(error) => { self.note(error); return; } };
+        self.advance_original();
+        if let Err(error) = stamp.map_or(Ok(()), |stamp| stamp.finish()) { self.note(error); }
+    }
+    fn advance_original(&mut self) {
         if self.uncertain {
             return;
         }
@@ -545,11 +677,8 @@ impl OriginalWriteLeaseCloseFailure {
         };
         macro_rules! retain_on_deadline {
             () => {
-                if self.budget.remaining().is_zero() {
-                    self.note(io::Error::new(
-                        io::ErrorKind::TimedOut,
-                        "original lease close parent budget exhausted; exact graph retained",
-                    ));
+                if let Err(error) = original.remaining_original_budget(self.budget) {
+                    self.note(error);
                     self.original = Some(original);
                     return;
                 }
@@ -563,15 +692,11 @@ impl OriginalWriteLeaseCloseFailure {
             .as_ref()
             .is_some_and(|task| !task.is_finished())
         {
-            if self.budget.remaining().is_zero() {
-                self.note(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "original lease watcher join budget",
-                ));
-                self.original = Some(original);
-                return;
-            }
-            std::thread::sleep(self.budget.remaining().min(Duration::from_millis(20)));
+            let remaining = match original.remaining_original_budget(self.budget) {
+                Ok(remaining) => remaining,
+                Err(error) => { self.note(error); self.original = Some(original); return; }
+            };
+            std::thread::sleep(remaining.min(Duration::from_millis(20)));
         }
         retain_on_deadline!();
         if let Some(watcher) = original.watcher.take() {
@@ -734,6 +859,8 @@ impl Drop for OriginalWriteLease {
         }
         let original = Self {
             invocation_budget: self.invocation_budget,
+            service_probe: self.service_probe.clone(),
+            service_close: Arc::clone(&self.service_close),
             file: self.file.take(),
             broken: Arc::clone(&self.broken),
             stop: Arc::clone(&self.stop),

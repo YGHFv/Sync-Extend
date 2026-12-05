@@ -16,9 +16,12 @@ use sync_extend_platform_fs::{
 
 /// A same-node loan close, never a replacement installation or generation.
 pub struct ClosedLinuxStorageNodeLoan {
-    _private: (),
+    service_probe: Option<sync_extend_platform_fs::LinuxStorageServiceProbe>,
 }
 impl ClosedLinuxStorageNodeLoan {
+    pub(crate) fn matches_service(&self,probe:&sync_extend_platform_fs::LinuxStorageServiceProbe)->bool {
+        self.service_probe.as_ref().is_some_and(|actual|actual.same_graph(probe))
+    }
     pub fn actual_children_and_control_descriptors_closed(&self) -> bool {
         true
     }
@@ -36,6 +39,7 @@ struct Originals {
 }
 
 pub struct LinuxStorageNodeCloseFailure {
+    service_probe: Option<sync_extend_platform_fs::LinuxStorageServiceProbe>,
     first: Option<ReconcileError>,
     later: Vec<ReconcileError>,
     original: Option<Originals>,
@@ -111,6 +115,11 @@ impl LinuxStorageNodeCloseFailure {
     }
     fn advance(&mut self) {
         if self.original.is_none(){return;}
+        if let Some(probe)=&self.service_probe {
+            let result=probe.tighten_root(self.budget).and_then(|()|
+                probe.check(sync_extend_platform_fs::LinuxStorageServicePhase::Node));
+            if let Err(error)=result { self.note(error.into()); return; }
+        }
         if std::thread::current().id()!=self.acquiring_thread {
             self.note(ReconcileError::Invariant("same acquiring thread required for Storage node terminal"));return;
         }
@@ -272,6 +281,14 @@ impl LinuxStorageNodeCloseFailure {
         // Every node child and control original is actually closed and its
         // prefix registered. The first error still prevents a successful token.
     }
+    pub(crate) fn service_closed_loan(&self,probe:&sync_extend_platform_fs::LinuxStorageServiceProbe)
+        -> Option<ClosedLinuxStorageNodeLoan> {
+        if self.original.is_some() || !self.native_failures.is_empty()
+            || (!self.acquisition && !self.controls_recorded)
+            || (self.had_identity && !self.controls_recorded)
+            || !self.service_probe.as_ref().is_some_and(|actual|actual.same_graph(probe)) { return None; }
+        Some(ClosedLinuxStorageNodeLoan { service_probe:self.service_probe.clone() })
+    }
     pub fn first_error(&self) -> &ReconcileError {
         self.first.as_ref().expect("storage node close first error")
     }
@@ -330,6 +347,10 @@ impl Drop for LinuxStorageNodeCloseFailure {
 }
 
 impl StorageNode {
+    pub(crate) fn matches_service_invocation(&self,probe:&sync_extend_platform_fs::LinuxStorageServiceProbe)->bool {
+        self.linux_storage_owner.as_ref().and_then(|owner|owner.service_probe())
+            .is_some_and(|actual|actual.same_graph(probe))
+    }
     pub fn close_linux_storage_owner_loan_retaining(
         self,
     ) -> std::result::Result<ClosedLinuxStorageNodeLoan, LinuxStorageNodeCloseFailure> {
@@ -344,7 +365,10 @@ impl StorageNode {
         parent: sync_extend_platform_fs::LinuxStorageCloseBudget,
     ) -> std::result::Result<ClosedLinuxStorageNodeLoan, LinuxStorageNodeCloseFailure> {
         let budget=self.linux_storage_owner.as_ref().map_or(parent, |owner|owner.node_close_budget().tighten(parent));
-        let first = if budget.remaining().is_zero() {
+        let service_probe=self.linux_storage_owner.as_ref().and_then(|owner|owner.service_probe());
+        let phase_error=self.linux_storage_owner.as_ref().and_then(|owner|
+            owner.check_service_phase(sync_extend_platform_fs::LinuxStorageServicePhase::Node).err());
+        let first = if phase_error.is_some() { phase_error } else if budget.remaining().is_zero() {
             Some(ReconcileError::Invariant("original Storage node close budget exhausted before inventory"))
         } else if self.linux_storage_owner.is_none() {
             Some(ReconcileError::Invariant(
@@ -371,6 +395,7 @@ impl StorageNode {
             ..
         } = self;
         let mut terminal = LinuxStorageNodeCloseFailure {
+            service_probe,
             first,
             later: Vec::new(),
             original: Some(Originals {
@@ -397,7 +422,7 @@ impl StorageNode {
         };
         terminal.advance();
         if terminal.first.is_none() && terminal.original.is_none() && terminal.controls_recorded {
-            return Ok(ClosedLinuxStorageNodeLoan { _private: () });
+            return Ok(ClosedLinuxStorageNodeLoan { service_probe:terminal.service_probe.clone() });
         }
         if terminal.first.is_none() {
             terminal.note(ReconcileError::Invariant(

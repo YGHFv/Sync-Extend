@@ -112,15 +112,10 @@ pub(super) fn consumed(gate: &ReferenceGate) -> Result<()> {
 }
 
 impl StorageTrafficLedger {
-    /// Commits before returning any reference-conditioned observation. Equal values
-    /// are idempotent. Caller time is never independent real-time evidence.
-    pub fn record_coverage_reference(
-        &mut self,
-        config: &StorageNodeConfig,
-        device: &DeviceId,
-        requested: u64,
-        deadline: std::time::Instant,
-    ) -> StorageCoverageReferenceRecord {
+    /// Commits before returning any reference-conditioned observation. Equal
+    /// values are idempotent. Caller time is not independent time evidence.
+    pub fn record_coverage_reference(&mut self,config:&StorageNodeConfig,device:&DeviceId,
+        requested:u64,deadline:std::time::Instant)->StorageCoverageReferenceRecord {
         let mut output = StorageCoverageReferenceRecord {
             requested_reference_ms: requested,
             prior_reference_ms: None,
@@ -130,91 +125,8 @@ impl StorageTrafficLedger {
             status: "reference_record_failure",
             error: None,
         };
-        let result = (|| -> Result<()> {
-            if requested == 0 || requested > i64::MAX as u64 {
-                return Err(JournalError::Invariant("storage reference range"));
-            }
-            self.audit(config, device)?;
-            if std::time::Instant::now() >= deadline {
-                output.status = "deadline_expired";
-                return Err(JournalError::Invariant(
-                    "storage reference deadline before transaction",
-                ));
-            }
-            let tx = rusqlite::Transaction::new_unchecked(
-                &self.connection,
-                TransactionBehavior::Immediate,
-            )?;
-            let old = read(&tx, config.space_id.as_str(), device.as_str())?;
-            output.prior_reference_ms = old;
-            if old.is_some_and(|value| requested < value) {
-                output.status = "reference_rollback";
-                return Err(JournalError::Invariant(
-                    "caller reference is below durable high-water mark",
-                ));
-            }
-            if old == Some(requested) {
-                tx.rollback()?;
-                output.admitted = true;
-                output.status = "reference_equal_idempotent";
-                return Ok(());
-            }
-            if old.is_none() {
-                tx.execute_batch(journal_sql!("storage-coverage-reference.sql"))?;
-            }
-            arm(
-                &self.reference_gate,
-                config.space_id.as_str(),
-                device.as_str(),
-                requested,
-            )?;
-            let changed = if old.is_none() {
-                tx.execute(
-                    "INSERT INTO coverage_reference VALUES(1,?1,?2,?3)",
-                    params![
-                        config.space_id.as_str(),
-                        device.as_str(),
-                        crate::sql_integer(requested)?
-                    ],
-                )?
-            } else {
-                tx.execute("UPDATE coverage_reference SET reference_ms=?1 WHERE singleton=1 AND reference_ms=?2",
-                    params![crate::sql_integer(requested)?,crate::sql_integer(old.expect("existing reference"))?])?
-            };
-            if changed != 1 {
-                return Err(JournalError::Invariant(
-                    "storage reference exact mutation count",
-                ));
-            }
-            consumed(&self.reference_gate)?;
-            self.verify_native()?;
-            if std::time::Instant::now() >= deadline {
-                output.status = "deadline_expired";
-                return Err(JournalError::Invariant(
-                    "storage reference deadline before commit",
-                ));
-            }
-            output.may_have_committed = true;
-            tx.commit()?;
-            output.committed = true;
-            output.may_have_committed = false;
-            self.verify_native()?;
-            if read(&self.connection, config.space_id.as_str(), device.as_str())? != Some(requested)
-            {
-                return Err(JournalError::Invariant(
-                    "storage reference post-commit changed",
-                ));
-            }
-            output.admitted = true;
-            output.status = "reference_committed";
-            Ok(())
-        })();
-        if let Ok(mut gate) = self.reference_gate.lock() {
-            *gate = None;
-        }
-        if let Err(error) = result {
-            output.error = Some(error.to_string());
-        }
+        let _=operations::TrafficOperations::with_ordinary(self,|operations|
+            operations.record_reference(config,device,requested,deadline,&mut output));
         output
     }
 }

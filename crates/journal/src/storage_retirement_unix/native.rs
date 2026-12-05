@@ -19,6 +19,8 @@ mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::UnixStorageRetirementNativeTerminal;
+#[cfg(target_os = "linux")]
+pub(crate) use linux::inventory_context;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -732,16 +734,22 @@ pub(crate) fn metadata_budget(connection: &Connection) -> Result<TreeStorageChar
     })
 }
 
+// Exactly the original complete audited snapshot body, shared by the sealed
+// temporary service inspector and the ordinary Journal API. No history filter.
+pub(crate) fn audited_native_states(connection: &Connection)
+    -> Result<Vec<UnixStorageRetirementNativeState>> {
+    if connection.is_autocommit() {
+        let tx = Transaction::new_unchecked(connection, TransactionBehavior::Deferred)?;
+        let result = audit(&tx)?;
+        tx.commit()?;
+        return Ok(result);
+    }
+    audit(connection)
+}
 impl Journal {
     pub fn unix_storage_retirement_native_states(
         &self,
     ) -> Result<Vec<UnixStorageRetirementNativeState>> {
-        if self.connection.is_autocommit() {
-            let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)?;
-            let result = audit(&tx)?;
-            tx.commit()?;
-            return Ok(result);
-        }
-        audit(&self.connection)
+        audited_native_states(&self.connection)
     }
 }
