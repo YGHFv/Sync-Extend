@@ -278,7 +278,7 @@ fn same_slot(parent: &File, component: &CString, file: &File) -> io::Result<()> 
         || named.st_ino != metadata.ino()
         || named.st_mode != metadata.mode()
         || named.st_uid != metadata.uid()
-        || named.st_nlink != metadata.nlink()
+        || u64::from(named.st_nlink) != metadata.nlink()
         || u64::try_from(named.st_size).ok() != Some(metadata.len())
         || named.st_mode & libc::S_IFMT == libc::S_IFLNK
     {

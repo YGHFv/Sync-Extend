@@ -375,11 +375,13 @@ mod linux_storage_open;
 #[cfg(target_os = "linux")]
 pub use linux_storage_open::LinuxStorageJournalOpenFailure;
 
+#[cfg(any(windows, target_os = "linux"))]
+type JournalConstructionConnection = journal_connection_owner::JournalConnectionOwner;
+#[cfg(not(any(windows, target_os = "linux")))]
+type JournalConstructionConnection = Connection;
+
 pub struct Journal {
-    #[cfg(any(windows, target_os = "linux"))]
-    connection: journal_connection_owner::JournalConnectionOwner,
-    #[cfg(not(any(windows, target_os = "linux")))]
-    connection: Connection,
+    connection: JournalConstructionConnection,
     webdav_native_read_charges: webdav_native::DavReadChargeCache,
     #[cfg(target_os = "linux")]
     linux_metadata_vfs: Option<sync_extend_platform_fs::LinuxMetadataVfs>,
@@ -3949,16 +3951,16 @@ struct JournalConnectionConstruction {
     // Mutex custody slot. Capture only Send owned configuration/gates; actual
     // SQL/VFS access remains subject to its original acquiring-thread probe.
     #[cfg(target_os = "linux")]
-    assemble: Box<dyn FnOnce(journal_connection_owner::JournalConnectionOwner,
+    assemble: Box<dyn FnOnce(JournalConstructionConnection,
         JournalNativeConstruction) -> Journal + Send>,
     #[cfg(not(target_os = "linux"))]
-    assemble: Box<dyn FnOnce(journal_connection_owner::JournalConnectionOwner,
+    assemble: Box<dyn FnOnce(JournalConstructionConnection,
         JournalNativeConstruction) -> Journal>,
     #[cfg(target_os = "linux")]
     service_original_operation_issuance: original_provenance::Gate,
 }
 impl JournalConnectionConstruction {
-    fn assemble(self,connection:journal_connection_owner::JournalConnectionOwner,
+    fn assemble(self,connection:JournalConstructionConnection,
         native:JournalNativeConstruction)->Journal { (self.assemble)(connection,native) }
 }
 #[cfg(any(windows, target_os = "linux"))]

@@ -84,7 +84,7 @@ impl Observation {
             owner: value.st_uid,
             group: value.st_gid,
             mode: value.st_mode,
-            links: value.st_nlink,
+            links: u64::from(value.st_nlink),
             length: u64::try_from(value.st_size)
                 .map_err(|_| refused("negative readonly Journal file length"))?,
             accessed: (value.st_atime, value.st_atime_nsec),
