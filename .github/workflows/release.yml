@@ -1,0 +1,119 @@
+name: Package Sync Extend
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags:
+      - 'v*.*.*'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  package:
+    if: github.event_name == 'workflow_dispatch' || !github.event.deleted
+    name: Package ${{ matrix.platform }} (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: windows, arch: x86_64, runner: windows-2025, ext: zip }
+          - { platform: ksu, arch: aarch64, runner: windows-2025, ext: zip }
+          - { platform: linux, arch: x86_64, runner: ubuntu-24.04, ext: tar, oci: amd64 }
+          - { platform: linux, arch: aarch64, runner: ubuntu-24.04-arm, ext: tar, oci: arm64 }
+    env:
+      PACKAGE: sync-extend-${{ matrix.platform }}-${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
+        with:
+          persist-credentials: false
+
+      - name: Validate release tag
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+
+      - name: Select repository Rust toolchain
+        run: rustc --version --verbose
+
+      - name: Build Windows or KernelSU package
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $options = @{ Platform = '${{ matrix.platform }}'; OutputDirectory = "$PWD/dist/$env:PACKAGE" }
+          if ($options.Platform -eq 'ksu') {
+            rustup target add aarch64-linux-android
+            if ($LASTEXITCODE) { throw 'Cannot install Android Rust target' }
+            $ndkVersion = '27.2.12479018'
+            $ndk = Join-Path $env:ANDROID_HOME "ndk/$ndkVersion"
+            if (!(Test-Path -LiteralPath $ndk)) {
+              & "$env:ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager.bat" --install "ndk;$ndkVersion"
+              if ($LASTEXITCODE) { throw 'Cannot install Android NDK' }
+            }
+            $options.AndroidNdk = $ndk
+          }
+          ./packaging/build.ps1 @options
+
+      - name: Build native Linux package
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          arch='${{ matrix.arch }}'
+          target="$arch-unknown-linux-gnu"
+          cargo build --release --locked --target "$target" -p sync-extend-daemon --bin syncd
+          sh packaging/linux/package.sh --target "$arch" --syncd "$PWD/target/$target/release/syncd" \
+            --output-dir "$PWD/dist" --source-commit "$(git rev-parse HEAD)" --source-tree "$(git rev-parse 'HEAD^{tree}')"
+          (cd dist && sha256sum --check "$PACKAGE.tar.sha256")
+
+      - name: Verify Windows or KernelSU archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = "dist/$env:PACKAGE.zip"
+          Expand-Archive -LiteralPath $archive -DestinationPath "$env:RUNNER_TEMP/verify"
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  $env:PACKAGE.zip" | Set-Content "$archive.sha256" -Encoding ascii
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: ${{ env.PACKAGE }}
+          path: |
+            dist/${{ env.PACKAGE }}.${{ matrix.ext }}
+            dist/${{ env.PACKAGE }}.${{ matrix.ext }}.sha256
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+      - name: Export Linux OCI image
+        if: runner.os == 'Linux'
+        shell: pwsh
+        env:
+          RUNTIME: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+          ARCH: ${{ matrix.oci }}
+        run: |
+          $binary = "$PWD/target/${{ matrix.arch }}-unknown-linux-gnu/release/syncd"
+          $context = "$env:RUNNER_TEMP/image-context"
+          ./packaging/docker/prepare-context.ps1 -Binary $binary -RuntimeImage $env:RUNTIME -Architecture $env:ARCH -Output $context
+          docker buildx create --name package --driver docker-container --bootstrap
+          if ($LASTEXITCODE) { throw 'Buildx initialization failed' }
+          $archive = "$PWD/dist/sync-extend-$env:ARCH.oci.tar"
+          & "$context/build-context.ps1" -Builder package -OciOutput $archive
+          $digest = (Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$digest  sync-extend-$env:ARCH.oci.tar" | Set-Content "$archive.sha256" -Encoding ascii
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: runner.os == 'Linux'
+        with:
+          name: sync-extend-oci-${{ matrix.oci }}
+          path: dist/*.oci.tar*
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
