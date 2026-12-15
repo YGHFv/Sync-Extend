@@ -212,6 +212,7 @@ unsafe extern "C" fn close(file: *mut ffi::sqlite3_file) -> c_int {
         let native=unsafe{&mut *file.cast::<NativeFile>()};
         if native.context.is_null(){return Err(refused("same ledger xClose context absent"))}
         // This only ends actual xOpen memory, not its retained FD/lease parents.
+        // SAFETY: xOpen transferred the Box to this file and xClose consumes it exactly once.
         unsafe{drop(Box::from_raw(native.context))};
         native.context=ptr::null_mut();native.base.pMethods=ptr::null();
         Ok(ffi::SQLITE_OK)

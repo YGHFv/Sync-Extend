@@ -1468,6 +1468,8 @@ impl Drop for UnixSqliteLedger {
             // Drop cannot manufacture same-SQLite close or VFS unregister.
             // Preserve stable registered addresses/state rather than releasing
             // a real service child's native parents under an unproven close.
+            // SAFETY: sqlite3_vfs consists of integers, raw pointers and nullable callbacks.
+            // The zeroed replacement is only dropped and never registered.
             let table=std::mem::replace(&mut self.registration,Box::new(unsafe{std::mem::zeroed()}));
             let name=std::mem::replace(&mut self.name,CString::new("").expect("empty placeholder"));
             let _=Box::leak(Box::new((table,name,self.state.clone(),self.service_owner.take())));

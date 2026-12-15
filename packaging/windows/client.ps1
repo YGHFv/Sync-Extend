@@ -115,7 +115,9 @@ $layout.ColumnCount = 1
 $layout.RowCount = 4
 $layout.Dock = 'Fill'
 $layout.Padding = [Windows.Forms.Padding]::new(18, 14, 18, 14)
-foreach ($height in @(46, 66, 82)) {
+$lineHeight = $form.Font.Height
+$headingFont = [Drawing.Font]::new('Segoe UI', [single]20, [Drawing.FontStyle]::Bold)
+foreach ($height in @(($headingFont.Height + 8), (2 * $lineHeight + 8), (2 * ($lineHeight + 20) + 6))) {
     [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', $height))
 }
 [void]$layout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent', 100))
@@ -123,7 +125,7 @@ $form.Controls.Add($layout)
 
 $heading = [Windows.Forms.Label]::new()
 $heading.Text = 'SyncExtend  /  本机客户端'
-$heading.Font = [Drawing.Font]::new('Segoe UI', [single]20, [Drawing.FontStyle]::Bold)
+$heading.Font = $headingFont
 $heading.ForeColor = [Drawing.Color]::FromArgb(22, 63, 57)
 $heading.Dock = 'Fill'
 $layout.Controls.Add($heading, 0, 0)
@@ -135,6 +137,7 @@ $layout.Controls.Add($summary, 0, 1)
 
 $actions = [Windows.Forms.FlowLayoutPanel]::new()
 $actions.Dock = 'Fill'
+$actions.AutoScroll = $true
 $layout.Controls.Add($actions, 0, 2)
 function Add-ClientButton {
     param([string]$Text, [scriptblock]$OnClick)
@@ -191,23 +194,36 @@ $lists['Selection preview'].Name = 'RestorePreviewRows'
 
 $restorePage = $lists['Selection preview'].Parent
 $restoreLayout = [Windows.Forms.TableLayoutPanel]::new()
-$restoreLayout.Dock = 'Fill'
+$restorePage.AutoScroll = $true
+$restoreLayout.Dock = 'Top'
 $restoreLayout.ColumnCount = 1
 $restoreLayout.RowCount = 3
-[void]$restoreLayout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 264))
+# Native combo boxes keep their preferred height even in a shorter table row.
+$inputHeight = [Math]::Max(30, $lineHeight + 16)
+$restoreRows = @($inputHeight, $inputHeight, $inputHeight, (2 * $lineHeight + 16),
+    $inputHeight, (2 * $lineHeight + 16), (2 * $lineHeight + 12))
+$panelHeight = ($restoreRows | Measure-Object -Sum).Sum + 22
+$notesHeight = 4 * $lineHeight + 22
+$previewHeight = $panelHeight + $notesHeight + [Math]::Max(120, 5 * $lineHeight)
+$restorePage.Add_ClientSizeChanged({
+    $restoreLayout.Height = [Math]::Max($previewHeight, $restorePage.ClientSize.Height)
+})
+$restoreLayout.Height = $previewHeight
+[void]$restoreLayout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', $panelHeight))
 [void]$restoreLayout.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent', 100))
-[void]$restoreLayout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 126))
+[void]$restoreLayout.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', $notesHeight))
 $restorePanel = [Windows.Forms.TableLayoutPanel]::new()
 $restorePanel.Dock = 'Fill'
 $restorePanel.Padding = [Windows.Forms.Padding]::new(8)
 $restorePanel.ColumnCount = 4
 $restorePanel.RowCount = 7
+$labelWidth = [Windows.Forms.TextRenderer]::MeasureText('继续原事务', $form.Font).Width + 24
 foreach ($style in @(
-        [Windows.Forms.ColumnStyle]::new('Absolute', 90),
+        [Windows.Forms.ColumnStyle]::new('Absolute', $labelWidth),
         [Windows.Forms.ColumnStyle]::new('Percent', 50),
-        [Windows.Forms.ColumnStyle]::new('Absolute', 90),
+        [Windows.Forms.ColumnStyle]::new('Absolute', $labelWidth),
         [Windows.Forms.ColumnStyle]::new('Percent', 50))) { [void]$restorePanel.ColumnStyles.Add($style) }
-foreach ($height in @(30, 30, 30, 48, 34, 34, 42)) {
+foreach ($height in $restoreRows) {
     [void]$restorePanel.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', $height))
 }
 function Add-RestoreLabel([string]$Text, [int]$Column, [int]$Row) {
@@ -280,7 +296,7 @@ $restoreResume.Dock = 'Fill'
 $restoreResume.Enabled = $false
 $restorePanel.Controls.Add($restoreResume, 2, 5)
 $restoreGuide = [Windows.Forms.Label]::new()
-$restoreGuide.Text = if ($Managed) { '恢复产生新历史；失败保持 pending，请继续原事务。' } else { '原生执行需要 Windows 托管本机客户端。' }
+$restoreGuide.Text = if ($Managed) { '恢复会产生新历史。失败后请继续原事务。' } else { '执行恢复需要托管客户端。' }
 $restoreGuide.Dock = 'Fill'
 $restoreGuide.TextAlign = 'MiddleLeft'
 $restorePanel.Controls.Add($restoreGuide, 3, 5)
@@ -298,10 +314,14 @@ $restoreBudgetNote.Dock = 'Fill'
 $restoreBudgetNote.TextAlign = 'MiddleLeft'
 $restorePanel.Controls.Add($restoreBudgetNote, 2, 6)
 $restorePanel.SetColumnSpan($restoreBudgetNote, 2)
-$restoreNotes = [Windows.Forms.Label]::new()
+$restoreNotes = [Windows.Forms.TextBox]::new()
+$restoreNotes.Multiline = $true
+$restoreNotes.ReadOnly = $true
+$restoreNotes.ScrollBars = 'Vertical'
+$restoreNotes.BorderStyle = 'None'
 $restoreNotes.Name = 'RestorePreviewSummary'
 $restoreNotes.Dock = 'Fill'
-$restoreNotes.Padding = [Windows.Forms.Padding]::new(8)
+$restoreNotes.Margin = [Windows.Forms.Padding]::new(8)
 $restoreNotes.Text = '等待当前 owner 的已鉴权历史列表。'
 $restorePage.Controls.Remove($lists['Selection preview'])
 $restoreLayout.Controls.Add($restorePanel, 0, 0)
@@ -2144,7 +2164,7 @@ if ($LayoutProbe) {
         }
         $pendingProbe.pass = [bool]($pendingProbe.selected_restore_page -and
             $pendingProbe.summary_has_phase -and $pendingProbe.restore_rows -eq 5 -and
-            $pendingProbe.resume_enabled -and $pendingProbe.execute_disabled -and
+            ($pendingProbe.resume_enabled -eq [bool]$Managed) -and $pendingProbe.execute_disabled -and
             $pendingProbe.budget_disabled -and $pendingProbe.stop_disabled)
     } finally {
         Set-ClientPendingRestore $null

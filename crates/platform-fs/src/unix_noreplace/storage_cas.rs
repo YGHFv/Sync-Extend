@@ -1995,6 +1995,7 @@ impl LinuxStorageCasFileGuard {
             .root.metadata()?;
         // The verified Storage archive only admits root-owned private payloads.
         // A target that cannot reproduce that ownership fails before changing it.
+        // SAFETY: geteuid takes no arguments and returns the effective user ID.
         let effective_uid = unsafe { libc::geteuid() };
         if *uid != 0 || *uid != effective_uid || *uid != root.uid() || mode & !0o7777 != 0 || mode & 0o7077 != 0 {
             return Err(refuse("archived CAS payload owner/mode unsupported"));
@@ -2009,11 +2010,13 @@ impl LinuxStorageCasFileGuard {
             }
         }
         if current.0 != *uid || current.1 != *gid {
+            // SAFETY: The borrowed file stays open and both IDs are passed by value.
             if unsafe { libc::fchown(file.as_raw_fd(), *uid, *gid) } != 0 {
                 return Err(io::Error::last_os_error());
             }
         }
         if current.2 & 0o7777 != *mode {
+            // SAFETY: The borrowed file stays open and mode contains only checked permission bits.
             if unsafe { libc::fchmod(file.as_raw_fd(), *mode) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -2021,6 +2024,7 @@ impl LinuxStorageCasFileGuard {
         for (name, _) in &current.3 {
             if !names.contains(name) {
                 let name = CString::new(name.as_slice()).map_err(|_| refuse("current CAS xattr name invalid"))?;
+                // SAFETY: The file and NUL-terminated name live through the call.
                 if unsafe { libc::fremovexattr(file.as_raw_fd(), name.as_ptr()) } != 0 {
                     return Err(io::Error::last_os_error());
                 }
@@ -2028,6 +2032,7 @@ impl LinuxStorageCasFileGuard {
         }
         for (name, value) in attributes {
             let name = CString::new(name.as_slice()).map_err(|_| refuse("archived CAS xattr name invalid"))?;
+            // SAFETY: The file, CString and the entire counted byte slice outlive the call.
             if unsafe { libc::fsetxattr(file.as_raw_fd(), name.as_ptr(), value.as_ptr().cast(), value.len(), 0) } != 0 {
                 return Err(io::Error::last_os_error());
             }
@@ -3135,6 +3140,7 @@ impl LinuxStorageCasCoordinationLoan {
             held.files.push(open_file_at(&self.parent,&name(COORDINATION)?,true,false)?);
             let original=&held.files[0];
             if key(original)?!=self.original_key{return Err(refuse("original outside CAS coordination guard opened a substitute"));}
+            // SAFETY: The held file owns this descriptor throughout the nonblocking lock call.
             if unsafe{libc::flock(original.as_raw_fd(),libc::LOCK_SH|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error());}
             held.files.push(self.parent.try_clone()?);Ok(())
         })();

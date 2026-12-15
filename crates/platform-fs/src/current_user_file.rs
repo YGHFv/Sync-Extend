@@ -322,19 +322,23 @@ pub fn capture_current_user_private_acl(file: &File) -> io::Result<(Vec<u8>, Vec
     }
     let _allocation = LocalAllocation(descriptor);
     let user = ProcessUser::new()?;
-    // SAFETY: successful descriptor outputs stay alive until the owned allocation drops.
-    if owner.is_null()
-        || acl.is_null()
-        || unsafe { IsValidSid(owner) } == 0
-        || unsafe { IsValidAcl(acl) } == 0
-        || unsafe { EqualSid(owner, user.sid()) } == 0
-    {
+    // SAFETY: the allocation retains both non-null fields through validation,
+    // and EqualSid receives the validated owner and the live process SID.
+    let valid = unsafe {
+        !owner.is_null()
+            && !acl.is_null()
+            && IsValidSid(owner) != 0
+            && IsValidAcl(acl) != 0
+            && EqualSid(owner, user.sid()) != 0
+    };
+    if !valid {
         return Err(invalid(
             "original ACL owner must be the current process user",
         ));
     }
     // SAFETY: valid SID and ACL have their documented length fields.
     let owner_length = unsafe { GetLengthSid(owner) } as usize;
+    // SAFETY: the validated ACL remains in the owned descriptor allocation.
     let acl_length = unsafe { (*acl).AclSize } as usize;
     if !(8..=65536).contains(&owner_length) || !(8..=65536).contains(&acl_length) {
         return Err(invalid("original ACL snapshot bounds"));
@@ -375,14 +379,22 @@ pub(super) fn capture_configuration_source_security(
     let _allocation = LocalAllocation(descriptor);
     let mut control = 0;
     let mut revision = 0;
-    // SAFETY: GetSecurityInfo owns a self-relative descriptor with live fields.
-    if descriptor.is_null() || owner.is_null() || acl.is_null()
-        || unsafe { IsValidSecurityDescriptor(descriptor) } == 0
-        || unsafe { IsValidSid(owner) } == 0 || unsafe { IsValidAcl(acl) } == 0
-        || require_current_user && unsafe { EqualSid(owner, user.sid()) } == 0
-        || unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
-        || control & SE_SELF_RELATIVE == 0
-    { return Err(invalid("explicit source owner and bounded DACL descriptor required")); }
+    // SAFETY: the allocation retains all descriptor fields and the user token
+    // retains its SID. Short-circuit checks validate pointers before use.
+    let valid = unsafe {
+        !descriptor.is_null()
+            && !owner.is_null()
+            && !acl.is_null()
+            && IsValidSecurityDescriptor(descriptor) != 0
+            && IsValidSid(owner) != 0
+            && IsValidAcl(acl) != 0
+            && (!require_current_user || EqualSid(owner, user.sid()) != 0)
+            && GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) != 0
+            && control & SE_SELF_RELATIVE != 0
+    };
+    if !valid {
+        return Err(invalid("explicit source owner and bounded DACL descriptor required"));
+    }
     // SAFETY: successful valid self-relative descriptor owns its declared bytes.
     let length = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
     if !(20..=131072).contains(&length) {

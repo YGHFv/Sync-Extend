@@ -152,9 +152,27 @@ impl LinuxStorageRetirementCustodyFailure{
     use std::os::unix::ffi::OsStrExt;
     let directory_file=open_path(path)?;let opened=file(open_directory_at(&directory_file,&name(".")?)?);
     let owner=dir_owner(opened)?;let mut output=Vec::new();
-    while output.len()<maximum{budget_check()?;unsafe{*libc::__errno_location()=0};let entry=unsafe{libc::readdir(owner.native.expect("live DIR").as_ptr())};if entry.is_null(){let error=io::Error::last_os_error();if error.raw_os_error()!=Some(0){return Err(error);}budget_check()?;break;}
+    while output.len() < maximum {
         budget_check()?;
-        let bytes=unsafe{std::ffi::CStr::from_ptr((*entry).d_name.as_ptr())}.to_bytes();if bytes==b"."||bytes==b".."{continue;}output.push(std::ffi::OsStr::from_bytes(bytes).to_owned());}
+        // SAFETY: errno belongs to the calling thread. Clear it to distinguish EOF.
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: owner holds the live DIR exclusively for this iteration.
+        let entry = unsafe { libc::readdir(owner.native.expect("live DIR").as_ptr()) };
+        if entry.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() != Some(0) {
+                return Err(error);
+            }
+            budget_check()?;
+            break;
+        }
+        budget_check()?;
+        // SAFETY: d_name is NUL-terminated and copied before the next readdir.
+        let bytes = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+        if bytes != b"." && bytes != b".." {
+            output.push(std::ffi::OsStr::from_bytes(bytes).to_owned());
+        }
+    }
     drop(owner);budget_check()?;Ok(output)
  }
  pub fn auxiliary_call<T,E:From<io::Error>>(&self,budget:crate::LinuxStorageCloseBudget,body:impl FnOnce()->Result<T,E>)->Result<T,E>{
@@ -172,6 +190,7 @@ fn close_witness(original:&Original)->io::Result<(&'static str,std::os::fd::RawF
         ("dir",unsafe{libc::dirfd(d.as_ptr())})},Original::Unknown(_,error)=>return Err(reported(error))};
     // SAFETY: stat is plain C data; fstat initializes it only on success.
     let mut metadata:libc::stat=unsafe{std::mem::zeroed()};
+    // SAFETY: The borrowed descriptor remains live and metadata is writable stat storage.
     if unsafe{libc::fstat(descriptor,&mut metadata)}!=0{return Err(io::Error::last_os_error());}
     Ok((kind,descriptor,metadata.st_dev as u64,metadata.st_ino as u64))
 }

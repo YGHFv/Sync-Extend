@@ -215,6 +215,7 @@ unsafe extern "C" fn close(file: *mut SqliteFile) -> c_int {
     // On entry refusal SQLite may discard NativeFile after xClose returns.
     // Keep its raw Box/context and registration live; do not manufacture a
     // decrement or a closed original from the caller's freed allocation.
+    // SAFETY: The non-null xOpen context remains allocated until xClose takes its Box.
     let retained = unsafe { &*native.context };
     let unit = match retained.registration.service_connection.as_ref()
         .map(|probe| probe.begin_callback()).transpose() {
@@ -829,6 +830,7 @@ unsafe extern "C" fn randomness(vfs: *mut Vfs, size: c_int, output: *mut c_char)
     if vfs.is_null() || output.is_null() || !(1..=4096).contains(&size) {
         return 0;
     }
+    // SAFETY: SQLite supplied the live VFS whose pAppData retains the registration.
     let registration = unsafe { registration(vfs) };
     let result = registration_operation(&registration, || {
         // SAFETY: SQLite allocated this counted randomness output.
@@ -839,6 +841,7 @@ unsafe extern "C" fn randomness(vfs: *mut Vfs, size: c_int, output: *mut c_char)
 }
 unsafe extern "C" fn sleep(vfs: *mut Vfs, micros: c_int) -> c_int {
     if vfs.is_null() { return 0; }
+    // SAFETY: SQLite supplied the live VFS whose pAppData retains the registration.
     let registration = unsafe { registration(vfs) };
     let result = registration_operation(&registration, || {
         let mut wait = Duration::from_micros(micros.clamp(0, 1_000_000) as u64);
@@ -854,6 +857,7 @@ unsafe extern "C" fn current_time_int64(vfs: *mut Vfs, output: *mut i64) -> c_in
     if vfs.is_null() || output.is_null() {
         return ERROR;
     }
+    // SAFETY: SQLite supplied the live VFS whose pAppData retains the registration.
     let registration = unsafe { registration(vfs) };
     let result = registration_operation(&registration, || {
     let value = SystemTime::now().duration_since(UNIX_EPOCH)

@@ -404,6 +404,7 @@ impl CopyOriginal {
         if fd<0{return Err(io::Error::last_os_error());}self.facts.open_succeeded=true;
         // Register BEFORE add's fallible fstat/MNT. The predicted next index is a private same-owner ledger position, not an inode prediction.
         let index=prefix.originals.len();self.stage=Some(index);
+        // SAFETY: openat returned a new nonnegative descriptor, transferred once to File.
         let added=prefix.add(unsafe{File::from_raw_fd(fd)},Kind::CopyCreator,None);
         if let Ok(raw)=ReplacementMetadata::original(&prefix.originals[index].file){
             self.facts.creator_opened_identity=Some((raw.file.key.device,raw.file.key.inode));
@@ -417,6 +418,7 @@ impl CopyOriginal {
         self.cap(deadline)?;let mut fs=std::mem::MaybeUninit::<libc::statvfs>::uninit();
         // SAFETY: actual retained destination FD and writable statvfs buffer.
         if unsafe{libc::fstatvfs(prefix.originals[index].file.as_raw_fd(),fs.as_mut_ptr())}!=0{return Err(io::Error::last_os_error());}
+        // SAFETY: the successful fstatvfs call initialized the entire result.
         let fs=unsafe{fs.assume_init()};let free=(fs.f_bavail as u64).checked_mul(fs.f_frsize as u64).ok_or_else(||refuse("copy free byte overflow"))?;
         if free<free_floor(length)?{return Err(refuse("copy finite free-space floor"));}
         if length>0{

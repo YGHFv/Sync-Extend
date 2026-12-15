@@ -232,6 +232,7 @@ fn close_retirement_file(lease:&mut Option<OriginalWriteLease>,file:&mut Option<
     }}
     if budget.remaining().is_zero(){return Err(LinuxStorageRetirementCustodyFailure::new(refuse("original retirement close deadline after lease"),RetirementOriginals::default()));}
     if let Some(original)=file.as_ref(){
+        // SAFETY: F_GETLEASE reads the lease on the borrowed file and takes no argument.
         let actual=unsafe{libc::fcntl(original.as_raw_fd(),libc::F_GETLEASE)};
         if actual!=libc::F_UNLCK{return Err(LinuxStorageRetirementCustodyFailure::new(if actual<0{io::Error::last_os_error()}else{refuse("original retirement lease still present")},RetirementOriginals::default()));}
     }
@@ -837,6 +838,7 @@ impl LinuxStorageRetirementBoundary {
             super::inventory_limit(reserved,self.layout.limits)?;
             let parent=graph.invocation_budget.ok_or_else(||refuse("owning retirement requires original parent deadline"))?;
             crate::linux_write_lease::check_optional_storage_budget(Some(parent))?;
+            // SAFETY: The directory stays open and component is a live NUL-terminated name.
             let descriptor=unsafe{libc::openat(graph.temporary.as_raw_fd(),component.as_ptr(),libc::O_RDWR|libc::O_CLOEXEC|libc::O_NOFOLLOW|libc::O_CREAT|libc::O_EXCL,0o600)};
             held.files.push(super::super::owned_descriptor(descriptor)?);
             let file=&held.files[0];same_image(file,&graph.owner,false)?;

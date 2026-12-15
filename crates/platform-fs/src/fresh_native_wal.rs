@@ -774,9 +774,9 @@ impl FreshNativeWalIo {
             .context
             .as_mut()
             .expect("original context just prepared");
-        // SAFETY: this owner retains the actual table/name/policy. The existing
-        // registration is private and the default VFS is unchanged.
         context.published = true;
+        // SAFETY: the owner retains the table, name and policy throughout registration
+        // and until SQLite releases the private VFS.
         let registered = unsafe { ffi::sqlite3_vfs_register(&mut *context.registration, 0) };
         if registered != ffi::SQLITE_OK {
             return Err(owner.reject_open(io::Error::other(format!(

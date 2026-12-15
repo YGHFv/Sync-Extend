@@ -511,9 +511,10 @@ impl State {
             slot.lease.verify()?;
             let metadata = slot.file.metadata()?;
             // SAFETY: fixed uid query with no arguments or pointers.
+            let effective_uid = unsafe { libc::geteuid() };
             if !metadata.is_file()
                 || metadata.nlink() != 1
-                || metadata.uid() != unsafe { libc::geteuid() }
+                || metadata.uid() != effective_uid
                 || metadata.mode() & 0o077 != 0
                 || metadata.len() > slot.capacity
                 || (self.storage_sealed.is_some() && metadata.len() != slot.capacity)

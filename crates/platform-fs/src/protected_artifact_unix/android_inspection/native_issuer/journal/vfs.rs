@@ -213,11 +213,11 @@ impl AndroidJournalSqliteWork<'_> {
     }
     /// Compose a caller COMMIT veto with this original absolute work cap.
     /// None removes only the caller veto; it never removes the deadline veto.
-    pub fn commit_hook<F>(&mut self, mut hook: Option<F>)
+    pub fn commit_hook<F>(&mut self, mut hook: Option<F>) -> rusqlite::Result<()>
     where F: FnMut() -> bool + Send + 'static {
         let deadline = self.deadline;
         self.connection.commit_hook(Some(move ||
-            Instant::now() >= deadline || hook.as_mut().is_some_and(|hook| hook())));
+            Instant::now() >= deadline || hook.as_mut().is_some_and(|hook| hook())))
     }
     pub fn transaction(&mut self) -> rusqlite::Result<rusqlite::Transaction<'_>> {
         rusqlite::Transaction::new_unchecked(self.connection, rusqlite::TransactionBehavior::Deferred)

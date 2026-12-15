@@ -74,6 +74,7 @@ pub(super) struct CallbackSlot {
 // All active raw policy access is guarded and admitted only on its whole
 // owner's current thread. The only mutable ABI field is SQLite's own pNext.
 unsafe impl Send for CallbackSlot {}
+// SAFETY: The mutex serializes policy access and the SQLite registry owns pNext updates.
 unsafe impl Sync for CallbackSlot {}
 
 pub(super) struct CallbackRegistration {
@@ -226,6 +227,7 @@ impl CallbackRegistration {
         drop(slots);
         // No slot gate crosses a SQLite call which may invoke this slot.
         // makeDefault=0 preserves the existing default VFS.
+        // SAFETY: The pool keeps the initialized table and its name alive across registration.
         let registered = unsafe { ffi::sqlite3_vfs_register(slot.table.get(), 0) };
         if registered != ffi::SQLITE_OK {
             if let Ok(mut state) = slot.gate.lock() {
@@ -329,6 +331,7 @@ impl CallbackRegistration {
         if self.registered {
             // SQLite's registry operation never invokes a VFS callback. This
             // exact stable table remains alive even for a delayed foreign find.
+            // SAFETY: This is the registered table and the pool retains it beyond unregister.
             let closed = unsafe { ffi::sqlite3_vfs_unregister(self.slot.table.get()) };
             if closed != ffi::SQLITE_OK {
                 return Err(io::Error::other(format!(

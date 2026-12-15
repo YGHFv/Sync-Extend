@@ -33,6 +33,7 @@ impl NativeDuplicate {
         self.context.owner.verify()?;
         let file=self.original.as_ref().ok_or_else(||refused("same traffic duplicate original unavailable"))?;
         let metadata=file.metadata()?;
+        // SAFETY: geteuid has no pointer arguments or preconditions.
         if !metadata.is_file()||metadata.uid()!=unsafe{libc::geteuid()}
             ||metadata.mode()&0o077!=0||metadata.nlink()!=1
             ||identity(file)?!=self.expected||metadata.len()>self.maximum{
