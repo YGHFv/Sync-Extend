@@ -33,6 +33,10 @@ pub use existing_directory::WindowsExistingDirectory;
 #[path = "windows_private_profile.rs"]
 mod private_profile;
 pub use private_profile::WindowsPrivateProfile;
+#[path = "windows_public_configuration_source.rs"]
+#[allow(unsafe_code)]
+mod public_configuration_source;
+pub use public_configuration_source::WindowsPublicConfigurationSource;
 pub use protected_artifact::{
     SealedWindowsProtectedArtifact, WindowsFailedArtifactCreation,
     WindowsProtectedArtifactCreateFailure, WindowsProtectedArtifactCreator,

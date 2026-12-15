@@ -92,6 +92,9 @@ pub struct LinuxNamespaceCapability {
     loop_rdev: u64,
     generation: [u8; 16],
     owner_pid: u32,
+    acquiring_thread: std::thread::ThreadId,
+    acquiring_tid: libc::pid_t,
+    namespace_created: bool,
     pub(crate) publication: std::sync::Mutex<crate::publication_epoch::PublicationCursor>,
     released: AtomicBool,
     close_budget: Option<LinuxStorageCloseBudget>,
@@ -191,12 +194,34 @@ impl LinuxNamespaceCapability {
         self.service_probe.clone()
     }
 
+    /// Attach one distinct original image to this live owner's namespace.
+    /// Only the original acquiring thread may borrow this nonserialized proof.
+    /// This neither enters another namespace nor relaxes ordinary acquisition.
+    pub fn acquire_storage_peer_private_ext4_image_retaining(
+        &self, image_path: &Path, mount_path: &Path, expected_image: UnixFileKey,
+        parent: LinuxStorageCloseBudget,
+    ) -> Result<Self, LinuxNamespaceAcquireFailure> {
+        let budget = self.close_budget.map_or(parent, |original| original.tighten(parent));
+        Self::acquire_private_ext4_image_in_namespace(
+            image_path, mount_path, Some(expected_image), budget, None, Some(self))
+    }
+
     fn acquire_private_ext4_image_impl(
         image_path: &Path,
         mount_path: &Path,
         storage_original: Option<UnixFileKey>,
         budget: LinuxStorageCloseBudget,
         service_probe: Option<crate::LinuxStorageServiceProbe>,
+    ) -> Result<Self, LinuxNamespaceAcquireFailure> {
+        Self::acquire_private_ext4_image_in_namespace(
+            image_path, mount_path, storage_original, budget, service_probe, None)
+    }
+
+    fn acquire_private_ext4_image_in_namespace(
+        image_path: &Path, mount_path: &Path, storage_original: Option<UnixFileKey>,
+        budget: LinuxStorageCloseBudget,
+        service_probe: Option<crate::LinuxStorageServiceProbe>,
+        peer: Option<&Self>,
     ) -> Result<Self, LinuxNamespaceAcquireFailure> {
         let mut prefix = NamespacePrefix::new(mount_path.to_owned(), budget);
         prefix.service_probe = service_probe.clone();
@@ -206,12 +231,36 @@ impl LinuxNamespaceCapability {
             if !image_path.is_absolute() || !mount_path.is_absolute() {
                 return Err(refusal("absolute image and mount roots required"));
             }
+            // SAFETY: native thread ID query takes no user-space pointers.
+            let acquiring_tid = libc::pid_t::try_from(unsafe { libc::syscall(libc::SYS_gettid) })
+                .map_err(|_| refusal("actual original acquiring TID required"))?;
+            if acquiring_tid <= 0 { return Err(refusal("positive original acquiring TID required")); }
             // SAFETY: uid query has no pointers.
-            if unsafe { libc::geteuid() } != 0 || std::fs::read_dir("/proc/self/task")?.count() != 1
+            if unsafe { libc::geteuid() } != 0
             {
-                return Err(refusal(
-                    "dedicated single-thread privileged Linux owner required",
-                ));
+                return Err(refusal("dedicated privileged Linux owner required"));
+            }
+            if let Some(original) = peer {
+                // Lease watchers already exist, but only the first original
+                // acquiring thread and its live capability grant this branch.
+                if original.acquiring_thread != std::thread::current().id()
+                    || original.acquiring_tid != acquiring_tid
+                    || original.owner_pid != std::process::id()
+                    || original.close_budget.is_none()
+                    || original.service_probe.is_some() || service_probe.is_some()
+                    || storage_original.is_none()
+                    || storage_original == Some(original.image_key)
+                    || image_path == original.image_path
+                    || image_path.starts_with(original.mount_path())
+                    || original.mount_path().starts_with(image_path)
+                    || mount_path.starts_with(&original.image_path)
+                    || original.image_path.starts_with(mount_path)
+                    || mount_path.starts_with(original.mount_path())
+                    || original.mount_path().starts_with(mount_path)
+                { return Err(refusal("distinct same-thread live local peer originals required")); }
+                original.verify()?;
+            } else if std::fs::read_dir("/proc/self/task")?.count() != 1 {
+                return Err(refusal("dedicated single-thread privileged Linux owner required"));
             }
             stage = LinuxNamespaceAcquireStage::ImageParent;
             let image_parent_path = image_path
@@ -268,7 +317,16 @@ impl LinuxNamespaceCapability {
             }
             stage = LinuxNamespaceAcquireStage::InitialNamespace;
             prefix.check_budget()?;
-            prefix.initial_namespace = Some(File::open("/proc/self/ns/mnt")?);
+            prefix.initial_namespace = Some(match peer {
+                Some(original) => {
+                    original.verify()?;
+                    // The new descriptor is immediately registered in the
+                    // existing prefix; every failure/close owns this clone.
+                    original.initial_namespace.try_clone()?
+                }
+                None => File::open("/proc/self/ns/mnt")?,
+            });
+            if peer.is_none() {
             stage = LinuxNamespaceAcquireStage::SetDumpable;
             prefix.check_budget()?;
             // SAFETY: nondumpable setting blocks unprivileged proc/root/fd access.
@@ -299,9 +357,13 @@ impl LinuxNamespaceCapability {
             {
                 return Err(io::Error::last_os_error());
             }
+            }
             stage = LinuxNamespaceAcquireStage::NamespaceDescriptor;
             prefix.check_budget()?;
-            prefix.namespace = Some(File::open("/proc/self/ns/mnt")?);
+            prefix.namespace = Some(match peer {
+                Some(original) => { original.verify()?; original.namespace.try_clone()? }
+                None => File::open("/proc/self/ns/mnt")?,
+            });
             let namespace_key =
                 super::super::key(prefix.namespace.as_ref().expect("new namespace"))?;
             if namespace_key
@@ -409,6 +471,7 @@ impl LinuxNamespaceCapability {
             let filesystem = CString::new("ext4").expect("fixed filesystem");
             let options = CString::new("errors=remount-ro").expect("fixed options");
             prefix.check_budget()?;
+            if let Some(original) = peer { original.verify()?; }
             // SAFETY: newly owned loop and original empty slot, fixed mount policy.
             if unsafe {
                 libc::mount(
@@ -456,6 +519,9 @@ impl LinuxNamespaceCapability {
                 loop_rdev,
                 generation,
                 owner_pid: std::process::id(),
+                acquiring_thread: std::thread::current().id(),
+                acquiring_tid,
+                namespace_created: peer.is_none(),
                 publication: std::sync::Mutex::new(
                     crate::publication_epoch::PublicationCursor::initial(generation),
                 ),
@@ -467,6 +533,7 @@ impl LinuxNamespaceCapability {
             stage = LinuxNamespaceAcquireStage::FinalOwnerAudit;
             let verified = capability
                 .verify()
+                .and_then(|_| peer.map_or(Ok(()), Self::verify))
                 .and_then(|_| check_parent_budget(budget));
             if let Err(error) = verified {
                 prefix = NamespacePrefix::from_capability(capability, budget);
@@ -488,6 +555,7 @@ impl LinuxNamespaceCapability {
         let stamp = self.service_probe.as_ref().map(|probe| probe.begin(probe.phase()?)).transpose()?;
         let result = self.verify_original();
         let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
+        if super::super::storage_cas::retirement_auxiliary_active(){return match(result,post){(Err(first),Err(later))=>{super::super::storage_cas::retirement_auxiliary_note_later(later);Err(first)},(Err(e),_)|(_,Err(e))=>Err(e),_=>Ok(())};}
         result.and(post)
     }
     fn verify_original(&self) -> io::Result<()> {
@@ -523,6 +591,7 @@ impl LinuxNamespaceCapability {
         // SAFETY: successful fstatat initialized the full output.
         let status = unsafe { status.assume_init() };
         let current_namespace = File::open("/proc/self/ns/mnt")?;
+        let current_namespace=super::super::storage_cas::retirement_auxiliary_file(current_namespace);
         if super::super::key(&self.image)? != self.image_key
             || status.st_dev != self.image_key.device
             || status.st_ino != self.image_key.inode
@@ -919,8 +988,8 @@ impl NamespacePrefix {
         prefix.loop_device = Some(owner.loop_device);
         prefix.loop_configured = true;
         prefix.mounted = true;
-        prefix.nondumpable_acquired = true;
-        prefix.namespace_changed = true;
+        prefix.nondumpable_acquired = owner.namespace_created;
+        prefix.namespace_changed = owner.namespace_created;
         prefix.closed_descriptors = owner.acquisition_closed_descriptors;
         prefix.owner_identity = Some(NamespaceOwnerIdentity {
             _publication: owner.publication,

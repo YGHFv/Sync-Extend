@@ -20,6 +20,10 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         request: &ContentId,
         limits: &sync_extend_core_model::limits::LocalLimits,
     ) -> std::result::Result<ClosedOriginalUnixPage, UnixGenerationReacquireFailure<'a, 'n>> {
+        if self.original_compact.is_some() || self.original_compact_journal.is_some() || self.original_compact_plan_only.is_some() {
+            return Err(UnixGenerationReacquireFailure{error:ReconcileError::Invariant("compact pending requires dedicated exact protocol recovery"),
+                original:Some(self),original_close:None});
+        }
         let applied_vector = self.manifest.version_vector.clone();
         let page_count = self.journal.as_mut().ok_or(ReconcileError::Invariant("original actual Journal absent"))
             .and_then(|journal| journal.original_retained_envelope(request).map(|envelope| {

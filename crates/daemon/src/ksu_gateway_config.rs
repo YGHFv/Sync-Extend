@@ -51,12 +51,14 @@ fn private_path(value: &Path) -> Result<()> {
 }
 
 pub(super) fn load() -> Result<Inputs> {
+    let mut originals = Vec::with_capacity(4);
+    let loaded = (|| -> Result<_> {
     // These fixed locations are also used by common.sh/service.sh. An arbitrary
     // caller-selected empty control directory cannot establish stopped state.
     let root = Path::new(STATE);
     let _ = UnixPrivateConfig::observe_directory(root)?;
-    let module = UnixPrivateConfig::open(&root.join("config"))?;
-    let module_bytes = module.read()?;
+    originals.push(UnixPrivateConfig::open(&root.join("config"))?);
+    let module_bytes = originals[0].read()?;
     if module_bytes.len() > 4096 {
         return Err("KSU module config exceeds existing bound".into());
     }
@@ -107,8 +109,8 @@ pub(super) fn load() -> Result<Inputs> {
             .ok_or("KSU deployment path missing")?,
     );
     private_path(deployment_path)?;
-    let deployment = UnixPrivateConfig::open(deployment_path)?;
-    let deployment_bytes = deployment.read()?;
+    originals.push(UnixPrivateConfig::open(deployment_path)?);
+    let deployment_bytes = originals[1].read()?;
     let document: sync_extend_core_model::deployment::DeploymentConfig =
         sync_extend_core_model::deployment::decode_deployment_document(&deployment_bytes, 65536)?;
     document.validate()?;
@@ -128,8 +130,8 @@ pub(super) fn load() -> Result<Inputs> {
     if gateway_config == deployment_path || gateway_config == root.join("config") {
         return Err("KSU gateway must have its own existing configuration file".into());
     }
-    let gateway = UnixPrivateConfig::open(&gateway_config)?;
-    let gateway_bytes = gateway.read()?;
+    originals.push(UnixPrivateConfig::open(&gateway_config)?);
+    let gateway_bytes = originals[2].read()?;
     let runtime = super::webdav::parse_original_bytes(&gateway_bytes)?;
     runtime.validate_polling(scan_interval_secs)?;
     if runtime.listener.exports.is_empty() || runtime.listener.accounts.is_empty() {
@@ -138,26 +140,51 @@ pub(super) fn load() -> Result<Inputs> {
     // Credential validity is checked on enable too; disabling never rotates or
     // returns credentials. Reject platform-specific gateway settings as usual.
     private_path(&runtime.credentials)?;
-    let credential_guard = UnixPrivateConfig::open(&runtime.credentials)?;
-    super::webdav_credentials::Credentials::load(&runtime.credentials, &runtime.listener)
+    originals.push(UnixPrivateConfig::open(&runtime.credentials)?);
+    super::webdav_credentials::Credentials::decode_original_bytes(&originals[3].read()?, &runtime.listener)
         .map_err(|_| "existing KSU credential validity could not be verified")?;
-    credential_guard.verify()?;
+    originals[3].verify()?;
     let control = UnixPrivateConfig::observe_directory(&root.join("control"))?;
-    if deployment.read()? != deployment_bytes || module.read()? != module_bytes {
+    if originals[1].read()? != deployment_bytes || originals[0].read()? != module_bytes {
         return Err("KSU deployment changed while loading".into());
     }
-    Ok(Inputs {
-        module,
+    Ok((module_bytes, deployment_bytes, gateway_bytes, gateway_config, runtime.listener.enabled, control))
+    })();
+    let (module_bytes, deployment_bytes, gateway_bytes, gateway_path, enabled, control) = match loaded {
+        Ok(value) => value,
+        Err(error) => {
+            let mut close = sync_extend_platform_fs::UnixOriginalCloseAttempt::new();
+            for original in originals.into_iter().rev() { close.append_result(original.close_retaining()); }
+            if let Err(failure) = close.finish() {
+                return Err(Box::new(InputsLoadFailure { first:error, close:failure.retain_and_report() }));
+            }
+            return Err(error);
+        }
+    };
+    let credential_guard = originals.pop().expect("loaded original credential");
+    let gateway = originals.pop().expect("loaded original gateway");
+    let deployment = originals.pop().expect("loaded original deployment");
+    let module = originals.pop().expect("loaded original module");
+    Ok(Inputs { module,
         module_bytes,
         deployment,
         deployment_bytes,
         gateway,
         gateway_bytes,
         credential_guard,
-        gateway_path: gateway_config,
-        enabled: runtime.listener.enabled,
+        gateway_path,
+        enabled,
         control,
     })
+}
+
+#[derive(Debug)]
+struct InputsLoadFailure { first:Box<dyn std::error::Error>, close:std::io::Error }
+impl std::fmt::Display for InputsLoadFailure {
+    fn fmt(&self, out:&mut std::fmt::Formatter<'_>) -> std::fmt::Result { out.write_str("KSU private input acquisition and close failed") }
+}
+impl std::error::Error for InputsLoadFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> { Some(self.first.as_ref()) }
 }
 
 impl Inputs {
@@ -249,7 +276,7 @@ pub fn apply(request_hex: &str) -> Result<Value> {
 }
 
 impl Inputs {
-    fn verify_unchanged_bindings(&self) -> Result<()> {
+    pub(super) fn verify_unchanged_bindings(&self) -> Result<()> {
         self.credential_guard.verify()?;
         if self.module.read()? != self.module_bytes
             || self.deployment.read()? != self.deployment_bytes

@@ -10,6 +10,11 @@ use sync_extend_platform_fs::{OriginalUnixSqliteSessionBinding, SealedUnixNative
 #[path = "original_prefix.rs"]
 pub(super) mod prefix;
 pub use prefix::{OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, PreparedOriginalUnixPrefixStep, PendingOriginalUnixPrefixJournal};
+#[path = "original_prefix_compact.rs"]
+pub(in crate::unix_original_journal) mod compact_prefix;
+pub use compact_prefix::{OriginalUnixCompactPrefixDescription, PreparedOriginalUnixCompactPrefix,
+    OriginalUnixCompactPrefixStepPrediction, PendingOriginalUnixCompactPrefixJournal,
+    PreparedOriginalUnixCompactPrefixStep};
 #[path = "original_subtree.rs"]
 pub(super) mod subtree;
 pub use subtree::{OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal};

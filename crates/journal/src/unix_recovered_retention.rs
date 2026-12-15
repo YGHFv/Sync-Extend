@@ -490,7 +490,7 @@ pub(crate) fn audit_for_maintenance(connection: &Connection) -> Result<Vec<UnixR
         return Ok(records);
     }
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
-    if !matches!(version,76|77) {
+    if !matches!(version,76|77|78) {
         return Err(invalid());
     }
     let view = crate::JournalReadView { connection, dav_read_charge_cache: None };
@@ -526,7 +526,7 @@ pub(crate) fn audit_for_maintenance(connection: &Connection) -> Result<Vec<UnixR
         // to that mapping's complete before-row witness. The outer maintenance
         // audit validates every such completion, retirement and native key.
         let mut completed_before=BTreeSet::new();
-        if version==77 {
+        if matches!(version,77|78) {
             if let Some(baseline)=baselines.get(&mapping.retention_id){
                 let mut disposals=connection.prepare("SELECT retirement_hash,content_id,record_hash,CASE WHEN length(CAST(record_json AS BLOB))<=4096 THEN record_json ELSE '' END FROM main.unix_original_cas_disposals WHERE stage='complete' ORDER BY retirement_hash,content_id LIMIT 513")?;
                 for (index,value) in disposals.query_map([],|row|Ok((row.get::<_,String>(0)?,row.get::<_,String>(1)?,row.get::<_,String>(2)?,row.get::<_,String>(3)?)))?.enumerate(){

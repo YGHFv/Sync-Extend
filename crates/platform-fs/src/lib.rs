@@ -50,7 +50,7 @@ pub use unix_noreplace::{
     LinuxStorageCasDirectoryGuard, LinuxStorageCasExpectedLayout, LinuxStorageCasFileCloseFailure,
     LinuxStorageCasFileGuard, LinuxStorageCasFileObservation, LinuxStorageCasInventory,
     LinuxStorageCasLimits, LinuxStorageCasObservation, LinuxStorageCasStaged,
-    LinuxStorageOutsideFileClosed, LinuxStorageRetirementBoundary,
+    LinuxStorageRetirementCustodyFailure, LinuxStorageOutsideFileClosed, LinuxStorageRetirementBoundary,
     LinuxStorageRetirementClosedBoundary, LinuxStorageRetirementClosedObservation,
     LinuxStorageRetirementCreatorReceipt, LinuxStorageRetirementInventoryContext,
     LinuxStorageRetirementInventoryPhase, LinuxStorageRetirementInventoryPrefix,
@@ -116,6 +116,23 @@ pub use linux_pipe_output::LinuxPipeOutput;
 mod protected_artifact_unix;
 #[cfg(target_os = "android")]
 pub use protected_artifact_unix::android_inspection::{inspect_android_private_input, AndroidPrivateInput};
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub use protected_artifact_unix::android_inspection::{
+    AndroidReplacementRetention, AndroidReplacementRetentionFailure,
+    AndroidReplacementRetentionTerminal, AndroidReplacementRetentionFacts,
+    close_android_original_tcp_stream,close_android_original_tcp_listener,
+    AndroidRequestTree, AndroidRequestTreeEntry, AndroidReceivedUpload, AndroidNativeResourcePrefix, AndroidNativeResourceAcquireFailure,
+    AndroidNativeResourceCloseFailure,
+    AndroidJournalOriginals, AndroidJournalAcquireFailure, AndroidJournalLayout,
+    AndroidReplacementJournalSqlite, AndroidReplacementJournalTerminal,
+    AndroidJournalSqlite, AndroidJournalSqliteFailure, AndroidJournalSqliteClosed,
+    AndroidJournalSqliteWork, AndroidCasIo, AndroidCasStage, AndroidCasPublication, AndroidCasPublicationFacts,
+    AndroidTargetCreator, AndroidTargetCreatorFacts, AndroidTargetLineage,
+    AndroidFileCopyBinding, AndroidFileCopyObservation, AndroidFileCopyLineage, AndroidFileCopyTransition, AndroidFileCopyContentRead, AndroidFileCopyMembership, AndroidFileCopyFacts, AndroidFileCopyIo, AndroidFileCopyTerminal,
+    AndroidFileDeleteBinding, AndroidFileDeleteObservation, AndroidFileDeleteFacts, AndroidFileDeleteTransition, AndroidFileDeleteContentRead, AndroidFileDeleteMembership, AndroidFileDeleteIo, AndroidFileDeleteTerminal,
+    AndroidDirectoryBinding, AndroidDirectoryObservation, AndroidDirectoryFacts, AndroidDirectoryTransition, AndroidDirectoryIo, AndroidDirectoryTerminal,
+    AndroidReplacementSlotObservation, AndroidReplacementObservationScope, AndroidReplacementSlotObservations,
+};
 #[cfg(target_os = "linux")]
 mod unix_descriptor_io;
 #[cfg(windows)]
@@ -160,7 +177,7 @@ pub use windows::{
 pub use windows::{
     current_process_user_sid, verify_windows_stopped_process,
     WindowsExistingDirectory, WindowsPrivateConfig, WindowsPrivateConfigReplacement, WindowsPrivateConfigReplaceFailure,
-    WindowsPrivateOperationLock, WindowsPrivateProgram, WindowsPrivateProfile,
+    WindowsPrivateOperationLock, WindowsPrivateProgram, WindowsPrivateProfile, WindowsPublicConfigurationSource,
     SealedWindowsProtectedArtifact, WindowsFailedArtifactCreation,
     WindowsProtectedArtifactCreateFailure, WindowsProtectedArtifactCreator,
     WindowsProtectedArtifactParent, WindowsProtectedArtifactSealFailure,
@@ -292,4 +309,13 @@ pub use windows::{execute_fresh_planned_history, execute_fresh_retention_metadat
 #[cfg(target_os = "linux")]
 pub use unix_noreplace::{
     ClosedLinuxNamespaceResources, LinuxNamespaceCloseFailure,
+};
+// Explicit bounded NTFS stream metadata observer; no content or mutation authority.
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod windows_stream_inspection;
+#[cfg(windows)]
+pub use windows_stream_inspection::{
+    inspect_windows_file_streams, WindowsStreamInspection, WindowsStreamInspectionFailure,
+    WindowsStreamInspectionLimits,
 };

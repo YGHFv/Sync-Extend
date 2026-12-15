@@ -55,6 +55,21 @@ impl WindowsExistingDirectory {
         self.chain.iter().map(|(_, _, key)| *key).collect()
     }
 
+    pub(crate) fn configuration_source_security(&self) -> io::Result<Vec<Vec<u8>>> {
+        self.verify()?;
+        self.chain.iter().enumerate().map(|(index, (_, directory, _))| {
+            super::current_user_file::capture_configuration_source_security(
+                &directory.file, true, index + 1 == self.chain.len())
+        }).collect()
+    }
+
+    /// Descriptive original owner/DACL bytes, not a private-directory grant.
+    /// The selected directory must belong to the current user; system-owned
+    /// ancestors remain allowed and every actual HANDLE identity is retained.
+    pub fn configuration_source_security_descriptors(&self) -> io::Result<Vec<Vec<u8>>> {
+        self.configuration_source_security()
+    }
+
     pub fn verify(&self) -> io::Result<()> {
         for (path, directory, key) in &self.chain {
             if directory.key()? != *key || !directory.matches_path(path)? {

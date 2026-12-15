@@ -22,7 +22,36 @@ pub(crate) struct Stored {
     original_worktree_digest: sync_extend_core_model::ContentId,
     observations: RenameObservationMap,
     future_path: PortablePath,
-    native_footprint: OriginalNativeCreateFootprint,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    native_footprint: Option<OriginalNativeCreateFootprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    android_lineage: Option<AndroidLineage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory_footprint: Option<OriginalNativeDirectoryFootprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory_lineage: Option<directory::DirectoryLineage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delete_footprint: Option<OriginalNativeDeleteFootprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    delete_lineage: Option<file_delete::DeleteLineage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_footprint: Option<OriginalNativeCopyFootprint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    copy_lineage: Option<file_copy::CopyLineage>,
+}
+
+/// Canonical original-FD lineage inside the existing durable reservation and
+/// retained liability. Deserialization never reconstructs the live issuer.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct AndroidLineage {
+    pub(crate) parent_relative: String,
+    pub(crate) component: String,
+    pub(crate) root: (u64,u64),
+    pub(crate) parent: (u64,u64),
+    pub(crate) creator: (u64,u64),
+    pub(crate) content: sync_extend_core_model::ContentId,
+    pub(crate) bytes: u64,
 }
 
 /// Private construction only after the original reservation transaction commits.
@@ -47,9 +76,21 @@ impl Stored {
     fn validate(&self, max: usize) -> Result<()> {
         self.baseline.validate()?;
         self.planned.validate()?;
+        if self.version != 7 && (self.copy_footprint.is_some() || self.copy_lineage.is_some()) {
+            return Err(JournalError::Invariant("non-copy reservation contains copy purpose"));
+        }
+        if self.version == 7 { return file_copy::validate_stored(self,max); }
+        if self.version != 6 && (self.delete_footprint.is_some() || self.delete_lineage.is_some()) {
+            return Err(JournalError::Invariant("non-delete reservation contains delete purpose"));
+        }
+        if self.version == 6 { return file_delete::validate_stored(self, max); }
+        if self.version == 5 { return directory::validate_stored(self, max); }
         self.observations.validate(&self.planned, max)?;
+        if self.directory_footprint.is_some() || self.directory_lineage.is_some() {
+            return Err(JournalError::Invariant("file reservation contains directory purpose"));
+        }
         crate::sql_integer(self.timestamp)?;
-        if !matches!(self.version, 1 | 2 | 3)
+        if !matches!(self.version, 1 | 2 | 3 | 4)
             || self.operations.len() != 1
             || self.baseline.space_id != self.planned.space_id
         {
@@ -58,7 +99,24 @@ impl Stored {
             ));
         }
         self.operations[0].validate()?;
-        self.native_footprint.validate(self)?;
+        self.file_footprint()?.validate(self)?;
+        match (&self.android_lineage, self.version) {
+            (Some(lineage), 4) => {
+                let path = if lineage.parent_relative.is_empty() { lineage.component.clone() }
+                    else { format!("{}/{}",lineage.parent_relative,lineage.component) };
+                if path != self.future_path.as_str() || lineage.component.is_empty()
+                    || lineage.component.contains('/') || lineage.component.contains('\\')
+                    || lineage.root.0 == 0 || lineage.root.1 == 0 || lineage.parent.0 == 0 || lineage.parent.1 == 0
+                    || lineage.creator.0 == 0 || lineage.creator.1 == 0
+                    || lineage.root.0 != lineage.parent.0 || lineage.parent.0 != lineage.creator.0
+                    || lineage.bytes > 4*1024*1024 || lineage.content != self.file_footprint()?.payload_digest
+                    || lineage.bytes != self.file_footprint()?.payload_bytes {
+                    return Err(JournalError::Invariant("Android original durable creator lineage differs"));
+                }
+            }
+            (None, 1..=3) => {}
+            _ => return Err(JournalError::Invariant("native reservation platform lineage version differs")),
+        }
         if self.operations[0].payload.origin_device_id != self.original_device {
             return Err(JournalError::Invariant(
                 "original reserved device differs from full operation",
@@ -73,6 +131,13 @@ impl Stored {
                 "reserved original target entry required",
             ))?;
         let operation = &self.operations[0];
+        if self.version == 4 {
+            let content = entry.content.as_ref().ok_or(JournalError::Invariant("Android original file content missing"))?;
+            if content.chunks.len() != 1 || content.chunks[0].content_id != content.content_id
+                || u64::from(content.chunks[0].length) != content.length {
+                return Err(JournalError::Invariant("Android original bounded bridge requires its one actual CAS object"));
+            }
+        }
         if operation.payload.space_id != self.planned.space_id
             || operation.payload.created_at_ms != self.timestamp
             || operation.payload.change
@@ -84,7 +149,7 @@ impl Stored {
                 "reserved original complete native PUT plan",
             ));
         }
-        if matches!(self.version, 1 | 3) {
+        if matches!(self.version, 1 | 3 | 4) {
             if self.baseline.entries.contains_key(&entry.entry_id)
                 || self
                     .baseline
@@ -170,6 +235,14 @@ impl Stored {
                 }
             }
         }
+        if self.version == 6 {
+            let old = file_delete::old_entry(self)?.content.as_ref().ok_or(JournalError::Invariant("delete original file content missing"))?;
+            for chunk in &old.chunks {
+                if protected_objects.insert(chunk.content_id.clone(),chunk.length).is_some_and(|n|n!=chunk.length) {
+                    return Err(JournalError::Invariant("delete original conflicting content lengths"));
+                }
+            }
+        }
         let completion = crate::PublicationCompletion {
             baseline: self.baseline.clone(),
             manifest: self.planned.clone(),
@@ -185,7 +258,7 @@ impl Stored {
             .ok_or(JournalError::Invariant("reservation row overflow"))?;
         charge.logical_bytes = charge
             .logical_bytes
-            .checked_add(observations.len() as u64 + 160 + 4096)
+            .checked_add(observations.len() as u64 + 160 + 4096 + if matches!(self.version, 5 | 6 | 7) { 65536 } else { 0 })
             .ok_or(JournalError::Invariant("reservation byte overflow"))?;
         Ok(charge)
     }
@@ -226,6 +299,7 @@ pub(crate) fn consume(
     let (actual, max) =
         observations.ok_or(JournalError::Invariant("reserved complete observations"))?;
     stored.validate(max)?;
+    if matches!(stored.version,5|6|7) { return Err(JournalError::Invariant("file consume rejects directory/delete purpose")); }
     actual.validate(manifest, max)?;
     let mut normalized = actual.clone();
     let planned = stored
@@ -355,142 +429,9 @@ impl Journal {
         version: u32,
     ) -> Result<OriginalLocalHistoryReservation> {
         let _original_cas_coordination = self.acquire_cas_coordination()?;
-        let bounds = self.writer_capacity_limits(max)?;
-        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        let original_device: String = tx.query_row(
-            "SELECT value FROM local_state WHERE key='device_id'",
-            [],
-            |row| row.get(0),
-        )?;
-        let original_worktree: String = tx.query_row(
-            "SELECT value FROM local_state WHERE key='worktree'",
-            [],
-            |row| row.get(0),
-        )?;
-        if original_worktree.is_empty() || original_worktree.len() > crate::MAX_OPERATION_BYTES {
-            return Err(JournalError::Invariant(
-                "original reserved worktree path bound",
-            ));
-        }
-        let stored = Stored {
-            version,
-            attempt: EntryId::random()?,
-            baseline: baseline.clone(),
-            planned: planned.clone(),
-            operations: operations.to_vec(),
-            timestamp,
-            original_device: original_device.parse()?,
-            original_worktree_digest: sync_extend_core_model::ContentId::hash(
-                original_worktree.as_bytes(),
-            ),
-            observations: observations.clone(),
-            future_path: future_path.clone(),
-            native_footprint: OriginalNativeCreateFootprint::plan_native(
-                baseline,
-                planned,
-                future_path,
-                version,
-            )?,
-        };
-        stored.validate(max)?;
-        let exact_json = serde_json::to_string(&stored)?;
-        persisted_charge(&exact_json, max)?;
-        let snapshot_json = serde_json::to_string(planned)?;
-        let operation_json = operations
-            .iter()
-            .map(serde_json::to_string)
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        let observation_bytes = crate::rename_observation::serialize_observation(observations)?;
-        let observation_json = std::str::from_utf8(&observation_bytes)
-            .map_err(|_| JournalError::Invariant("reserved observation encoding"))?;
-        let existing: Option<String> = tx
-            .query_row("SELECT value FROM local_state WHERE key=?1", [KEY], |row| {
-                row.get(0)
-            })
-            .optional()?;
-        if existing.is_some() {
-            return Err(JournalError::Invariant(
-                "existing reservation cannot be adopted",
-            ));
-        }
-        let before = self
-            .read_view()
-            .audit_local_commit_capacity(&planned.space_id, bounds)?;
-        verify_original_capacity_context(&exact_json, &before.rows)?;
-
-        crate::storage_policy::local_commit::project(
-            &before,
-            crate::storage_policy::local_commit::Input {
-                expected_root: Some(&baseline.root()?),
-                manifest: planned,
-                operations,
-                operation_json: &operation_json,
-                snapshot_json: &snapshot_json,
-                timestamp,
-                observation_json: Some(observation_json),
-            },
-        )?;
-        for content in stored
-            .planned
-            .entries
-            .values()
-            .filter_map(|entry| entry.content.as_ref())
-        {
-            for chunk in &content.chunks {
-                self.require_cas_access(&chunk.content_id)?;
-            }
-        }
-        let marked_ids = stored
-            .planned
-            .entries
-            .values()
-            .filter_map(|entry| entry.content.as_ref())
-            .flat_map(|content| content.chunks.iter().map(|chunk| chunk.content_id.as_str()))
-            .collect::<std::collections::BTreeSet<_>>();
-        let mut mark_query = tx.prepare_cached(
-            "SELECT content_id FROM gc_marks m WHERE NOT EXISTS(SELECT 1 FROM gc_cancellations c WHERE c.mark_id=m.mark_id) AND NOT EXISTS(SELECT 1 FROM gc_invalidations i WHERE i.mark_id=m.mark_id)",
-        )?;
-        let marked = mark_query
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<std::result::Result<Vec<_>, _>>()?;
-        if marked.iter().any(|id| marked_ids.contains(id.as_str())) {
-            return Err(JournalError::Invariant(
-                "planned original content already marked for GC",
-            ));
-        }
-        drop(mark_query);
-        tx.execute(
-            "INSERT INTO local_state VALUES (?1,?2)",
-            params![KEY, exact_json],
-        )?;
-        liability::insert(&tx, &exact_json)?;
-        phase_chain::insert(&tx, &exact_json)?;
-        let after = self
-            .read_view()
-            .audit_local_commit_capacity(&planned.space_id, bounds)?;
-        if !after.report.within_accounted_limits()
-            || after.rows.len() != before.rows.len() + 3
-            || before.rows.iter().any(|row| {
-                !after.rows.iter().any(|other| {
-                    row.table() == other.table()
-                        && row.primary_key() == other.primary_key()
-                        && row.columns() == other.columns()
-                })
-            })
-        {
-            return Err(JournalError::Invariant(
-                "original reservation exact row receipt",
-            ));
-        }
-        tx.commit()?;
-        Ok(OriginalLocalHistoryReservation {
-            exact_json,
-            attempt: stored.attempt,
-            original_issued_phases: std::sync::Mutex::new(Vec::with_capacity(4)),
-            issuer: self.original_local_history_issuer.clone(),
-        })
+        reserve_on_original(&self.connection, &self.original_local_history_issuer, self.max_storage_entries,
+            baseline, planned, operations, timestamp, observations, future_path, max, version, None, None)
     }
-
     #[allow(clippy::too_many_arguments)]
     pub fn commit_original_reserved_history(
         &mut self,
@@ -633,13 +574,7 @@ pub(crate) fn original_reserved_content(
         liability::verify_pending_connection(connection, &json)?;
         persisted_charge(&json, sync_extend_core_model::limits::MAX_ENTRIES)?;
         let stored: Stored = serde_json::from_str(&json)?;
-        for entry in stored.planned.entries.values() {
-            if let Some(content) = &entry.content {
-                for chunk in &content.chunks {
-                    result.insert(chunk.content_id.clone());
-                }
-            }
-        }
+        result.extend(liability::reservation_content(&stored)?);
     }
     Ok(result)
 }
@@ -739,5 +674,193 @@ mod phase_chain;
 pub use phase_chain::OriginalNativePhaseChain;
 
 mod commit;
+#[cfg(any(windows, target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
+pub(crate) use commit::commit_on_original;
+#[cfg(any(windows, target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
+mod append;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(crate) mod android;
+mod transaction;
+// The actual consuming Android bridge and direct SQL tests share this writer adapter.
+pub(crate) mod replace_pending;
 
 pub(crate) use diagnostics::audit_recovered_attempt_rows;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn reserve_on_original(connection: &rusqlite::Connection, issuer: &std::sync::Arc<()>, instance_max: usize,
+    baseline: &Manifest, planned: &Manifest, operations: &[Operation], timestamp: u64,
+    observations: &RenameObservationMap, future_path: &PortablePath, max: usize, version: u32,
+    android_lineage: Option<AndroidLineage>,
+    intent_capture: Option<&mut Option<String>>,
+) -> Result<OriginalLocalHistoryReservation> {
+        crate::storage_policy::validate(max)?;
+        let bounds = crate::storage_policy::capacity_limits(instance_max.min(max))?;
+        transaction::run(connection, |tx| {
+        let original_device: String = tx.query_row(
+            "SELECT value FROM local_state WHERE key='device_id'",
+            [],
+            |row| row.get(0),
+        )?;
+        let original_worktree: String = tx.query_row(
+            "SELECT value FROM local_state WHERE key='worktree'",
+            [],
+            |row| row.get(0),
+        )?;
+        if original_worktree.is_empty() || original_worktree.len() > crate::MAX_OPERATION_BYTES {
+            return Err(JournalError::Invariant(
+                "original reserved worktree path bound",
+            ));
+        }
+        let stored = Stored {
+            version,
+            attempt: EntryId::random()?,
+            baseline: baseline.clone(),
+            planned: planned.clone(),
+            operations: operations.to_vec(),
+            timestamp,
+            original_device: original_device.parse()?,
+            original_worktree_digest: sync_extend_core_model::ContentId::hash(
+                original_worktree.as_bytes(),
+            ),
+            observations: observations.clone(),
+            android_lineage,
+            future_path: future_path.clone(),
+            native_footprint: Some(OriginalNativeCreateFootprint::plan_native(
+                baseline,
+                planned,
+                future_path,
+                version,
+            )?),
+            directory_footprint: None,
+            directory_lineage: None,
+            delete_footprint: None,
+            delete_lineage: None, copy_footprint: None, copy_lineage: None,
+        };
+        stored.validate(max)?;
+        let exact_json = serde_json::to_string(&stored)?;
+        persisted_charge(&exact_json, max)?;
+        // Descriptive pending intent custody, never a live issued token. A
+        // failed COMMIT can be ambiguous and must not erase its exact attempt.
+        if let Some(capture) = intent_capture { *capture = Some(exact_json.clone()); }
+        let snapshot_json = serde_json::to_string(planned)?;
+        let operation_json = operations
+            .iter()
+            .map(serde_json::to_string)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let observation_bytes = crate::rename_observation::serialize_observation(observations)?;
+        let observation_json = std::str::from_utf8(&observation_bytes)
+            .map_err(|_| JournalError::Invariant("reserved observation encoding"))?;
+        let existing: Option<String> = tx
+            .query_row("SELECT value FROM local_state WHERE key=?1", [KEY], |row| {
+                row.get(0)
+            })
+            .optional()?;
+        if existing.is_some() {
+            return Err(JournalError::Invariant(
+                "existing reservation cannot be adopted",
+            ));
+        }
+        let before = crate::JournalReadView { connection, dav_read_charge_cache: None }
+            .audit_local_commit_capacity(&planned.space_id, bounds)?;
+        verify_original_capacity_context(&exact_json, &before.rows)?;
+
+        crate::storage_policy::local_commit::project(
+            &before,
+            crate::storage_policy::local_commit::Input {
+                expected_root: Some(&baseline.root()?),
+                manifest: planned,
+                operations,
+                operation_json: &operation_json,
+                snapshot_json: &snapshot_json,
+                timestamp,
+                observation_json: Some(observation_json),
+            },
+        )?;
+        // The old v2 preimage must be admitted through the same actual CAS
+        // fences as the new content, before any pending row is committed.
+        let protected_ids = liability::reservation_content(&stored)?;
+        for content_id in &protected_ids {
+            crate::JournalReadView { connection, dav_read_charge_cache: None }.require_cas_access(content_id)?;
+        }
+        let marked_ids = protected_ids.iter().map(|content_id| content_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        let mut mark_query = tx.prepare_cached(
+            "SELECT content_id FROM gc_marks m WHERE NOT EXISTS(SELECT 1 FROM gc_cancellations c WHERE c.mark_id=m.mark_id) AND NOT EXISTS(SELECT 1 FROM gc_invalidations i WHERE i.mark_id=m.mark_id)",
+        )?;
+        let marked = mark_query
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        if marked.iter().any(|id| marked_ids.contains(id.as_str())) {
+            return Err(JournalError::Invariant(
+                "planned original content already marked for GC",
+            ));
+        }
+        drop(mark_query);
+        tx.execute(
+            "INSERT INTO local_state VALUES (?1,?2)",
+            params![KEY, exact_json],
+        )?;
+        liability::insert(&tx, &exact_json)?;
+        phase_chain::insert(&tx, &exact_json)?;
+        let after = crate::JournalReadView { connection, dav_read_charge_cache: None }
+            .audit_local_commit_capacity(&planned.space_id, bounds)?;
+        if !after.report.within_accounted_limits()
+            || after.rows.len() != before.rows.len() + 3
+            || before.rows.iter().any(|row| {
+                !after.rows.iter().any(|other| {
+                    row.table() == other.table()
+                        && row.primary_key() == other.primary_key()
+                        && row.columns() == other.columns()
+                })
+            })
+        {
+            return Err(JournalError::Invariant(
+                "original reservation exact row receipt",
+            ));
+        }
+        Ok(OriginalLocalHistoryReservation {
+            exact_json,
+            attempt: stored.attempt,
+            original_issued_phases: std::sync::Mutex::new(Vec::with_capacity(4)),
+            issuer: issuer.clone(),
+        })
+        })
+}
+
+pub(crate) mod directory;
+pub use footprint::OriginalNativeDirectoryFootprint;
+pub use phase_chain::OriginalNativeDirectoryPhaseChain;
+
+impl Stored {
+    fn file_footprint(&self) -> Result<&OriginalNativeCreateFootprint> {
+        if matches!(self.version,5|6|7) { return Err(JournalError::Invariant("file footprint rejects directory/delete purpose")); }
+        self.native_footprint.as_ref().ok_or(JournalError::Invariant("file footprint absent"))
+    }
+    fn phase_record_limit(&self) -> Result<u64> {
+        if self.version == 7 { return Ok(self.copy_footprint.as_ref().ok_or(JournalError::Invariant("copy footprint absent"))?.max_phase_record_bytes); }
+        if self.version == 6 { return Ok(self.delete_footprint.as_ref().ok_or(JournalError::Invariant("delete footprint absent"))?.max_phase_record_bytes); }
+        if self.version == 5 { Ok(self.directory_footprint.as_ref().ok_or(JournalError::Invariant("directory footprint absent"))?.max_phase_record_bytes) }
+        else { Ok(self.file_footprint()?.max_phase_record_bytes) }
+    }
+    fn phase_record_count(&self) -> Result<u64> {
+        if self.version == 7 { return Ok(self.copy_footprint.as_ref().ok_or(JournalError::Invariant("copy footprint absent"))?.phase_record_count); }
+        if self.version == 6 { return Ok(self.delete_footprint.as_ref().ok_or(JournalError::Invariant("delete footprint absent"))?.phase_record_count); }
+        if self.version == 5 { Ok(self.directory_footprint.as_ref().ok_or(JournalError::Invariant("directory footprint absent"))?.phase_record_count) }
+        else { Ok(self.file_footprint()?.phase_record_count) }
+    }
+    fn metadata_peak(&self) -> Result<u64> {
+        if self.version == 7 { return Ok(self.copy_footprint.as_ref().ok_or(JournalError::Invariant("copy footprint absent"))?.metadata_peak_bytes); }
+        if self.version == 6 { return Ok(self.delete_footprint.as_ref().ok_or(JournalError::Invariant("delete footprint absent"))?.metadata_peak_bytes); }
+        if self.version == 5 { Ok(self.directory_footprint.as_ref().ok_or(JournalError::Invariant("directory footprint absent"))?.metadata_peak_bytes) }
+        else { Ok(self.file_footprint()?.metadata_peak_bytes) }
+    }
+}
+pub(crate) mod file_delete;
+pub use footprint::OriginalNativeDeleteFootprint;
+pub use phase_chain::OriginalNativeDeletePhaseChain;
+pub use file_delete::{AndroidFileDeleteHistoryPlan,AndroidFileDeleteSqlOutcome};
+
+pub(crate) mod file_copy;
+pub use footprint::OriginalNativeCopyFootprint;
+pub use phase_chain::OriginalNativeCopyPhaseChain;
+pub use file_copy::{AndroidFileCopyHistoryPlan,AndroidFileCopySqlOutcome,android_copy_destination_entry_id};

@@ -674,6 +674,237 @@ impl Journal {
         Ok(())
     }
 
+
+    fn retirement_inventory_context_retaining(&self,facts:&mut super::super::ownership::SqlFacts,budget:sync_extend_platform_fs::LinuxStorageCloseBudget,expected:LinuxStorageCasExpectedLayout)->Result<InventoryContext>{
+        super::super::ownership::sql_attempt(&self.connection,TransactionBehavior::Deferred,facts,budget,|tx|inventory_context(tx,expected))
+    }
+    fn native_activation_retaining(
+        &self,
+        facts: &mut super::super::ownership::SqlFacts,
+        budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
+        admission: &UnixStorageRetirementAdmission,
+        activation_id: &EntryId,
+        config: &StorageNodeConfig,
+        device: &DeviceId,
+        time: u64,
+    ) -> Result<Activation> {
+        if !self.connection.is_autocommit()
+            || admission.cancelled_at_ms.is_some()
+            || !admission.content_fenced
+        {
+            return Err(invalid());
+        }
+        super::super::ownership::sql_attempt(&self.connection, TransactionBehavior::Immediate, facts, budget, |tx| {
+        super::super::scope(&tx, &admission.request, config, device)?;
+        if audit(&tx)?.iter().any(|state| {
+            state.activation.request_id == admission.request.request_id
+                || state.activation.activation_id == *activation_id
+        }) {
+            return Err(invalid());
+        }
+        let before = self.native_capacity(config)?;
+        let activation = Activation {
+            format_version: 1,
+            activation_id: activation_id.clone(),
+            request_id: admission.request.request_id.clone(),
+            request_fingerprint: admission.request_fingerprint.clone(),
+            runtime_binding: admission.request.binding.clone(),
+            activated_at_ms: time,
+        };
+        activation.validate(admission)?;
+        let values = activation.values()?;
+        let native_clock: Option<u64> = tx.query_row(
+            "SELECT observed_at_ms FROM main.unix_storage_retirement_native_v1_clock WHERE singleton=1",
+            [], |row| crate::sql_u64(row, 0),
+        ).optional()?;
+        let delta = TreeStorageCharge {
+            rows: 1 + u64::from(MAX_EVENTS) + 1 + u64::from(native_clock.is_none()),
+            logical_bytes: add(
+                add(
+                    width(&values)?,
+                    add(
+                        u64::from(MAX_EVENTS)
+                            .checked_mul(EVENT_PEAK_BYTES)
+                            .ok_or_else(invalid)?,
+                        RELEASE_PEAK_BYTES,
+                    )?,
+                )?,
+                if native_clock.is_none() { 16 } else { 0 },
+            )?,
+        };
+        let bounds = self.writer_capacity_limits(config.max_metadata_entries)?;
+        let expected = TreeStorageCharge {
+            rows: add(before.report.accounted_total().rows, delta.rows)?,
+            logical_bytes: add(
+                before.report.accounted_total().logical_bytes,
+                delta.logical_bytes,
+            )?,
+        };
+        if expected.rows > bounds.max_rows || expected.logical_bytes > bounds.max_logical_bytes {
+            return Err(invalid());
+        }
+        self.native_clock(&tx, time)?;
+        self.unix_storage_retirement_native_gates.activation.issue(activation.fingerprint()?.to_string(), time, || {
+            if tx.execute(
+                "INSERT INTO main.unix_storage_retirement_native_v1_activations VALUES(?1,?2,?3,?4,?5,?6)",
+                params_from_iter(values.iter()),
+            )? != 1 { return Err(invalid()); }
+            Ok(())
+        })?;
+        let after = self.native_capacity(config)?;
+        collateral(&before, &after)?;
+        if after.report.accounted_total() != expected {
+            return Err(invalid());
+        }
+        Ok(activation)
+        })
+    }
+
+    fn native_event_retaining(
+        &self,
+        facts: &mut super::super::ownership::SqlFacts,
+        budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
+        activation: &Activation,
+        kind: Kind,
+        evidence: Evidence,
+        config: &StorageNodeConfig,
+        device: &DeviceId,
+        time: u64,
+    ) -> Result<State> {
+        if !self.connection.is_autocommit() {
+            return Err(invalid());
+        }
+        super::super::ownership::sql_attempt(&self.connection, TransactionBehavior::Immediate, facts, budget, |tx| {
+        let current = at_retained_native_step("event prior durable audit", audit(&tx))?
+            .into_iter()
+            .find(|state| state.activation == *activation)
+            .ok_or_else(invalid)?;
+        at_retained_native_step("event retained scope", super::super::scope(&tx, &current.request.request, config, device))?;
+        if current.release.is_some()
+            || current.sequence() + 1 != kind.sequence()
+            || time
+                < current
+                    .events
+                    .last()
+                    .map_or(activation.activated_at_ms, |event| event.observed_at_ms)
+            || (kind.request() && time >= current.request.request.expires_at_ms)
+        {
+            return Err(JournalError::Invariant("Unix native event sequence, release or time differs"));
+        }
+        let deleted = if kind.sequence() == 4 {
+            kind.deleted_branch()
+        } else {
+            current.deleted_branch()
+        };
+        at_retained_native_step("event evidence validation", evidence.validate(activation, kind, deleted))?;
+        let event = at_retained_native_step("event fingerprint", Event::new(activation, kind, current.previous_hash(), time, evidence))?;
+        let values = at_retained_native_step("event durable values", event.values())?;
+        let actual_width = width(&values)?;
+        if actual_width > EVENT_PEAK_BYTES {
+            return Err(JournalError::Invariant("Unix native event exceeds reserved width"));
+        }
+        let before = at_retained_native_step("event before capacity", self.native_capacity(config))?;
+        at_retained_native_step("event monotonic clock", self.native_clock(&tx, time))?;
+        self.unix_storage_retirement_native_gates.event.issue(event.event_fingerprint.to_string(), time, || {
+            if tx.execute(
+                "INSERT INTO main.unix_storage_retirement_native_v1_events VALUES(?1,?2,?3,?4,?5,?6,?7)",
+                params_from_iter(values.iter()),
+            )? != 1 { return Err(invalid()); }
+            Ok(())
+        })?;
+        let after = at_retained_native_step("event after capacity", self.native_capacity(config))?;
+        at_retained_native_step("event collateral comparison", collateral(&before, &after))?;
+        if after.report.accounted_total().rows != before.report.accounted_total().rows
+            || after.report.accounted_total().logical_bytes
+                != before
+                    .report
+                    .accounted_total()
+                    .logical_bytes
+                    .checked_sub(EVENT_PEAK_BYTES)
+                    .and_then(|bytes| bytes.checked_add(actual_width))
+                    .ok_or_else(invalid)?
+        {
+            return Err(JournalError::Invariant("Unix native event accounted capacity delta differs"));
+        }
+        let state = at_retained_native_step("event new durable audit", audit(&tx))?
+            .into_iter()
+            .find(|state| state.activation == *activation)
+            .ok_or_else(invalid)?;
+        Ok(state)
+        })
+    }
+
+    fn native_effect_time_and_scope_retaining(
+        &self,
+        facts: &mut super::super::ownership::SqlFacts,
+        budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
+        activation: &Activation,
+        config: &StorageNodeConfig,
+        time: u64,
+    ) -> Result<State> {
+        if !self.connection.is_autocommit() {
+            return Err(invalid());
+        }
+        super::super::ownership::sql_attempt(&self.connection, TransactionBehavior::Deferred, facts, budget, |tx| {
+        let state = audit(&self.connection)?
+            .into_iter()
+            .find(|state| state.activation == *activation)
+            .ok_or_else(invalid)?;
+        super::super::scope(
+            &self.connection,
+            &state.request.request,
+            config,
+            &state.request.request.storage_device,
+        )?;
+        if time < activation.activated_at_ms
+            || time >= state.request.request.expires_at_ms
+            || state.release.is_some()
+            || state.request.cancelled_at_ms.is_some()
+            || !state.request.content_fenced
+            || state
+                .events
+                .last()
+                .is_some_and(|event| time < event.observed_at_ms)
+        {
+            return Err(invalid());
+        }
+        for table in [
+            "unix_storage_retirement_v1_clock",
+            "unix_storage_retirement_native_v1_clock",
+        ] {
+            let current: u64 = self.connection.query_row(
+                &format!("SELECT observed_at_ms FROM main.{table} WHERE singleton=1"),
+                [],
+                |row| crate::sql_u64(row, 0),
+            )?;
+            if time < current {
+                return Err(invalid());
+            }
+        }
+        self.native_capacity(config)?;
+        Ok(state)
+        })
+    }
+
+    fn native_pre_effect_retaining(
+        &self,
+        facts: &mut super::super::ownership::SqlFacts,
+        budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
+        activation: &Activation,
+        config: &StorageNodeConfig,
+        time: u64,
+    ) -> Result<()> {
+        let state = self.native_effect_time_and_scope_retaining(facts,budget,activation, config, time)?;
+        if state
+            .events
+            .last()
+            .is_none_or(|event| !event.kind.request())
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    }
+
     /// Consume a freshly inspected intent in this same original owner. The
     /// twelve-step terminal keeps both its content fence and original loan.
     pub fn execute_unix_storage_retirement_intent<'journal>(
@@ -689,242 +920,8 @@ impl Journal {
         )
             -> Result<sync_extend_platform_fs::LinuxStorageCasRetirementInspection>,
     ) -> Result<UnixStorageRetirementNativeTerminal<'journal>> {
-        if activation_id == &intent.request_id {
-            return Err(invalid());
-        }
-        let (held, admission) =
-            self.with_unix_storage_retirement_intent(intent, config, device, &now, inspect)?;
-        let (coordination, original) = held.ok_or_else(invalid)?;
-        let verified = (|| {
-            let exclusive = coordination.linux_storage_exclusive()?;
-            super::super::verify_original(&admission.request, &exclusive, &original)
-        })();
-        if let Err(error) = verified {
-            return combine(Err(error), close_inspection(coordination, original));
-        }
-        let boundary = {
-            // The exclusive borrow above was verified while the same actual
-            // coordination and original inspection remained live.
-            let exclusive = match coordination.linux_storage_exclusive() {
-                Ok(exclusive) => exclusive,
-                Err(error) => return combine(Err(error), close_inspection(coordination, original)),
-            };
-            original.into_storage_retirement_boundary(
-                &exclusive,
-                admission.request.request_id.as_str(),
-                activation_id.as_str(),
-            )
-        };
-        let boundary = match boundary {
-            Ok(boundary) => boundary,
-            Err(error) => {
-                return combine(
-                    Err(error.into()),
-                    coordination.close_linux_storage_original(),
-                );
-            }
-        };
-        let mut boundary = Some(boundary);
-        let mut closed = None;
-        let operation = (|| {
-            let exclusive = coordination.linux_storage_exclusive()?;
-            let activation =
-                self.native_activation(&admission, activation_id, config, device, now()?)?;
-            let live = boundary.as_mut().expect("live original boundary");
-            verify_layout(
-                &activation.runtime_binding,
-                &exclusive,
-                &live.layout_observation(&exclusive)?,
-            )?;
-            let context = self.unix_storage_retirement_inventory_context(
-                live.layout_observation(&exclusive)?.expected_layout,
-            )?;
-            let create_time = now()?;
-            let before_create =
-                self.native_effect_time_and_scope(&activation, config, create_time)?;
-            if !before_create.events.is_empty() {
-                return Err(invalid());
-            }
-            live.create_marker(&exclusive, &context)?;
-            {
-                let receipt = live.consume_creator_receipt(&exclusive)?;
-                let marker = receipt.observation(&exclusive)?;
-                let bytes = receipt.read_payload(&exclusive)?;
-                if ContentId::hash(&bytes) != admission.request.content_id
-                    || ContentId::hash(&marker.bytes)
-                        != ContentId::hash(
-                            format!("{}:{}", admission.request.request_id, activation_id)
-                                .as_bytes(),
-                        )
-                {
-                    return Err(invalid());
-                }
-            }
-            let evidence = |live: &Boundary| {
-                let context = at_native_step("physical evidence inventory context", self.unix_storage_retirement_inventory_context(
-                    live.layout_observation(&exclusive)?.expected_layout,
-                ))?;
-                live.inventory_with_retirement_prefixes(&exclusive, &context)?;
-                at_native_step("physical evidence original payload", physical_evidence(&activation, &admission.request.content_id, &exclusive, live))
-            };
-            self.native_event(
-                &activation,
-                Kind::CreatorReceipted,
-                evidence(live)?,
-                config,
-                device,
-                now()?,
-            )?;
-            self.native_event(
-                &activation,
-                Kind::QuarantineRequested,
-                evidence(live)?,
-                config,
-                device,
-                now()?,
-            )?;
-            self.native_pre_effect(&activation, config, now()?)?;
-            live.quarantine(&exclusive)?;
-            self.native_event(
-                &activation,
-                Kind::QuarantineObserved,
-                evidence(live)?,
-                config,
-                device,
-                now()?,
-            )?;
-            let delete = disposition == Disposition::Delete;
-            let request = if delete {
-                Kind::DeleteRequested
-            } else {
-                Kind::RestoreRequested
-            };
-            self.native_event(
-                &activation,
-                request,
-                evidence(live)?,
-                config,
-                device,
-                now()?,
-            )?;
-            self.native_pre_effect(&activation, config, now()?)?;
-            if delete {
-                live.unlink_payload(&exclusive)?;
-            } else {
-                live.restore(&exclusive)?;
-            }
-            self.native_event(
-                &activation,
-                if delete {
-                    Kind::PayloadUnlinked
-                } else {
-                    Kind::RestoreObserved
-                },
-                evidence(live)?,
-                config,
-                device,
-                now()?,
-            )?;
-            at_native_step("record restored/deleted payload close request", self.native_event(
-                &activation,
-                if delete {
-                    Kind::PayloadCloseRequested
-                } else {
-                    Kind::RestoredCloseRequested
-                },
-                at_native_step("observe restored/deleted payload before close request", evidence(live))?,
-                config,
-                device,
-                now()?,
-            ))?;
-            self.native_pre_effect(&activation, config, now()?)?;
-            if delete {
-                live.close_unlinked_payload(&exclusive)?;
-            } else {
-                live.close_restored_payload(&exclusive)?;
-            }
-            self.native_event(
-                &activation,
-                if delete {
-                    Kind::PayloadClosed
-                } else {
-                    Kind::RestoredClosed
-                },
-                evidence(live)?,
-                config,
-                device,
-                now()?,
-            )?;
-            self.native_event(
-                &activation,
-                Kind::MarkerUnlinkRequested,
-                evidence(live)?,
-                config,
-                device,
-                now()?,
-            )?;
-            self.native_pre_effect(&activation, config, now()?)?;
-            live.unlink_marker(&exclusive)?;
-            self.native_event(
-                &activation,
-                Kind::MarkerUnlinked,
-                evidence(live)?,
-                config,
-                device,
-                now()?,
-            )?;
-            self.native_event(
-                &activation,
-                Kind::OwnerCloseRequested,
-                evidence(live)?,
-                config,
-                device,
-                now()?,
-            )?;
-            self.native_pre_effect(&activation, config, now()?)?;
-            closed = Some(
-                boundary
-                    .take()
-                    .expect("original owner still held")
-                    .close_unlinked_marker_owner(&exclusive)?,
-            );
-            let witness = closed.as_ref().expect("independent owner witnesses");
-            let context = self.unix_storage_retirement_inventory_context(
-                witness.layout_observation(&exclusive)?.expected_layout,
-            )?;
-            witness.inventory_with_retirement_prefixes(&exclusive, &context)?;
-            self.native_event(
-                &activation,
-                Kind::OwnerClosed,
-                closed_evidence(&activation, &exclusive, witness)?,
-                config,
-                device,
-                now()?,
-            )?;
-            self.native_event(
-                &activation,
-                if delete {
-                    Kind::TerminalDeleted
-                } else {
-                    Kind::TerminalRestoredClosed
-                },
-                closed_evidence(&activation, &exclusive, witness)?,
-                config,
-                device,
-                now()?,
-            )
-        })();
-        match operation {
-            Ok(state) => Ok(UnixStorageRetirementNativeTerminal {
-                journal: self,
-                coordination: Some(coordination),
-                closed,
-                config: config.clone(),
-                device: device.clone(),
-                state,
-            }),
-            Err(error) => combine(Err(error), close_resources(coordination, boundary, closed)),
-        }
+        let _=(intent,config,device,activation_id,disposition,now,inspect);
+        Err(JournalError::Invariant("fresh Unix retirement requires owning custody"))
     }
 }
 
@@ -1086,5 +1083,406 @@ impl UnixStorageRetirementNativeTerminal<'_> {
         })();
         let closed = self.close();
         combine(operation, closed)
+    }
+}
+
+
+fn at_retained_native_step<T>(_: &'static str, result: Result<T>) -> Result<T> { result }
+fn capture_platform<T>(result:std::result::Result<T,sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure>,held:&mut Vec<sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure>)->crate::Result<T>{
+    match result{Ok(value)=>Ok(value),Err(failure)=>{let(error,failure)=failure.into_error_pair();held.push(failure);Err(error.into())}}
+}
+#[must_use="explicitly close or release the actual terminal witnesses"]
+pub struct OwnedUnixRetirementNativeTerminal<C:'static>{owner:super::super::ownership::OwnedUnixRetirement<C>,state:State,config:StorageNodeConfig,device:DeviceId}
+impl<C:'static> super::super::ownership::OwnedUnixRetirement<C>{
+ pub fn execute_intent<E:From<JournalError>+'static>(self,intent:&UnixStorageRetirementIntent,config:&StorageNodeConfig,device:&DeviceId,activation_id:&EntryId,disposition:Disposition,
+    now:impl Fn()->std::result::Result<u64,E>,inspect:impl FnOnce(&C,&LinuxStorageCasExclusiveCoordination<'_>,&mut Vec<sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure>)->std::result::Result<sync_extend_platform_fs::LinuxStorageCasRetirementInspection,E>)
+    ->std::result::Result<OwnedUnixRetirementNativeTerminal<C>,super::super::ownership::UnixRetirementFailure<C,E>>{
+    if activation_id==&intent.request_id{return Err(self.fail(invalid().into()));}
+    let(mut owner,admission)=self.admit_intent(intent,config,device,&now,inspect)?;
+    // Preserve the original typed time error separately; no stringify conversion.
+    let mut time_error=None;
+    let mut time=||match now(){Ok(t)=>Ok(t),Err(e)=>{time_error=Some(e);Err(JournalError::Invariant("original native time callback refused"))}};
+    let auxiliary=owner.auxiliary_handle();
+    let r=owner.root.as_mut().expect("original root");
+    let operation=auxiliary.auxiliary_call(r.budget,||->crate::Result<State>{
+        if r.thread!=std::thread::current().id() || r.budget.remaining().is_zero(){return Err(invalid());}
+        let journal=&r.journal;let facts=&mut r.sql;let budget=r.budget;
+        let coordination=r.custody.coordination.as_ref().ok_or_else(invalid)?;
+        let inspection=&mut r.custody.inspection;let boundary=&mut r.custody.boundary;
+        let closed=&mut r.custody.closed;let platform=&mut r.custody.platform;
+        let now=&mut time;
+        let verified = (|| {
+            let exclusive = coordination.linux_storage_exclusive()?;
+            super::super::verify_original(&admission.request, &exclusive, inspection.as_ref().ok_or_else(invalid)?)
+        })();
+        if let Err(error) = verified {
+            return Err(error);
+        }
+        let converted = {
+            // The exclusive borrow above was verified while the same actual
+            // coordination and original inspection remained live.
+            let exclusive = match coordination.linux_storage_exclusive() {
+                Ok(exclusive) => exclusive,
+                Err(error) => return Err(error),
+            };
+            inspection.take().expect("registered actual inspection").into_storage_retirement_boundary_retaining(
+                &exclusive,
+                admission.request.request_id.as_str(),
+                activation_id.as_str(),
+            )
+        };
+        let boundary_value = match converted {
+            Ok(boundary) => boundary,
+            Err(error) => {
+                let (error, failure) = error.into_error_pair();
+                platform.push(failure); return Err(error.into());
+            }
+        };
+        *boundary = Some(boundary_value);
+        let operation = (|| {
+            let exclusive = coordination.linux_storage_exclusive()?;
+            let activation =
+                journal.native_activation_retaining(facts,budget,&admission, activation_id, config, device, now()?)?;
+            let live = boundary.as_mut().expect("live original boundary");
+            verify_layout(
+                &activation.runtime_binding,
+                &exclusive,
+                &live.layout_observation(&exclusive)?,
+            )?;
+            let context = journal.retirement_inventory_context_retaining(facts,budget,
+                live.layout_observation(&exclusive)?.expected_layout,
+            )?;
+            let create_time = now()?;
+            let before_create =
+                journal.native_effect_time_and_scope_retaining(facts,budget,&activation, config, create_time)?;
+            if !before_create.events.is_empty() {
+                return Err(invalid());
+            }
+            capture_platform(live.create_marker_retaining(&exclusive, &context),platform)?;
+            {
+                let receipt = live.consume_creator_receipt(&exclusive)?;
+                let marker = receipt.observation(&exclusive)?;
+                let bytes = receipt.read_payload(&exclusive)?;
+                if ContentId::hash(&bytes) != admission.request.content_id
+                    || ContentId::hash(&marker.bytes)
+                        != ContentId::hash(
+                            format!("{}:{}", admission.request.request_id, activation_id)
+                                .as_bytes(),
+                        )
+                {
+                    return Err(invalid());
+                }
+            }
+            let evidence = |live: &Boundary, facts: &mut super::super::ownership::SqlFacts| {
+                let context = at_retained_native_step("physical evidence inventory context", journal.retirement_inventory_context_retaining(facts,budget,
+                    live.layout_observation(&exclusive)?.expected_layout,
+                ))?;
+                live.inventory_with_retirement_prefixes(&exclusive, &context)?;
+                at_retained_native_step("physical evidence original payload", physical_evidence(&activation, &admission.request.content_id, &exclusive, live))
+            };
+            let event_evidence=evidence(live,facts)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                Kind::CreatorReceipted,
+                event_evidence,
+                config,
+                device,
+                now()?,
+            )?;
+            let event_evidence=evidence(live,facts)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                Kind::QuarantineRequested,
+                event_evidence,
+                config,
+                device,
+                now()?,
+            )?;
+            journal.native_pre_effect_retaining(facts,budget,&activation, config, now()?)?;
+            live.quarantine(&exclusive)?;
+            let event_evidence=evidence(live,facts)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                Kind::QuarantineObserved,
+                event_evidence,
+                config,
+                device,
+                now()?,
+            )?;
+            let delete = disposition == Disposition::Delete;
+            let request = if delete {
+                Kind::DeleteRequested
+            } else {
+                Kind::RestoreRequested
+            };
+            let event_evidence=evidence(live,facts)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                request,
+                event_evidence,
+                config,
+                device,
+                now()?,
+            )?;
+            journal.native_pre_effect_retaining(facts,budget,&activation, config, now()?)?;
+            if delete {
+                live.unlink_payload(&exclusive)?;
+            } else {
+                live.restore(&exclusive)?;
+            }
+            let event_evidence=evidence(live,facts)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                if delete {
+                    Kind::PayloadUnlinked
+                } else {
+                    Kind::RestoreObserved
+                },
+                event_evidence,
+                config,
+                device,
+                now()?,
+            )?;
+            let event_evidence=evidence(live,facts)?;
+            at_retained_native_step("record restored/deleted payload close request", journal.native_event_retaining(facts,budget,
+                &activation,
+                if delete {
+                    Kind::PayloadCloseRequested
+                } else {
+                    Kind::RestoredCloseRequested
+                },
+                event_evidence,
+                config,
+                device,
+                now()?,
+            ))?;
+            journal.native_pre_effect_retaining(facts,budget,&activation, config, now()?)?;
+            if delete {
+                capture_platform(live.close_unlinked_payload_retaining(&exclusive,budget),platform)?;
+            } else {
+                capture_platform(live.close_restored_payload_retaining(&exclusive,budget),platform)?;
+            }
+            let event_evidence=evidence(live,facts)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                if delete {
+                    Kind::PayloadClosed
+                } else {
+                    Kind::RestoredClosed
+                },
+                event_evidence,
+                config,
+                device,
+                now()?,
+            )?;
+            let event_evidence=evidence(live,facts)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                Kind::MarkerUnlinkRequested,
+                event_evidence,
+                config,
+                device,
+                now()?,
+            )?;
+            journal.native_pre_effect_retaining(facts,budget,&activation, config, now()?)?;
+            live.unlink_marker(&exclusive)?;
+            let event_evidence=evidence(live,facts)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                Kind::MarkerUnlinked,
+                event_evidence,
+                config,
+                device,
+                now()?,
+            )?;
+            let event_evidence=evidence(live,facts)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                Kind::OwnerCloseRequested,
+                event_evidence,
+                config,
+                device,
+                now()?,
+            )?;
+            journal.native_pre_effect_retaining(facts,budget,&activation, config, now()?)?;
+            *closed = Some(capture_platform(boundary.as_mut().expect("original owner still held")
+                    .close_unlinked_marker_owner_retaining(&exclusive,budget),platform)?);
+            // Only a successful retaining conversion has consumed every original child.
+            let _finished_boundary = boundary.take();
+            let witness = closed.as_ref().expect("independent owner witnesses");
+            let context = journal.retirement_inventory_context_retaining(facts,budget,
+                witness.layout_observation(&exclusive)?.expected_layout,
+            )?;
+            witness.inventory_with_retirement_prefixes(&exclusive, &context)?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                Kind::OwnerClosed,
+                closed_evidence(&activation, &exclusive, witness)?,
+                config,
+                device,
+                now()?,
+            )?;
+            journal.native_event_retaining(facts,budget,
+                &activation,
+                if delete {
+                    Kind::TerminalDeleted
+                } else {
+                    Kind::TerminalRestoredClosed
+                },
+                closed_evidence(&activation, &exclusive, witness)?,
+                config,
+                device,
+                now()?,
+            )
+        })();
+        operation
+
+    });
+    match operation{Ok(state)=>Ok(OwnedUnixRetirementNativeTerminal{owner,state,config:config.clone(),device:device.clone()}),Err(e)=>Err(owner.fail(time_error.unwrap_or_else(||e.into())))}
+ }
+}
+
+impl<C:'static> OwnedUnixRetirementNativeTerminal<C>{
+    fn observation(&mut self) -> Result<State> {
+        let auxiliary=self.owner.auxiliary_handle();
+        let budget=self.owner.root.as_ref().expect("actual root").budget;
+        auxiliary.auxiliary_call(budget,||self.observation_original())
+    }
+    fn observation_original(&mut self) -> Result<State> {
+        let auxiliary=self.owner.auxiliary_handle();
+        let r=self.owner.root.as_mut().expect("original native root");
+        if r.thread!=std::thread::current().id() || r.budget.remaining().is_zero(){return Err(invalid());}
+        let coordination = r.custody.coordination.as_ref().ok_or_else(invalid)?;
+        let exclusive = coordination.linux_storage_exclusive()?;
+        let closed = r.custody.closed.as_ref().ok_or_else(invalid)?;
+        let context = r.journal.retirement_inventory_context_retaining(&mut r.sql,r.budget,
+            closed.layout_observation(&exclusive)?.expected_layout,
+        )?;
+        closed.inventory_with_retirement_prefixes(&exclusive, &context)?;
+        let evidence = closed_evidence(&self.state.activation, &exclusive, closed)?;
+        evidence.validate(
+            &self.state.activation,
+            self.state.events.last().ok_or_else(invalid)?.kind,
+            self.state.deleted_branch(),
+        )?;
+        let current = super::super::ownership::sql_attempt(&r.journal.connection,TransactionBehavior::Deferred,&mut r.sql,r.budget,|tx|audit(tx))?
+            .into_iter()
+            .find(|state| state.activation == self.state.activation)
+            .ok_or_else(invalid)?;
+        if !current.terminal_recorded
+            || current.previous_hash() != self.state.previous_hash()
+            || current.release.is_some()
+        {
+            return Err(invalid());
+        }
+        Ok(current)
+    }
+
+    pub fn observation_retaining(mut self)->std::result::Result<(Self,State),super::super::ownership::UnixRetirementFailure<C,JournalError>>{
+        match self.observation(){Ok(state)=>Ok((self,state)),Err(first)=>Err(self.owner.fail(first))}
+    }
+    pub fn context(&self)->&C {self.owner.context()}
+    pub fn close_retaining(mut self,parent:sync_extend_platform_fs::LinuxStorageCloseBudget)
+        ->std::result::Result<(Journal,C),super::super::ownership::UnixRetirementFailure<C,JournalError>>{
+        let auxiliary=self.owner.auxiliary_handle();
+        let budget=self.owner.root.as_ref().expect("actual root").budget.tighten(parent);
+        let result=auxiliary.with_auxiliary(budget,||self.close_children_original(parent));
+        match result{
+            Err(first)=>Err(self.owner.fail(first.into())),
+            Ok((Err(first),_))=>Err(self.owner.fail(first)),
+            Ok((Ok(()),Some(first)))=>Err(self.owner.fail(first.into())),
+            Ok((Ok(()),None))=>{if let Some(first)=auxiliary.auxiliary_take_first_later(){return Err(self.owner.fail(first.into()));}let root=*self.owner.root.take().expect("same original root");Ok((root.journal,root.context))},
+        }
+    }
+    fn close_children_original(&mut self,parent:sync_extend_platform_fs::LinuxStorageCloseBudget)->Result<()>{
+        let r=self.owner.root.as_mut().expect("original root");r.budget=r.budget.tighten(parent);
+        if r.thread!=std::thread::current().id() || r.budget.remaining().is_zero() || r.sql.terminal!="Committed" || !r.journal.connection.is_autocommit(){return Err(invalid());}
+        if let Some(closed)=r.custody.closed.take(){match closed.close_retaining(r.budget){Ok(d)=>r.custody.directory=Some(d),Err(f)=>{let(e,f)=f.into_error_pair();r.custody.platform.push(f);return Err(e.into());}}}
+        if r.custody.boundary.is_some() || !r.custody.platform.is_empty() || r.custody.file_failure.is_some() || r.custody.guard_failure.is_some() || r.custody.directory_failure.is_some(){return Err(JournalError::Invariant("unresolved retirement child custody"));}
+        if let Some(original)=r.custody.inspection.take(){match original.close_file_retaining(r.budget){Ok(d)=>r.custody.directory=Some(d),Err(f)=>{let(e,f)=f.into_error_pair();r.custody.file_failure=Some(f);return Err(e.into());}}}
+        if let Some(guard)=r.custody.coordination.take(){match guard.close_linux_storage_original_retaining(){Ok(())=>{},Err(f)=>{let(e,f)=f.into_error_pair();r.custody.guard_failure=Some(f);return Err(e);}}}
+        if let Some(d)=r.custody.directory.take(){match d.close_retaining_with_budget(r.budget){Ok(())=>{},Err(f)=>{let(e,f)=f.into_error_pair();r.custody.directory_failure=Some(f);return Err(e.into());}}}
+        Ok(())
+    }
+    pub fn refuse<E:'static>(self, first:E)->super::super::ownership::UnixRetirementFailure<C,E>{self.owner.refuse(first)}
+    pub fn release_retaining<E:From<JournalError>+'static>(mut self,now:impl Fn()->std::result::Result<u64,E>)
+        ->std::result::Result<(Self,State),super::super::ownership::UnixRetirementFailure<C,E>>{
+        let current=match self.observation(){Ok(s)=>s,Err(e)=>return Err(self.owner.fail(e.into()))};
+        let time=match now(){Ok(t)=>t,Err(e)=>return Err(self.owner.fail(e))};
+        let auxiliary=self.owner.auxiliary_handle();
+        let r=self.owner.root.as_mut().expect("original native root");
+        if r.thread!=std::thread::current().id() || r.budget.remaining().is_zero(){return Err(self.owner.fail(invalid().into()));}
+        let operation = auxiliary.auxiliary_call(r.budget,|| {
+            super::super::ownership::sql_attempt(&r.journal.connection,TransactionBehavior::Immediate,&mut r.sql,r.budget,|tx| {
+            super::super::scope(&tx, &current.request.request, &self.config, &self.device)?;
+            let before = r.journal.native_capacity(&self.config)?;
+            if time < current.events.last().ok_or_else(invalid)?.observed_at_ms {
+                return Err(invalid());
+            }
+            let release = Release {
+                format_version: 1,
+                activation_id: current.activation.activation_id.clone(),
+                request_id: current.activation.request_id.clone(),
+                terminal_fingerprint: current.previous_hash().clone(),
+                released_at_ms: time,
+                backup_complete: false,
+            };
+            let values = release.values()?;
+            let actual_width = width(&values)?;
+            if actual_width > RELEASE_PEAK_BYTES {
+                return Err(invalid());
+            }
+            r.journal.native_clock(&tx, time)?;
+            r.journal.unix_storage_retirement_native_gates.release.issue(
+                release.fingerprint()?.to_string(), time, || {
+                    if tx.execute(
+                        "INSERT INTO main.unix_storage_retirement_native_v1_releases VALUES(?1,?2,?3,?4,?5,?6)",
+                        params_from_iter(values.iter()),
+                    )? != 1 { return Err(invalid()); }
+                    Ok(())
+                },
+            )?;
+            r.journal.unix_storage_retirement_cancellation.issue(
+                release.request_id.to_string(),
+                time,
+                || {
+                    if tx.execute(
+                        "INSERT INTO main.unix_storage_retirement_v1_cancellations VALUES(?1,?2)",
+                        params![release.request_id.as_str(), crate::sql_integer(time)?],
+                    )? != 1
+                    {
+                        return Err(invalid());
+                    }
+                    Ok(())
+                },
+            )?;
+            let after = r.journal.native_capacity(&self.config)?;
+            collateral(&before, &after)?;
+            if after.report.accounted_total().rows != before.report.accounted_total().rows
+                || after.report.accounted_total().logical_bytes
+                    != before
+                        .report
+                        .accounted_total()
+                        .logical_bytes
+                        .checked_sub(RELEASE_PEAK_BYTES)
+                        .and_then(|bytes| bytes.checked_add(actual_width))
+                        .ok_or_else(invalid)?
+            {
+                return Err(invalid());
+            }
+            let state = audit(&tx)?
+                .into_iter()
+                .find(|state| state.activation == current.activation)
+                .ok_or_else(invalid)?;
+            let coordination = r.custody.coordination.as_ref().ok_or_else(invalid)?;
+            let exclusive = coordination.linux_storage_exclusive()?;
+            r.custody.closed
+                .as_ref()
+                .ok_or_else(invalid)?
+                .verify(&exclusive)?;
+            Ok(state)
+            })
+        });
+        match operation{Ok(state)=>{self.state=state.clone();Ok((self,state))},Err(e)=>Err(self.owner.fail(E::from(e)))}
     }
 }

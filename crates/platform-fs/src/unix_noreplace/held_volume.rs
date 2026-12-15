@@ -145,7 +145,8 @@ pub(super) fn private(file: &File, directory: bool) -> io::Result<()> {
 }
 
 fn mount_id(file: &File) -> io::Result<u64> {
-    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?;
+    let path=format!("/proc/self/fdinfo/{}",file.as_raw_fd());
+    let info=if super::storage_cas::retirement_auxiliary_active(){super::storage_cas::retirement_auxiliary_read(path,4096)?}else{std::fs::read_to_string(path)?};
     if info.len() > 4096 {
         return Err(unsupported("kernel descriptor info exceeds bound"));
     }
@@ -294,6 +295,11 @@ impl HeldPrivateVolume {
     pub fn verify(&self) -> io::Result<()> {
         private(&self.root.file, true)?;
         ext4(&self.root.file)?;
+        if super::storage_cas::retirement_auxiliary_active(){
+            let current=super::storage_cas::retirement_auxiliary_open_path(&self.path)?;
+            if self.root.key()?!=self.observation.root_key || key(&current)?!=self.observation.root_key || mount_id(&self.root.file)?!=self.observation.runtime_mount_id || mount_id(&current)?!=self.observation.runtime_mount_id{return Err(unsupported("held private root or runtime mount changed"));}
+            return Ok(());
+        }
         let current = UnixDirectory::open(&self.path)?;
         if self.root.key()? != self.observation.root_key
             || current.key()? != self.observation.root_key
@@ -352,6 +358,7 @@ impl<'v> HeldPrivateDirectory<'v> {
         for (index, component) in self.components.iter().enumerate() {
             private(&self.parents[index + 1], true)?;
             let current = open_directory_at(&self.parents[index], &name(component)?)?;
+            let current=super::storage_cas::retirement_auxiliary_file(current);
             if key(&current)? != key(&self.parents[index + 1])?
                 || mount_id(&current)? != self.volume.observation.runtime_mount_id
             {

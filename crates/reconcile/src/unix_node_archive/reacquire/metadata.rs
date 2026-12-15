@@ -154,7 +154,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
     /// generation carrying new ordered receipts must have a complete chain;
     /// the actual current rows are already independently audited by reopen.
     pub(super) fn verify_metadata_lineage(&mut self) -> Result<()> {
-        let inputs = ordered_inputs(self.archive, &self.record, &|slot, maximum| self.held_metadata_bytes(slot, maximum))?;
+        let inputs = ordered_inputs(self.archive, &self.record, &|slot, maximum| self.held_metadata_bytes(slot, maximum), self.execution_deadline)?;
         for (record, intent) in inputs {
             self.journal.as_mut().unwrap().verify_original_transition_input(&record, &intent)?;
         }
@@ -178,7 +178,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
 // Descriptions are validated against retained originals by both callers; this
 // collector grants no native/SQL owner, only bounded inputs for the same audit.
 pub(in crate::unix_node_archive) fn ordered_inputs(archive: &VerifiedNodeStateArchive, record: &budget::Record,
-    read: &impl Fn(&Slot, usize) -> Result<Vec<u8>>)
+    read: &impl Fn(&Slot, usize) -> Result<Vec<u8>>, deadline: Option<std::time::Instant>)
     -> Result<Vec<(OriginalUnixTransitionRecord, Vec<u8>)>> {
         let mut inputs = Vec::new();
         let mut records = Vec::new();
@@ -212,6 +212,7 @@ pub(in crate::unix_node_archive) fn ordered_inputs(archive: &VerifiedNodeStateAr
                     return Err(ReconcileError::Invariant("Unix ordered exact turn frontier"));
                 }
                 let (role, name) = match record.input {
+                    OriginalUnixTransitionInput::OriginalReceivedCompactPrefixV6 { .. } => ("original_compact_intent", format!("unix-original-compact-{}-{turn}.intent.v6", prior.generation)),
                     OriginalUnixTransitionInput::OriginalReceivedRelocationV1 { .. } => ("original_relocation_intent", format!("unix-original-relocation-{}-{turn}.intent.v1", prior.generation)),
                     OriginalUnixTransitionInput::OriginalReceivedSubtreeV5 { .. } => ("original_subtree_intent", format!("unix-original-subtree-{}-{turn}.intent.v5", prior.generation)),
                     OriginalUnixTransitionInput::OriginalReceivedPrefixV4 { .. } => ("original_prefix_intent", format!("unix-original-prefix-{}-{turn}.intent.v4", prior.generation)),
@@ -249,6 +250,14 @@ pub(in crate::unix_node_archive) fn ordered_inputs(archive: &VerifiedNodeStateAr
                         .and_then(|object| object.digest.as_ref())
                         .ok_or(ReconcileError::Invariant("original relocation exact retained closed predecessor"))?;
                     super::original_durable::verify_relocation_lineage(archive, current, prior, predecessor, &record, turn, read)?;
+                }
+                if matches!(&record.input, OriginalUnixTransitionInput::OriginalReceivedCompactPrefixV6 { .. }) {
+                    let predecessor=current.objects.iter().find(|o|o.role=="generation_record"
+                        && o.path==format!("unix-generation-{:04}.frames",prior.generation))
+                        .and_then(|o|o.digest.as_ref())
+                        .ok_or(ReconcileError::Invariant("compact exact retained closed predecessor"))?;
+                    super::original_durable::verify_compact_lineage(archive,current,prior,predecessor,&record,turn,read,
+                        &||super::super::plan::check_execution(deadline))?;
                 }
                 inputs.push((record.clone(), intent));
                 frontier = record.after;

@@ -10,6 +10,59 @@ use sync_extend_transport::OriginalOperationPage;
 
 #[cfg(windows)]
 impl LocalSpace {
+    /// Session admission reuses the original recovery owner, only after checking
+    /// every candidate retained page against the exact currently approved plan.
+    pub(crate) fn resume_supported_original_session(
+        &mut self,
+        plan: &sync_extend_transport::SupportedOriginalSessionPlan,
+        deadline: std::time::Instant,
+        reserved_work: &mut u32,
+    ) -> Result<()> {
+        let own = plan.index(self.transport_identity()?.peer_identity())?;
+        let origin = &plan.origins[1-own].peer.device_id;
+        if self.read_transport_peer(origin)? != plan.origins[1-own].peer
+            || !self.conflict_resolution_admissions()?.is_empty()
+        { return Err(ReconcileError::Invariant("supported session current approval/conflict policy")); }
+        let after = self.original_worker_after(origin)?;
+        let pending = self.original_worker_pending_operations()?;
+        let mut has_candidate = false;
+        let mut supported_pending = BTreeSet::new();
+        for envelope in self.original_content_inbox(self.limits.max_storage_entries)? {
+            let page = &envelope.signed_page.page;
+            if page.operations.iter().any(|s| pending.contains(&s.operation.op_id) || s.operation.payload.origin_seq > after) {
+                has_candidate = true;
+                if envelope.source != plan.origins[1-own].peer || envelope.receiver != plan.origins[own].peer {
+                    return Err(ReconcileError::Invariant("supported session unknown retained native owner"));
+                }
+                plan.validate_page(page)?;
+                envelope.signed_page.verify(&envelope.source, &envelope.receiver, &page.channel_binding, page.after_sequence)?;
+                for signed in &page.operations {
+                    if pending.contains(&signed.operation.op_id) {
+                        supported_pending.insert(signed.operation.op_id.clone());
+                    }
+                }
+            }
+        }
+        if supported_pending != pending {
+            return Err(ReconcileError::Invariant("supported session unowned pending original lineage"));
+        }
+        if has_candidate {
+            *reserved_work = reserved_work.checked_add(64)
+                .filter(|n| *n <= plan.budget.operations)
+                .ok_or(ReconcileError::ResourceLimit("supported session recovery work reserve"))?;
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(sync_extend_transport::TransportError::Protocol("supported session deadline").into());
+        }
+        self.resume_original_paired_native_lineage(origin)?;
+        self.resume_original_worker_page_until(origin, None, Some(deadline))?;
+        if self.original_worker_has_pending_native()? {
+            return Err(ReconcileError::Invariant("supported session retained original native lineage remains pending"));
+        }
+        self.journal.require_no_conflict_resolution()?;
+        self.verify_root()
+    }
+
     /// Retry the first unfinished immutable page before a new connection.
     /// Pending native lineage or safety refusal stops new admission, not a rescan.
     pub fn resume_original_worker_page(&mut self, origin: &DeviceId) -> Result<Option<ContentId>> {
@@ -23,6 +76,22 @@ impl LocalSpace {
         origin: &DeviceId,
         resolve_at_ms: Option<u64>,
     ) -> Result<Option<ContentId>> {
+        self.resume_original_worker_page_until(origin, resolve_at_ms, None)
+    }
+
+    fn resume_original_worker_page_until(
+        &mut self,
+        origin: &DeviceId,
+        resolve_at_ms: Option<u64>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<Option<ContentId>> {
+        let check_deadline = || -> Result<()> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                return Err(sync_extend_transport::TransportError::Protocol("supported session deadline").into());
+            }
+            Ok(())
+        };
+        check_deadline()?;
         let pages = self.original_content_inbox(64)?;
         let after = self.original_worker_after(origin)?;
         let pending = self.original_worker_pending_operations()?;
@@ -55,8 +124,10 @@ impl LocalSpace {
             // Missing protected bytes may be fetched under a new live channel.
             return Ok(None);
         }
+        check_deadline()?;
         self.receive_original_page(&request)?;
         for signed in &envelope.signed_page.page.operations {
+            check_deadline()?;
             match self.apply_original_operation(&request, &signed.operation.op_id) {
                 Ok(outcome)
                     if matches!(
@@ -76,6 +147,7 @@ impl LocalSpace {
                 }
             }
         }
+        check_deadline()?;
         self.original_applied_receipt(&request)?;
         Ok(Some(request))
     }

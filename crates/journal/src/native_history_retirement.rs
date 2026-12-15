@@ -27,7 +27,7 @@ impl TransitionRow {
             logical_bytes: row.logical_bytes(), fingerprint: row.fingerprint().clone() }
     }
     pub(crate) fn verify(&self) -> Result<()> {
-        let registry = crate::backup_image::NativeHistoryFamilyRegistry::for_schema(77)?;
+        let registry = crate::backup_image::NativeHistoryFamilyRegistry::for_schema(crate::SCHEMA_VERSION)?;
         let spec = registry.tables().iter().find(|spec| spec.table == self.table).ok_or_else(invalid)?;
         if self.columns.len() != spec.columns.len() || self.columns.iter().zip(spec.columns).any(|(a,b)| a.name != b.name)
             || self.primary_key.is_empty() || self.fingerprint != retention::row_fingerprint(&(self.table.clone(), self.primary_key.clone()), &self.columns)?
@@ -238,7 +238,7 @@ fn retention_bridge(connection:&Connection,previous:&MaintenanceStep,next:&Maint
 pub(crate) fn audit(connection:&Connection)->Result<EffectiveNativeHistoryHolds>{
     let version:u32=connection.pragma_query_value(None,"user_version",|r|r.get(0))?;
     if version<77{return Ok(EffectiveNativeHistoryHolds{retired:BTreeSet::new()});}
-    if version!=77{return Err(invalid());}
+    if !matches!(version,77|78){return Err(invalid());}
     let mut steps=BTreeMap::new();let mut previous=None;let mut previous_after=None;let mut aggregate_bytes=0usize;
     let mut query=connection.prepare("SELECT revision,record_hash,CASE WHEN length(CAST(record_json AS BLOB))<=268435456 THEN record_json ELSE '' END FROM main.unix_original_maintenance_steps ORDER BY revision LIMIT 513")?;
     for value in query.query_map([],|r|Ok((r.get::<_,u32>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?{

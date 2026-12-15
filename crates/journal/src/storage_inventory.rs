@@ -197,8 +197,11 @@ impl Journal {
         crate::history_reservation::validate_cancellation_connection(&self.connection)?;
         crate::history_reservation::validate_native_liability_connection(&self.connection)?;
         crate::history_reservation::validate_native_phase_connection(&self.connection)?;
+        crate::storage_replica_schedule::audit_connection(&self.connection)?;
         let mut identity = Vec::with_capacity(3);
         for row in inventory.rows().iter().filter(|row| row.table() == "local_state") {
+            if row.primary_key().first().is_some_and(|key|
+                key.starts_with(crate::storage_replica_schedule::PREFIX)) { continue; }
             if identity.len() == 3 {
                 return Err(invalid("storage-only Journal has unknown identity rows"));
             }
@@ -247,6 +250,7 @@ impl Journal {
         crate::original_provenance::audit_inboxes(&self.connection, None)?;
         crate::storage_page_handoff::audit(&self.connection)?;
         crate::storage_snapshot_handoff::audit(&self.connection)?;
+        crate::storage_replica_schedule::audit_connection(&self.connection)?;
         crate::storage_retirement_unix::audit(&self.connection)?;
         crate::storage_retirement_unix::native::audit(&self.connection)?;
         if rows

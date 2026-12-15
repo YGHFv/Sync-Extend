@@ -131,24 +131,35 @@ fn fit_local_dashboard(mut value: serde_json::Value) -> (Option<serde_json::Valu
                 return (Some(value), "available");
             }
             Ok(_) => {
-                // Charge the final UTF-8 response, including the other owner
-                // observations. Preserve capabilities and inventory totals
-                // when a file sample must shrink to fit the control protocol.
-                let Some(local) = value
+                // Charge the entire final UTF-8 response. First shrink the file
+                // sample, then omit optional diagnostics as whole extensions;
+                // absence must not be mistaken for an empty checked sample.
+                if let Some(local) = value
                     .get_mut("observation")
                     .and_then(|observation| observation.get_mut("local"))
-                else {
-                    return (None, "over_limit");
-                };
-                let removed = local
-                    .get_mut("entries")
-                    .and_then(serde_json::Value::as_array_mut)
-                    .and_then(Vec::pop)
-                    .is_some();
-                if !removed {
-                    return (None, "over_limit");
+                {
+                    let removed = local
+                        .get_mut("entries")
+                        .and_then(serde_json::Value::as_array_mut)
+                        .and_then(Vec::pop)
+                        .is_some();
+                    if removed {
+                        local["entries_truncated"] = true.into();
+                        continue;
+                    }
+                    if local.as_object_mut()
+                        .and_then(|object| object.remove("diagnostic_details")).is_some()
+                    {
+                        continue;
+                    }
                 }
-                local["entries_truncated"] = true.into();
+                if value.get_mut("storage").and_then(|storage| storage.get_mut("actual"))
+                    .and_then(serde_json::Value::as_object_mut)
+                    .and_then(|object| object.remove("diagnostic_details")).is_some()
+                {
+                    continue;
+                }
+                return (None, "over_limit");
             }
             Err(_) => return (None, "unavailable"),
         }
@@ -254,6 +265,11 @@ pub fn observe_storage(node: &sync_extend_reconcile::StorageNode) {
                         "checked_chunks": value.checked_chunks,
                         "checked_bytes": value.checked_bytes,
                         "unavailable_chunks_count": value.unavailable_chunks.len(),
+                        "diagnostic_details": {
+                            "format_version": 1, "sample_limit": 1,
+                            "unavailable_chunks": value.unavailable_chunks.iter().take(1).collect::<Vec<_>>(),
+                            "unavailable_chunks_truncated": value.unavailable_chunks.len() > 1,
+                        },
                         "all_protected_chunks_checked": value.all_protected_chunks_checked,
                         "total_snapshot_reports": value.total_snapshot_reports,
                         "snapshot_reports_truncated": value.snapshot_reports_truncated,
@@ -332,6 +348,13 @@ pub fn observe_local_space(local: &LocalSpace) {
                         "snapshots_truncated": value.snapshots_truncated,
                         "conflict_admissions_count": value.conflict_admissions.len(),
                         "conflict_admissions_truncated": value.conflict_admissions_truncated,
+                        "diagnostic_details": {
+                            "format_version": 1, "sample_limit": 1,
+                            "conflicts": value.conflict_admissions.iter().take(1).collect::<Vec<_>>(),
+                            "conflicts_truncated": value.conflict_admissions_truncated || value.conflict_admissions.len() > 1,
+                            "unavailable_chunks": value.chunks.unavailable_chunks.iter().take(1).collect::<Vec<_>>(),
+                            "unavailable_chunks_truncated": value.chunks.unavailable_chunks.len() > 1,
+                        },
                         "chunks": {
                             "checked_chunks": value.chunks.checked_chunks,
                             "checked_bytes": value.chunks.checked_bytes,
@@ -610,3 +633,5 @@ pub fn serve(
     stream.write_all(&body)?;
     Ok(())
 }
+
+// Pure fitter behavior tests; no resource owner or listener is acquired.

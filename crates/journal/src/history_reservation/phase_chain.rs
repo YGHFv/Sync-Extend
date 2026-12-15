@@ -105,7 +105,7 @@ pub(super) fn insert(tx: &Transaction<'_>, exact_json: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
 pub(super) fn advance(
     tx: &Transaction<'_>,
     stored: &Stored,
@@ -265,6 +265,7 @@ pub(super) fn complete(
 ) -> Result<OriginalNativePhaseChain> {
     phase_evidence::validate_connection(tx)?;
     let stored: Stored = serde_json::from_str(reservation.exact_json())?;
+    if matches!(stored.version,5|6|7) { return Err(JournalError::Invariant("file chain rejects directory/delete purpose")); }
     let mut exact_phase_json = Vec::with_capacity(4);
     for sequence in 0..4 {
         let key = format!("{}{}.{sequence:04}", phase_evidence::PREFIX, stored.attempt);
@@ -335,12 +336,12 @@ pub(super) fn complete(
     })
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
 pub(super) fn is_cursor_row(row: &JournalStoredRow, attempt: &EntryId) -> bool {
     row.table() == "local_state" && row.primary_key() == [format!("{PREFIX}{attempt}")]
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(windows, target_os = "linux", all(target_os = "android", target_arch = "aarch64")))]
 pub(super) fn verify_live_prefix(
     connection: &Connection,
     reservation: &super::OriginalLocalHistoryReservation,
@@ -370,4 +371,134 @@ pub(super) fn verify_live_prefix(
         ));
     }
     Ok(())
+}
+
+/// Private issuance at original history COMMIT; persisted rows cannot mint it.
+pub struct OriginalNativeDirectoryPhaseChain {
+    attempt:EntryId, exact_phase_json:Vec<String>, exact_digest:ContentId,
+    intent_digest:ContentId, inode:(u64,u64), marker:(u64,u64), target_parent:(u64,u64),
+}
+impl OriginalNativeDirectoryPhaseChain {
+    pub fn original_attempt(&self)->&EntryId {&self.attempt}
+    pub fn exact_phase_json(&self)->&[String] {&self.exact_phase_json}
+    pub fn exact_digest(&self)->&ContentId {&self.exact_digest}
+    pub fn directory_identity(&self)->(u64,u64) {self.inode}
+    pub fn verify_original_directory(&self,intent:&[u8],inode:(u64,u64),marker:(u64,u64),target_parent:(u64,u64))->Result<()> {
+        if self.intent_digest!=ContentId::hash(intent) || self.inode!=inode || self.marker!=marker || self.target_parent!=target_parent
+            || self.exact_phase_json.len()!=4 || self.exact_digest!=ContentId::hash(&serde_json::to_vec(&(3u32,&self.attempt,&self.exact_phase_json))?) {
+            return Err(JournalError::Invariant("directory completed chain differs from live facts"));
+        } Ok(())
+    }
+}
+#[cfg(any(target_os="linux",all(target_os="android",target_arch="aarch64")))]
+pub(super) fn complete_directory(tx:&Transaction<'_>,reservation:&super::OriginalLocalHistoryReservation,observations:&RenameObservationMap)
+    ->Result<OriginalNativeDirectoryPhaseChain> {
+    super::directory::preflight(tx,sync_extend_core_model::limits::MAX_ENTRIES)?;
+    phase_evidence::validate_connection(tx)?;
+    validate_connection(tx)?;
+    let stored:Stored=serde_json::from_str(reservation.exact_json())?;
+    stored.validate(sync_extend_core_model::limits::MAX_ENTRIES)?;
+    if stored.version!=5 {return Err(JournalError::Invariant("directory chain purpose"));}
+    let issued=reservation.original_issued_phases.lock().map_err(|_|JournalError::Invariant("directory issued lock poisoned"))?;
+    verify_live_prefix(tx,reservation,&issued)?;
+    if issued.len()!=4 {return Err(JournalError::Invariant("directory complete requires four original phases"));}
+    let last:phase_evidence::Phase=serde_json::from_str(&issued[3])?;
+    let stage:phase_evidence::Phase=serde_json::from_str(&issued[2])?;
+    let inode=last.original_file_key.ok_or(JournalError::Invariant("directory completed inode absent"))?;
+    let lineage=stored.directory_lineage.as_ref().ok_or(JournalError::Invariant("directory completed lineage absent"))?;
+    let entry=stored.planned.entries.values().find(|e|e.path==stored.future_path).ok_or(JournalError::Invariant("directory planned entry absent"))?;
+    let actual=observations.entries.iter().find(|r|r.entry_id==entry.entry_id).ok_or(JournalError::Invariant("directory final observation absent"))?;
+    if last.version!=3 || stage.original_file_key!=Some(inode) || !last.original_create_slot_absent
+        || actual.observed.physical_identity!=ContentId::hash(format!("inode:{}:{}",inode.0,inode.1).as_bytes())
+        || actual.observed.single_link || actual.observed.local_metadata.is_some()
+        || stored.observations.entries.iter().any(|r|r.observed.physical_identity==actual.observed.physical_identity) {
+        return Err(JournalError::Invariant("directory final map differs from completed original chain"));
+    }
+    let exact_phase_json=issued.clone();
+    Ok(OriginalNativeDirectoryPhaseChain {attempt:stored.attempt.clone(),
+        exact_digest:ContentId::hash(&serde_json::to_vec(&(3u32,&stored.attempt,&exact_phase_json))?),
+        exact_phase_json,intent_digest:last.intent_digest,inode,marker:lineage.marker,target_parent:lineage.target_parent})
+}
+
+/// Issued only by the original Delete history transaction; no native authority.
+pub struct OriginalNativeDeletePhaseChain {
+    attempt:EntryId, exact_phase_json:Vec<String>, exact_digest:ContentId,
+    intent_digest:ContentId, old:(u64,u64),target_parent:(u64,u64),marker:(u64,u64),content:ContentId,bytes:u64,
+}
+impl OriginalNativeDeletePhaseChain {
+    pub fn original_attempt(&self)->&EntryId {&self.attempt}
+    pub fn exact_phase_json(&self)->&[String] {&self.exact_phase_json}
+    pub fn exact_digest(&self)->&ContentId {&self.exact_digest}
+    pub fn verify_original_delete(&self,intent:&[u8],old:(u64,u64),target_parent:(u64,u64),marker:(u64,u64),content:&ContentId,bytes:u64)->Result<()> {
+        if self.intent_digest!=ContentId::hash(intent) || self.old!=old || self.target_parent!=target_parent
+            || self.marker!=marker || &self.content!=content || self.bytes!=bytes || self.exact_phase_json.len()!=4
+            || self.exact_digest!=ContentId::hash(&serde_json::to_vec(&(4u32,&self.attempt,&self.exact_phase_json))?) {
+            return Err(JournalError::Invariant("delete completed chain differs from original facts"));
+        } Ok(())
+    }
+}
+#[cfg(any(target_os="linux",all(target_os="android",target_arch="aarch64")))]
+pub(super) fn complete_delete(tx:&Transaction<'_>,reservation:&super::OriginalLocalHistoryReservation,observations:&RenameObservationMap)
+    ->Result<OriginalNativeDeletePhaseChain> {
+    super::file_delete::preflight(tx,sync_extend_core_model::limits::MAX_ENTRIES,Some(&reservation.attempt))?;
+    phase_evidence::validate_connection(tx)?;validate_connection(tx)?;
+    let stored:Stored=serde_json::from_str(reservation.exact_json())?;
+    stored.validate(sync_extend_core_model::limits::MAX_ENTRIES)?;
+    if stored.version!=6 {return Err(JournalError::Invariant("delete chain purpose"));}
+    let issued=reservation.original_issued_phases.lock().map_err(|_|JournalError::Invariant("delete issued lock poisoned"))?;
+    verify_live_prefix(tx,reservation,&issued)?;
+    if issued.len()!=4 {return Err(JournalError::Invariant("delete requires four original phases"));}
+    let l=stored.delete_lineage.as_ref().ok_or(JournalError::Invariant("delete completed lineage absent"))?;
+    let last:phase_evidence::Phase=serde_json::from_str(&issued[3])?;
+    let mut expected=stored.observations.clone();expected.scope.prior_snapshot=stored.planned.root()?;
+    expected.entries.retain(|r|r.entry_id!=l.entry_id);
+    observations.validate(&stored.planned,sync_extend_core_model::limits::MAX_ENTRIES)?;
+    if observations!=&expected || last.version!=4 || !last.original_create_slot_absent
+        || last.original_file_key!=Some(l.old) || last.original_parent_key!=Some(l.marker)
+        || last.payload_digest.as_ref()!=Some(&l.content) || last.payload_bytes!=l.bytes {
+        return Err(JournalError::Invariant("delete final map or complete phase differs"));
+    }
+    let exact_phase_json=issued.clone();
+    Ok(OriginalNativeDeletePhaseChain {attempt:stored.attempt.clone(),
+        exact_digest:ContentId::hash(&serde_json::to_vec(&(4u32,&stored.attempt,&exact_phase_json))?),
+        exact_phase_json,intent_digest:last.intent_digest,old:l.old,target_parent:l.target_parent,marker:l.marker,content:l.content.clone(),bytes:l.bytes})
+}
+
+/// Original transaction issuance only. JSON and hashes cannot mint this type.
+pub struct OriginalNativeCopyPhaseChain {
+    attempt:EntryId,exact_phase_json:Vec<String>,exact_digest:ContentId,intent_digest:ContentId,
+    source:(u64,u64),new:(u64,u64),source_parent:(u64,u64),target_parent:(u64,u64),content:ContentId,bytes:u64,
+}
+impl OriginalNativeCopyPhaseChain {
+    pub fn original_attempt(&self)->&EntryId{&self.attempt}
+    pub fn exact_phase_json(&self)->&[String]{&self.exact_phase_json}
+    pub fn exact_digest(&self)->&ContentId{&self.exact_digest}
+    pub fn verify_original_copy(&self,intent:&[u8],source:(u64,u64),new:(u64,u64),source_parent:(u64,u64),target_parent:(u64,u64),content:&ContentId,bytes:u64)->Result<()> {
+        if self.intent_digest!=ContentId::hash(intent)||self.source!=source||self.new!=new||source==new
+            ||self.source_parent!=source_parent||self.target_parent!=target_parent||&self.content!=content||self.bytes!=bytes
+            ||self.exact_phase_json.len()!=4||self.exact_digest!=ContentId::hash(&serde_json::to_vec(&(5u32,&self.attempt,&self.exact_phase_json))?) {
+            return Err(JournalError::Invariant("copy completed chain differs from original facts"));
+        } Ok(())
+    }
+}
+#[cfg(any(target_os="linux",all(target_os="android",target_arch="aarch64")))]
+pub(super) fn complete_copy(tx:&Transaction<'_>,r:&super::OriginalLocalHistoryReservation,observations:&RenameObservationMap)->Result<OriginalNativeCopyPhaseChain> {
+    let max=sync_extend_core_model::limits::MAX_ENTRIES;
+    super::file_copy::preflight(tx,max,Some(&r.attempt))?;phase_evidence::validate_connection(tx)?;validate_connection(tx)?;
+    let s:Stored=serde_json::from_str(r.exact_json())?;s.validate(max)?;
+    if s.version!=7 {return Err(JournalError::Invariant("copy chain purpose"));}
+    let issued=r.original_issued_phases.lock().map_err(|_|JournalError::Invariant("copy issued lock poison"))?;
+    verify_live_prefix(tx,r,&issued)?;
+    if issued.len()!=4 {return Err(JournalError::Invariant("copy needs four original phases"));}
+    let l=s.copy_lineage.as_ref().ok_or(JournalError::Invariant("copy completed lineage absent"))?;
+    let f=super::file_copy::source_file(&s.baseline,&l.source_entry_id)?;
+    let last:phase_evidence::Phase=serde_json::from_str(&issued[3])?;
+    let new=last.original_file_key.ok_or(JournalError::Invariant("copy published inode absent"))?;
+    if last.version!=5||!last.original_create_slot_absent||observations!=&super::file_copy::final_observations(&s,new,max)? {
+        return Err(JournalError::Invariant("copy final map or phase differs"));
+    }
+    let exact_phase_json=issued.clone();Ok(OriginalNativeCopyPhaseChain {attempt:s.attempt.clone(),
+        exact_digest:ContentId::hash(&serde_json::to_vec(&(5u32,&s.attempt,&exact_phase_json))?),exact_phase_json,
+        intent_digest:last.intent_digest,source:l.source_before.identity,new,source_parent:l.source_parent,target_parent:l.target_parent,
+        content:f.content_id.clone(),bytes:f.length})
 }

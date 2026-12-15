@@ -12,38 +12,8 @@ impl StorageNode {
         intent: &sync_extend_core_model::storage_retirement_unix::UnixStorageRetirementIntent,
         disposition: sync_extend_journal::UnixStorageRetirementNativeDisposition,
     ) -> Result<LinuxStorageRetirementNativeTerminal<'_>> {
-        self.verify_storage()?;
-        self.cas.retirement_owner_observation()?;
-        let reference = sync_extend_core_model::ChunkRef {
-            content_id: intent.content_id.clone(),
-            length: intent.expected_original.length,
-        };
-        let activation = sync_extend_core_model::EntryId::random()?;
-        let terminal = self.journal.execute_unix_storage_retirement_intent(
-            intent,
-            &self.config,
-            &self.device,
-            &activation,
-            disposition,
-            || {
-                now_ms().map_err(|error| {
-                    sync_extend_journal::JournalError::Io(std::io::Error::other(error.to_string()))
-                })
-            },
-            |exclusive| {
-                self.cas
-                    .inspect_retirement_original(exclusive, &reference)
-                    .map_err(|error| {
-                        sync_extend_journal::JournalError::Io(std::io::Error::other(
-                            error.to_string(),
-                        ))
-                    })
-            },
-        )?;
-        Ok(LinuxStorageRetirementNativeTerminal {
-            node: self,
-            original: Some(terminal),
-        })
+        let _=(intent,disposition);
+        Err(ReconcileError::Invariant("fresh Unix retirement requires owning custody"))
     }
 
     #[cfg(target_os = "linux")]
@@ -59,27 +29,8 @@ impl StorageNode {
         &self,
         intent: &sync_extend_core_model::storage_retirement_unix::UnixStorageRetirementIntent,
     ) -> Result<sync_extend_journal::UnixStorageRetirementAdmission> {
-        use crate::storage_retirement_inspection::combine_unix;
-        self.verify_storage()?;
-        self.cas.retirement_owner_observation()?;
-        let reference = sync_extend_core_model::ChunkRef {
-            content_id: intent.content_id.clone(),
-            length: intent.expected_original.length,
-        };
-        let (held, admitted) = self.journal.with_unix_storage_retirement_intent(
-            intent,
-            &self.config,
-            &self.device,
-            now_ms,
-            |exclusive| self.cas.inspect_retirement_original(exclusive, &reference),
-        )?;
-        let (coordination, original) = held.ok_or(ReconcileError::Invariant(
-            "fresh Unix intent must retain its actual original inspection",
-        ))?;
-        combine_unix(
-            Ok(admitted),
-            self.close_unix_retirement_original(coordination, original),
-        )
+        let _=intent;
+        Err(ReconcileError::Invariant("fresh Unix retirement requires owning custody"))
     }
 
     #[cfg(target_os = "linux")]
@@ -108,27 +59,7 @@ impl StorageNode {
         &self,
         request: &sync_extend_core_model::storage_retirement_unix::UnixStorageRetirementRequest,
     ) -> Result<sync_extend_journal::UnixStorageRetirementAdmission> {
-        use crate::storage_retirement_inspection::combine_unix;
-        self.verify_storage()?;
-        self.cas.retirement_owner_observation()?;
-        let reference = sync_extend_core_model::ChunkRef {
-            content_id: request.content_id.clone(),
-            length: request.binding.length,
-        };
-        let (held, admitted) = self.journal.with_unix_storage_retirement_admission(
-            request,
-            &self.config,
-            &self.device,
-            now_ms,
-            |exclusive| self.cas.inspect_retirement_original(exclusive, &reference),
-        )?;
-        let closed = match held {
-            Some((coordination, original)) => {
-                self.close_unix_retirement_original(coordination, original)
-            }
-            None => Ok(()),
-        };
-        combine_unix(Ok(admitted), closed)
+        self.replay_unix_storage_retirement(request)
     }
 
     #[cfg(target_os = "linux")]
@@ -331,4 +262,71 @@ impl LinuxStorageRetirementNativeTerminal<'_> {
         }
         result
     }
+}
+
+#[cfg(target_os="linux")]
+pub type LinuxUnixRetirementFailure=sync_extend_journal::UnixRetirementFailure<crate::storage_node::UnixRetirementNodeContext,ReconcileError>;
+#[cfg(target_os="linux")]
+#[must_use="explicitly close admission children or retain the actual owner"]
+pub struct LinuxOwnedUnixRetirementAdmission {owner:sync_extend_journal::OwnedUnixRetirement<crate::storage_node::UnixRetirementNodeContext>,admission:sync_extend_journal::UnixStorageRetirementAdmission}
+#[cfg(target_os="linux")]
+#[must_use="explicitly close/release original native witnesses"]
+pub struct LinuxOwnedUnixRetirementTerminal {original:sync_extend_journal::OwnedUnixRetirementNativeTerminal<crate::storage_node::UnixRetirementNodeContext>}
+#[cfg(target_os="linux")]
+impl StorageNode {
+ pub fn admit_unix_storage_retirement_intent_retaining(self,intent:&sync_extend_core_model::storage_retirement_unix::UnixStorageRetirementIntent,budget:sync_extend_platform_fs::LinuxStorageCloseBudget)
+ ->std::result::Result<LinuxOwnedUnixRetirementAdmission,LinuxUnixRetirementFailure>{
+    let owner=self.into_retirement_owner(budget)?;let config=owner.context().config.clone();let device=owner.context().device.clone();
+    let reference=sync_extend_core_model::ChunkRef{content_id:intent.content_id.clone(),length:intent.expected_original.length};
+    let(owner,admission)=owner.admit_intent(intent,&config,&device,now_ms,|context,exclusive,retained|{
+        context.cas.retirement_owner_observation()?;context.cas.inspect_retirement_original_retaining(exclusive,&reference,retained)
+    }).map_err(|failure|{failure.context().cas.retirement_failure(failure.first_error());failure})?;
+    Ok(LinuxOwnedUnixRetirementAdmission{owner,admission})
+ }
+ pub fn admit_unix_storage_retirement_retaining(self,request:&sync_extend_core_model::storage_retirement_unix::UnixStorageRetirementRequest,budget:sync_extend_platform_fs::LinuxStorageCloseBudget)
+ ->std::result::Result<LinuxOwnedUnixRetirementAdmission,LinuxUnixRetirementFailure>{
+    let owner=self.into_retirement_owner(budget)?;let config=owner.context().config.clone();let device=owner.context().device.clone();
+    let reference=sync_extend_core_model::ChunkRef{content_id:request.content_id.clone(),length:request.binding.length};
+    let(owner,admission)=owner.admit_request(request,&config,&device,now_ms,|context,exclusive,retained|{
+        context.cas.retirement_owner_observation()?;context.cas.inspect_retirement_original_retaining(exclusive,&reference,retained)
+    }).map_err(|failure|{failure.context().cas.retirement_failure(failure.first_error());failure})?;
+    Ok(LinuxOwnedUnixRetirementAdmission{owner,admission})
+ }
+ pub fn execute_unix_storage_retirement_intent_retaining(self,intent:&sync_extend_core_model::storage_retirement_unix::UnixStorageRetirementIntent,disposition:sync_extend_journal::UnixStorageRetirementNativeDisposition,budget:sync_extend_platform_fs::LinuxStorageCloseBudget)
+ ->std::result::Result<LinuxOwnedUnixRetirementTerminal,LinuxUnixRetirementFailure>{
+    let owner=self.into_retirement_owner(budget)?;let config=owner.context().config.clone();let device=owner.context().device.clone();
+    // Random activation failure is evaluated inside the owned invocation.
+    let activation=match sync_extend_core_model::EntryId::random(){Ok(a)=>a,Err(error)=>return Err(owner.refuse(ReconcileError::from(error)))};
+    let reference=sync_extend_core_model::ChunkRef{content_id:intent.content_id.clone(),length:intent.expected_original.length};
+    let original=owner.execute_intent(intent,&config,&device,&activation,disposition,now_ms,|context,exclusive,retained|{
+        context.cas.retirement_owner_observation()?;context.cas.inspect_retirement_original_retaining(exclusive,&reference,retained)
+    }).map_err(|failure|{failure.context().cas.retirement_failure(failure.first_error());failure})?;
+    Ok(LinuxOwnedUnixRetirementTerminal{original})
+ }
+}
+#[cfg(target_os="linux")]
+impl LinuxOwnedUnixRetirementAdmission{
+ pub fn observation(&self)->&sync_extend_journal::UnixStorageRetirementAdmission{&self.admission}
+ pub fn close_retaining(self,budget:sync_extend_platform_fs::LinuxStorageCloseBudget)->std::result::Result<StorageNode,sync_extend_journal::UnixRetirementFailure<crate::storage_node::UnixRetirementNodeContext,sync_extend_journal::JournalError>>{
+    let(journal,context)=self.owner.close_admission_children_retaining(budget).map_err(|failure|{failure.context().cas.retirement_failure(failure.first_error());failure})?;
+    Ok(StorageNode::from_retirement_owner(journal,context))
+ }
+}
+#[cfg(target_os="linux")]
+impl LinuxOwnedUnixRetirementTerminal{
+ pub fn observation_retaining(self)->std::result::Result<(Self,sync_extend_journal::UnixStorageRetirementNativeState),LinuxUnixRetirementFailure>{
+    if let Err(first)=self.original.context().cas.retirement_owner_observation(){return Err(self.original.refuse(first));}
+    let(original,state)=self.original.observation_retaining().map_err(|failure|{
+        failure.context().cas.retirement_failure(failure.first_error());
+        failure.map_error(ReconcileError::from)
+    })?;
+    Ok((Self{original},state))
+ }
+ pub fn release_retaining(self)->std::result::Result<(Self,sync_extend_journal::UnixStorageRetirementNativeState),LinuxUnixRetirementFailure>{
+    let(original,state)=self.original.release_retaining(now_ms).map_err(|failure|{failure.context().cas.retirement_failure(failure.first_error());failure})?;
+    Ok((Self{original},state))
+ }
+ pub fn close_retaining(self,budget:sync_extend_platform_fs::LinuxStorageCloseBudget)->std::result::Result<StorageNode,sync_extend_journal::UnixRetirementFailure<crate::storage_node::UnixRetirementNodeContext,sync_extend_journal::JournalError>>{
+    let(journal,context)=self.original.close_retaining(budget).map_err(|failure|{failure.context().cas.retirement_failure(failure.first_error());failure})?;Ok(StorageNode::from_retirement_owner(journal,context))
+ }
 }

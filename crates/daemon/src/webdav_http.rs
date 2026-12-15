@@ -13,6 +13,8 @@ pub struct Connection {
     timeout: Duration,
     body_started: bool,
     pub response_started: bool,
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    original_owner_deadline: Option<Instant>,
 }
 
 enum Transport {
@@ -110,6 +112,8 @@ impl Connection {
             timeout,
             body_started: false,
             response_started: false,
+            #[cfg(all(target_os="android",target_arch="aarch64"))]
+            original_owner_deadline: None,
         })
     }
 
@@ -133,7 +137,10 @@ impl Connection {
         // Local admission and durable baseline work do not consume network
         // reception time. Start exactly one bounded body phase after admission;
         // individual reads never extend this deadline.
-        self.stream.socket().deadline = Instant::now() + self.timeout;
+        let deadline=Instant::now()+self.timeout;
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        let deadline=self.original_owner_deadline.map_or(deadline,|original|original.min(deadline));
+        self.stream.socket().deadline = deadline;
         self.body_started = true;
         Ok(())
     }
@@ -141,7 +148,10 @@ impl Connection {
         if !self.response_started {
             // Durable native commit is not network reception. Reserve one
             // bounded response phase so a committed write can return its receipt.
-            self.stream.socket().deadline = Instant::now() + self.timeout;
+            let deadline=Instant::now()+self.timeout;
+            #[cfg(all(target_os="android",target_arch="aarch64"))]
+            let deadline=self.original_owner_deadline.map_or(deadline,|original|original.min(deadline));
+            self.stream.socket().deadline = deadline;
             self.response_started = true;
         }
     }
@@ -170,6 +180,42 @@ impl Connection {
                 Ok(0) | Err(_) => break,
                 Ok(count) => remaining -= count,
             }
+        }
+    }
+
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    pub(crate) fn bind_android_original_deadline(&mut self,deadline:Instant)->io::Result<()> {
+        if self.original_owner_deadline.is_some()||Instant::now()>=deadline {
+            return Err(io::Error::other("Android connection original deadline already bound or expired"));
+        }
+        self.original_owner_deadline=Some(deadline);
+        let current=self.stream.socket().deadline;
+        self.stream.socket().deadline=current.min(deadline);Ok(())
+    }
+
+    /// The dedicated owner permits only plaintext loopback. Transfer and close
+    /// the actual socket after bounded response drain, before its final receipt.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    pub(crate) fn close_android_original(mut self)->Result<sync_extend_platform_fs::ClosedUnixOriginalResources,
+        sync_extend_platform_fs::UnixOriginalResourceCloseFailure> {
+        self.finish_response_and_drain();
+        self.close_android_original_without_drain()
+    }
+
+    /// Only the explicit owner calls this after a successful zero-body OPTIONS.
+    /// Transfer the same original socket once; never read an EOF or another
+    /// request beyond its declared empty body. A shutdown is not a close fact.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    pub(crate) fn close_android_original_without_drain(mut self)->Result<sync_extend_platform_fs::ClosedUnixOriginalResources,
+        sync_extend_platform_fs::UnixOriginalResourceCloseFailure> {
+        match std::mem::replace(&mut self.stream,Transport::Closed){
+            Transport::Plain(socket)=>sync_extend_platform_fs::close_android_original_tcp_stream(socket.stream),
+            Transport::Tls(stream)=>{
+                // This is not an admitted TLS path. Still explicitly close its
+                // real socket; no silently dropped transport FD is permitted.
+                sync_extend_platform_fs::close_android_original_tcp_stream(stream.sock.stream)
+            }
+            Transport::Closed=>unreachable!("Android original connection consumed once"),
         }
     }
 }

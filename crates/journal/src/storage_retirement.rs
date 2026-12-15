@@ -206,9 +206,10 @@ fn retained_scope_validated(
     archived: Option<&sync_extend_core_model::storage_node::ArchivedUnixStoragePolicy<'_>>,
     source: Option<&sync_extend_core_model::storage_node::ArchivedSourceStoragePolicy<'_>>,
 ) -> Result<()> {
+    crate::storage_replica_schedule::require_retirement_allowed(connection, object.storage_id)?;
     let identity: Vec<(String, String)> = connection
-        .prepare("SELECT key,value FROM main.local_state ORDER BY key")?
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .prepare("SELECT key,value FROM main.local_state WHERE instr(key,?1)!=1 ORDER BY key LIMIT 4")?
+        .query_map([crate::storage_replica_schedule::PREFIX], |r| Ok((r.get(0)?, r.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
     if identity
         != [

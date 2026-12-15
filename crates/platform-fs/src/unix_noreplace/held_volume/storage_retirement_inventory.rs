@@ -302,6 +302,7 @@ pub(super) fn bounded_inventory_with_budget(
         super::check_inventory_budget(budget)?;
         validate_hex(&shard, 2)?;
         let original = open_directory_at(&graph.objects, &name(&shard)?)?;
+        let original=super::retirement_auxiliary_file(original);
         same_image(&original, &graph.owner, true)?;
         result.shard_entries += 1;
         let known = prefixes

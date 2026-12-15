@@ -161,6 +161,7 @@ pub(crate) fn validate_rows(rows: &[crate::JournalStoredRow]) -> Result<()> {
         {
             let stored: Stored = serde_json::from_str(field(pending, "value")?)?;
             if stored.attempt == terminal.body.attempt {
+                if stored.version==7 { return Err(JournalError::Invariant("legacy cancellation/cleanup refuses COPY purpose")); }
                 return Err(JournalError::Invariant(
                     "original history attempt is pending and cancelled",
                 ));
@@ -237,6 +238,7 @@ pub(crate) fn validate_connection(
         if let Some(json) = pending {
             let stored: Stored = serde_json::from_str(&json)?;
             if stored.attempt == terminal.body.attempt {
+                if stored.version==7 { return Err(JournalError::Invariant("legacy cancellation/cleanup refuses COPY purpose")); }
                 return Err(JournalError::Invariant(
                     "original history attempt has two states",
                 ));
@@ -270,6 +272,7 @@ impl Journal {
             ));
         }
         let stored: Stored = serde_json::from_str(&reservation.exact_json)?;
+        if stored.version==7 { return Err(JournalError::Invariant("legacy cancellation/cleanup refuses COPY purpose")); }
         stored.validate(max)?;
         if stored.baseline != *unchanged
             || stored.attempt != reservation.attempt

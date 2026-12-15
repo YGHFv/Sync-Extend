@@ -299,11 +299,17 @@ fn original_identity_inner(
     match (state(rows, "worktree")?, state(rows, "storage_role")?) {
         (Some(worktree), None) => validate_worktree(worktree, rows)?,
         (None, Some("storage-v1")) => {
+            // The family is completely validated before its keys are separated
+            // from the immutable identity. These held descriptions are not
+            // portable identity, an issuer, or source CAS references.
+            crate::storage_replica_schedule::audit_rows(rows)?;
             let actual: Vec<_> = rows
                 .iter()
                 .filter(|row| row.table() == "local_state")
                 .map(|row| text(row, "key"))
-                .collect::<Result<_>>()?;
+                .collect::<Result<Vec<_>>>()?
+                .into_iter().filter(|name| !name.starts_with(crate::storage_replica_schedule::PREFIX))
+                .collect();
             let mut expected = vec!["device_id", "space_id", "storage_role"];
             if let Some(value) = state(rows, crate::STORAGE_DEPLOYMENT_GENERATION_KEY)? {
                 crate::StorageDeploymentGeneration::decode_original(value)?;
@@ -635,6 +641,7 @@ pub(crate) fn typed_local_state(
     rows: &[JournalStoredRow],
     native_finals: &[crate::OriginalLinuxNativeFinalDiagnostic],
 ) -> Result<()> {
+    crate::storage_replica_schedule::audit_rows(rows)?;
     let finals: BTreeMap<_, _> = native_finals
         .iter()
         .map(|value| (value.transaction_id.as_str(), value))
@@ -657,6 +664,12 @@ pub(crate) fn typed_local_state(
                 let _: SpaceId = value.parse()?;
             }
             crate::history_reservation::KEY | crate::read_lease::recovery_hold::KEY => (),
+            _ if name.starts_with(crate::storage_replica_schedule::PREFIX) => {
+                if state(rows, "storage_role")? != Some("storage-v1")
+                    || state(rows, "worktree")?.is_some() {
+                    return Err(invalid("replica schedule requires storage-only original identity"));
+                }
+            }
             _ if name.starts_with("original.local-history.cancelled.v1.")
                 || name.starts_with("original.native-create.liability.v1.")
                 || name.starts_with("original.native-create.cursor.v1.")
@@ -861,6 +874,17 @@ fn local_anchor(
                 format!("{}{owner}", crate::unix_recovered_retention::RETAIN),
                 "reference_reservation",
             )
+        }
+        _ if name.starts_with(crate::storage_replica_schedule::PREFIX) => {
+            // typed_local_state already validated this complete family. Every
+            // schedule row is held under its immutable plan, never transported
+            // as active identity or scanned into fabricated source CAS pins.
+            let tail = name.strip_prefix(crate::storage_replica_schedule::PREFIX)
+                .ok_or(invalid("replica schedule source owner prefix"))?;
+            let (id, _) = tail.split_once('.').ok_or(invalid("replica schedule source owner key"))?;
+            let id: EntryId = id.parse()?;
+            (format!("{}{}.plan", crate::storage_replica_schedule::PREFIX, id.as_str()),
+                "storage_replica_schedule_description")
         }
         _ => return Err(invalid("native history local state owner adapter absent")),
     };
@@ -2526,6 +2550,16 @@ pub(crate) fn migrate_schema75_owned<C: crate::sqlite_mutation::SqliteMutation>(
 
 /// Rebuild only the registered catalog; all source rows, holds and original
 /// cells retain the existing bounded atomic before/after comparison.
+pub(super) fn migrate_schema78(database:&mut Connection)->Result<()> {
+    migrate_schema78_owned(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database))
+}
+pub(crate) fn migrate_schema78_owned<C: crate::sqlite_mutation::SqliteMutation>(database:&mut C)->Result<()> {
+    migrate_registered_catalog(database,77,78,journal_sql!("migration-078.sql"),None)
+}
+pub(super) fn migrate_schema78_before(database:&mut Connection,deadline:std::time::Instant,max_vm_instructions:u64)->Result<()> {
+    if max_vm_instructions<1_000 || std::time::Instant::now()>=deadline {return Err(invalid("portable migration original budget exhausted"));}
+    migrate_registered_catalog(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database),77,78,journal_sql!("migration-078.sql"),Some((deadline,max_vm_instructions)))
+}
 pub(super) fn migrate_schema77(database:&mut Connection)->Result<()> {
     migrate_schema77_owned(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database))
 }
@@ -2545,7 +2579,13 @@ pub(crate) fn migrate_schema76_owned<C: crate::sqlite_mutation::SqliteMutation>(
 
 #[cfg(windows)]
 pub(crate) fn prepare_windows_schema76(database: &mut Connection) -> Result<()> {
-    migrate_registered_catalog(&mut crate::sqlite_mutation::OrdinarySqliteMutation(database), 77, 76, journal_sql!("migration-076.sql"), None)
+    let version:u32=database.pragma_query_value(None,"user_version",|row|row.get(0))?;
+    let mut owned=crate::sqlite_mutation::OrdinarySqliteMutation(database);
+    match version {
+        77=>migrate_registered_catalog(&mut owned,77,76,journal_sql!("migration-076.sql"),None),
+        78=>migrate_registered_catalog(&mut owned,78,76,journal_sql!("schema-078-to-076.sql"),None),
+        _=>Err(invalid("explicit schema77/78 to76 predecessor required")),
+    }
 }
 
 /// An independent memory-copy caller may reduce the migration budget only.
@@ -2669,16 +2709,21 @@ fn migrate_registered_catalog<C: crate::sqlite_mutation::SqliteMutation>(
             tx.pragma_query_value(Some("temp"), "page_size", |r| crate::sql_u64(r, 0))?;
         let registry = NativeHistoryFamilyRegistry::for_database(&tx, from)?;
         catalog(&tx, registry)?;
-        if (from, to) == (77, 76) {
+        if matches!((from,to),(77,76)|(78,76)) {
             let incompatible: bool = tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM native_history_hold_retirements)
                     OR EXISTS(SELECT 1 FROM unix_original_maintenance_steps)
                     OR EXISTS(SELECT 1 FROM unix_original_cas_disposals)
-                    OR EXISTS(SELECT 1 FROM native_history_sources WHERE source_schema=77)",
+                    OR EXISTS(SELECT 1 FROM native_history_sources WHERE source_schema IN (77,78))",
                 [], |row| row.get(0),
             )?;
             if incompatible {
-                return Err(invalid("schema 76 cannot represent the retained schema 77 history"));
+                return Err(invalid("schema 76 cannot represent the retained schema 77/78 history"));
+            }
+            if from==78 {
+                let schedules:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM main.local_state WHERE instr(key,?1)=1)",
+                    [crate::storage_replica_schedule::PREFIX],|row|row.get(0))?;
+                if schedules {return Err(invalid("schema 76 compatibility refuses retained schema78 schedules"));}
             }
         }
         reject_legacy_storage_generation(&tx, from)?;
@@ -2703,7 +2748,8 @@ fn migrate_registered_catalog<C: crate::sqlite_mutation::SqliteMutation>(
         let copy_tables = super::native_history_persistence::schema::TABLES;
         let copy_rows = before
             .iter()
-            .filter(|row| copy_tables.iter().any(|table| table.name == row.table()))
+            .filter(|row| copy_tables.iter().any(|table| table.name == row.table())
+                || (from,to)==(77,78) && row.table()=="native_history_hold_retirements")
             .collect::<Vec<_>>();
         let copy_bytes = copy_rows
             .iter()
@@ -2781,7 +2827,7 @@ fn migrate_registered_catalog<C: crate::sqlite_mutation::SqliteMutation>(
                 }
             }
         }
-        if (from, to) == (77, 76) {
+        if (from,to)==(77,76) {
             // The same IMMEDIATE transaction proved these tables empty. Their immutable
             // triggers disappear with the tables, before rebuilding the referenced holds.
             tx.execute_batch("DROP TABLE native_history_hold_retirements;
@@ -2793,12 +2839,7 @@ fn migrate_registered_catalog<C: crate::sqlite_mutation::SqliteMutation>(
         catalog(&tx, after_registry)?;
         integrity(&tx)?;
         let after = read_complete_rows(&tx, after_registry, bounds)?;
-        if before.len() != after.len()
-            || before
-                .iter()
-                .zip(&after)
-                .any(|(a, b)| a.table() != b.table() || a.fingerprint() != b.fingerprint())
-        {
+        if before != after {
             return Err(invalid("retention migration original typed rows changed"));
         }
         crate::deletion_retention::validate_schema(&tx)?;

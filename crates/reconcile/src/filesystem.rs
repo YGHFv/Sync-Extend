@@ -308,6 +308,16 @@ impl PathIdentity {
     }
 
     pub(crate) fn verify(&self, path: &Path) -> Result<()> {
+        #[cfg(target_os="linux")]
+        if sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure::auxiliary_active(){
+            use std::os::unix::fs::MetadataExt;
+            check_ancestors(path)?;
+            return Ok(sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure::auxiliary_with_file(File::open(path)?,|observer|{
+                let original=self.handle.as_file().metadata()?;let actual=observer.metadata()?;
+                let physical=ContentId::hash(format!("inode:{}:{}",actual.dev(),actual.ino()).as_bytes());
+                if original.dev()!=actual.dev()||original.ino()!=actual.ino()||self.physical!=physical{return Err(std::io::Error::other("storage path original identity differs"));}Ok(())
+            })?);
+        }
         check_ancestors(path)?;
         if self.handle != Handle::from_path(path)? || self.physical != physical_identity(path)? {
             return Err(ReconcileError::Unstable);

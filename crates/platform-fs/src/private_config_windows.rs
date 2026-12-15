@@ -202,6 +202,9 @@ impl WindowsPrivateConfig {
         let mut stage: Option<WindowsProtectedArtifactCreator> = None;
         let mut backup: Option<WindowsProtectedArtifactCreator> = None;
         let mut backup_path = None;
+        let mut staged_custody = None;
+        let mut backup_custody = None;
+        let mut early_close_uncertain = false;
         let operation = (|| -> io::Result<()> {
             self.verify()?;
             if expected != self.bytes || next.is_empty() || next.len() > MAX_CONFIG {
@@ -210,26 +213,41 @@ impl WindowsPrivateConfig {
             let mut random = [0u8; 16]; getrandom::fill(&mut random).map_err(io::Error::other)?;
             let suffix: String = random.iter().map(|value| format!("{value:02x}")).collect();
             let backup_name = format!(".sync-extend-backup-{suffix}");
-            let mut original = self.parent.create_new(&backup_name).map_err(|failure| {
-                if let Some(created) = failure.original_created {
-                    if let Err(close) = created.close_retaining() { let _ = close.retain_and_report(); }
+            let mut original = match self.parent.create_new(&backup_name) {
+                Ok(created) => created,
+                Err(failure) => {
+                    if let Some(created) = failure.original_created {
+                        backup_custody = Some(WindowsPrivateConfigPartialArtifact {
+                            created_at:self.parent.path().join(&backup_name), original_key:created.observed_key().ok() });
+                        if let Err(close) = created.close_retaining() { early_close_uncertain = true; let _ = close.retain_and_report(); }
+                    }
+                    return Err(failure.error);
                 }
-                failure.error
-            })?;
+            };
             backup_path = Some(self.parent.path().join(&backup_name));
+            backup_custody = Some(WindowsPrivateConfigPartialArtifact {
+                created_at:self.parent.path().join(&backup_name), original_key:Some(original.key()) });
             if let Err(error) = original.write_and_sync(expected) {
-                if let Err(close) = original.close_retaining() { let _ = close.retain_and_report(); }
+                if let Err(close) = original.close_retaining() { early_close_uncertain = true; let _ = close.retain_and_report(); }
                 return Err(error);
             }
             // Keep the original exclusive CREATE HANDLE; no unreported
             // close/reopen handoff is needed for this private backup.
             backup = Some(original);
-            stage = Some(self.parent.create_new(&format!(".sync-extend-new-{suffix}")).map_err(|failure| {
-                if let Some(created) = failure.original_created {
-                    if let Err(close) = created.close_retaining() { let _ = close.retain_and_report(); }
+            let stage_name = format!(".sync-extend-new-{suffix}");
+            stage = Some(match self.parent.create_new(&stage_name) {
+                Ok(created) => created,
+                Err(failure) => {
+                    if let Some(created) = failure.original_created {
+                        staged_custody = Some(WindowsPrivateConfigPartialArtifact {
+                            created_at:self.parent.path().join(&stage_name), original_key:created.observed_key().ok() });
+                        if let Err(close) = created.close_retaining() { early_close_uncertain = true; let _ = close.retain_and_report(); }
+                    }
+                    return Err(failure.error);
                 }
-                failure.error
-            })?);
+            });
+            staged_custody = Some(WindowsPrivateConfigPartialArtifact {
+                created_at:self.parent.path().join(&stage_name), original_key:Some(stage.as_ref().expect("retained stage").key()) });
             let staged = stage.as_mut().expect("created stage retained");
             staged.write_and_sync(next)?;
             backup.as_ref().expect("original backup retained").verify_bytes(expected)?;
@@ -253,7 +271,7 @@ impl WindowsPrivateConfig {
             if let Some(backup) = backup { close.append_result(backup.close_retaining()); }
             let close_uncertain = if let Err(failure) = close.finish() { let _ = failure.retain_and_report(); true } else { false };
             return Err(WindowsPrivateConfigReplaceFailure { error, may_have_committed: attempted,
-                original_close_uncertain: close_uncertain, backup: backup_path });
+                original_close_uncertain: close_uncertain || early_close_uncertain, backup: backup_path, staged_custody, backup_custody });
         }
         Ok(WindowsPrivateConfigReplacement { stage: stage.expect("successful stage retained"),
             backup: backup.expect("successful backup retained"), backup_path: backup_path.expect("backup path retained"),
@@ -266,11 +284,19 @@ impl WindowsPrivateConfig {
     }
 }
 
+/// Original CREATE custody; created_at is not a claim that the named slot is
+/// still current after an attempted rename. No path-based cleanup authority.
+pub struct WindowsPrivateConfigPartialArtifact {
+    pub created_at: PathBuf,
+    pub original_key: Option<FileKey>,
+}
 pub struct WindowsPrivateConfigReplaceFailure {
     pub error: io::Error,
     pub may_have_committed: bool,
     pub original_close_uncertain: bool,
     pub backup: Option<PathBuf>,
+    pub staged_custody: Option<WindowsPrivateConfigPartialArtifact>,
+    pub backup_custody: Option<WindowsPrivateConfigPartialArtifact>,
 }
 
 pub struct WindowsPrivateConfigReplacement {

@@ -31,6 +31,8 @@ pub(super) fn operation_ranges(operations: &[Operation]) -> Result<Vec<OriginalU
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum OriginalUnixTransitionInput {
+    OriginalReceivedCompactPrefixV6 { request: ContentId, index: u32, expected: SnapshotId,
+        root: SnapshotId, plan: ContentId, ready: ContentId, native: ContentId },
     OriginalReceivedRelocationV1 { request: ContentId, expected: SnapshotId, root: SnapshotId,
         plan: ContentId, ready: ContentId, native: ContentId },
     OriginalReceivedSubtreeV5 { request: ContentId, expected: SnapshotId, root: SnapshotId,
@@ -153,6 +155,9 @@ pub(super) fn verify_transition_input(connection: &rusqlite::Connection, space: 
                 Ok(operation)
             };
             match &record.input {
+                OriginalUnixTransitionInput::OriginalReceivedCompactPrefixV6 { .. } => {
+                    super::original::compact_prefix::commit::verify_transition(connection, record, intent)?;
+                }
                 OriginalUnixTransitionInput::OriginalReceivedRelocationV1 { .. } => {
                     super::original::relocation::verify_transition(connection, record, intent)?;
                 }

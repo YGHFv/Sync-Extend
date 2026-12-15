@@ -34,6 +34,34 @@ pub struct OriginalPairedCycle {
 }
 
 impl LocalSpace {
+    /// The session uses the same pull/serve order and original exchange/native
+    /// primitives. Persist each half before the next half can be admitted.
+    pub(crate) async fn supported_original_paired_turn(
+        &mut self,
+        connection: &mut Connection,
+        initiator: bool,
+        deadline: std::time::Instant,
+        after: [Option<u64>; 2],
+        store: &mut crate::original_session_store::SupportedOriginalSessionStore,
+    ) -> Result<()> {
+        let own = store.plan.index(self.transport_identity()?.peer_identity())?;
+        let plan = store.plan.clone();
+        for pull in if initiator { [true, false] } else { [false, true] } {
+            let origin = if pull { 1-own } else { own };
+            let Some(cursor) = after[origin] else { continue; };
+            let (outcome, page) = if pull {
+                self.pull_original_exchange_recorded(connection, cursor, Some(&plan), Some(deadline)).await?
+            } else {
+                self.serve_original_exchange_recorded(connection, Some(&plan)).await?
+            };
+            if page.page.after_sequence != cursor {
+                return Err(ReconcileError::Invariant("supported session paired cursor differs"));
+            }
+            store.record(origin, crate::original_session_store::SupportedOriginalPageProof { page, outcome })?;
+        }
+        Ok(())
+    }
+
     pub async fn exchange_original_paired_cycle(
         &mut self,
         connection: &mut Connection,

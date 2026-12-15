@@ -18,6 +18,28 @@ impl Journal {
         LocalHistoryCommitReceipt,
         Option<super::OriginalNativePhaseChain>,
     )> {
+        let result = commit_on_original(&self.connection, &self.original_local_history_issuer,
+            self.max_storage_entries, expected_root, manifest, operations, timestamp, observations, reservation)?;
+        if reservation.is_none() { self.observe_after_current(&manifest.space_id, result.0.snapshot())?; }
+        Ok(result)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_on_original(connection: &rusqlite::Connection, issuer: &std::sync::Arc<()>, instance_max: usize,
+    expected_root: Option<&SnapshotId>, manifest: &Manifest, operations: &[Operation], timestamp: u64,
+    observations: Option<(&RenameObservationMap, usize)>, reservation: Option<&OriginalLocalHistoryReservation>,
+) -> Result<(LocalHistoryCommitReceipt, Option<super::OriginalNativePhaseChain>)> {
+    commit_core(connection,issuer,instance_max,expected_root,manifest,operations,timestamp,observations,reservation,
+        |tx,reservation|consume(tx,issuer,reservation,expected_root,manifest,operations,timestamp,observations))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_core<T>(connection:&rusqlite::Connection,_issuer:&std::sync::Arc<()>,instance_max:usize,
+    expected_root:Option<&SnapshotId>,manifest:&Manifest,operations:&[Operation],timestamp:u64,
+    observations:Option<(&RenameObservationMap,usize)>,reservation:Option<&OriginalLocalHistoryReservation>,
+    consume_original:impl FnOnce(&rusqlite::Transaction<'_>,&OriginalLocalHistoryReservation)->Result<T>)
+    ->Result<(LocalHistoryCommitReceipt,Option<T>)> {
         crate::sql_integer(timestamp)?;
         manifest.validate()?;
         if operations.len() > sync_extend_core_model::limits::MAX_ENTRIES {
@@ -26,8 +48,11 @@ impl Journal {
             ));
         }
         let bounds = match observations {
-            Some((_, max)) => self.writer_capacity_limits(max)?,
-            None => crate::storage_policy::capacity_limits(self.max_storage_entries)?,
+            Some((_, max)) => {
+                crate::storage_policy::validate(max)?;
+                crate::storage_policy::capacity_limits(instance_max.min(max))?
+            }
+            None => crate::storage_policy::capacity_limits(instance_max)?,
         };
         let mut chunk_visits = 0usize;
         for content in manifest
@@ -85,24 +110,12 @@ impl Journal {
             timestamp,
         ))?);
         let retained_observation_json = observation_json.map(str::to_owned);
-        let tx = rusqlite::Transaction::new_unchecked(
-            &self.connection,
-            rusqlite::TransactionBehavior::Immediate,
-        )?;
-        let view = self.read_view();
+        super::transaction::run(connection, |tx| {
+        let view = crate::JournalReadView { connection, dav_read_charge_cache: None };
         let (original_phase_chain, before) = if let Some(reservation) = reservation {
             let prior_reservation_view =
                 view.audit_local_commit_capacity(&manifest.space_id, bounds)?;
-            let original_phase_chain = consume(
-                &tx,
-                &self.original_local_history_issuer,
-                reservation,
-                expected_root,
-                manifest,
-                operations,
-                timestamp,
-                observations,
-            )?;
+            let original_phase_chain = consume_original(&tx, reservation)?;
             let consumed_view = view.audit_local_commit_capacity(&manifest.space_id, bounds)?;
             let retained = prior_reservation_view
                 .rows
@@ -155,7 +168,7 @@ impl Journal {
                 observation_json,
             },
         )?;
-        let root = self.commit_history_sql(
+        let root = crate::commit_history_sql_shared(
             &tx,
             expected_root,
             manifest,
@@ -179,10 +192,6 @@ impl Journal {
         }
         let after = view.audit_local_commit_capacity(&manifest.space_id, bounds)?;
         projection.receipt(&after)?;
-        tx.commit()?;
-        if reservation.is_none() {
-            self.observe_after_current(&manifest.space_id, &root)?;
-        }
         Ok((
             LocalHistoryCommitReceipt::issued(
                 root,
@@ -194,5 +203,42 @@ impl Journal {
             ),
             original_phase_chain,
         ))
-    }
+        })
+}
+
+#[cfg(any(target_os="linux",all(target_os="android",target_arch="aarch64")))]
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_delete(connection:&rusqlite::Connection,issuer:&std::sync::Arc<()>,maximum:usize,
+    manifest:&Manifest,operations:&[Operation],timestamp:u64,observations:&RenameObservationMap,
+    reservation:&OriginalLocalHistoryReservation)
+    ->Result<(LocalHistoryCommitReceipt,Option<super::OriginalNativeDeletePhaseChain>)> {
+    let stored:super::Stored=serde_json::from_str(reservation.exact_json())?;
+    stored.validate(maximum)?;
+    if stored.version!=6 {return Err(JournalError::Invariant("delete commit purpose"));}
+    let baseline=stored.baseline.root()?;
+    commit_core(connection,issuer,maximum,Some(&baseline),manifest,operations,timestamp,Some((observations,maximum)),Some(reservation),
+        |tx,r|super::file_delete::consume(tx,issuer,r,manifest,operations,timestamp,observations,maximum))
+}
+
+#[cfg(any(target_os="linux",all(target_os="android",target_arch="aarch64")))]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_directory(connection:&rusqlite::Connection,issuer:&std::sync::Arc<()>,maximum:usize,
+    manifest:&Manifest,operations:&[Operation],timestamp:u64,observations:&RenameObservationMap,
+    reservation:&OriginalLocalHistoryReservation)->Result<(LocalHistoryCommitReceipt,Option<super::OriginalNativeDirectoryPhaseChain>)> {
+    super::directory::preflight(connection,maximum)?;
+    let stored:super::Stored=serde_json::from_str(reservation.exact_json())?;
+    let baseline=stored.baseline.root()?;
+    commit_core(connection,issuer,maximum,Some(&baseline),manifest,operations,timestamp,
+        Some((observations,maximum)),Some(reservation),|tx,reservation|
+            super::directory::consume(tx,issuer,reservation,manifest,operations,timestamp,observations,maximum))
+}
+
+#[cfg(any(target_os="linux",all(target_os="android",target_arch="aarch64")))]
+pub(crate) fn commit_copy(c:&rusqlite::Connection,issuer:&std::sync::Arc<()>,max:usize,manifest:&Manifest,operations:&[Operation],timestamp:u64,observations:&RenameObservationMap,r:&OriginalLocalHistoryReservation)
+    ->Result<(LocalHistoryCommitReceipt,Option<super::OriginalNativeCopyPhaseChain>)> {
+    let s:super::Stored=serde_json::from_str(r.exact_json())?;s.validate(max)?;
+    if s.version!=7 {return Err(JournalError::Invariant("copy commit purpose"));}
+    let baseline=s.baseline.root()?;
+    commit_core(c,issuer,max,Some(&baseline),manifest,operations,timestamp,Some((observations,max)),Some(r),
+        |tx,r|super::file_copy::consume(tx,issuer,r,manifest,operations,timestamp,observations,max))
 }

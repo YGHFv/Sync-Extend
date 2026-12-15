@@ -4,7 +4,7 @@ use super::{
     absent, close_original, key, name, private, refuse, same_image, same_slot, Graph,
     LinuxStorageCasDirectoryGuard, LinuxStorageCasExclusiveCoordination,
     LinuxStorageCasFileObservation, LinuxStorageCasRetirementInspection, OriginalWriteLease,
-    CHUNK_BYTES,
+    CHUNK_BYTES, LinuxStorageRetirementCustodyFailure, RetirementOriginals,
 };
 use std::{
     ffi::CString,
@@ -223,6 +223,29 @@ fn close_leased(lease: Option<OriginalWriteLease>, file: File) -> io::Result<()>
     failure.map_or(Ok(()), Err)
 }
 
+
+fn close_retirement_file(lease:&mut Option<OriginalWriteLease>,file:&mut Option<File>,budget:crate::LinuxStorageCloseBudget)
+ -> Result<(),LinuxStorageRetirementCustodyFailure> {
+    if budget.remaining().is_zero(){return Err(LinuxStorageRetirementCustodyFailure::new(refuse("original retirement close deadline"),RetirementOriginals::default()));}
+    if let Some(original)=lease.take(){if let Err(failure)=original.close_retaining_with_budget(budget){
+        let(error,failure)=failure.into_error_pair();return Err(LinuxStorageRetirementCustodyFailure::new(error,RetirementOriginals{lease_close:Some(failure),..Default::default()}));
+    }}
+    if budget.remaining().is_zero(){return Err(LinuxStorageRetirementCustodyFailure::new(refuse("original retirement close deadline after lease"),RetirementOriginals::default()));}
+    if let Some(original)=file.as_ref(){
+        let actual=unsafe{libc::fcntl(original.as_raw_fd(),libc::F_GETLEASE)};
+        if actual!=libc::F_UNLCK{return Err(LinuxStorageRetirementCustodyFailure::new(if actual<0{io::Error::last_os_error()}else{refuse("original retirement lease still present")},RetirementOriginals::default()));}
+    }
+    if let Some(original)=file.take(){let mut attempt=crate::UnixOriginalCloseAttempt::new();attempt.close_file(original);
+        if let Err(failure)=attempt.finish(){let(error,failure)=failure.into_error_pair();return Err(LinuxStorageRetirementCustodyFailure::new(error,RetirementOriginals{native_close:Some(failure),..Default::default()}));}
+    }
+    Ok(())
+}
+fn close_retirement_parent(file:&mut Option<File>,budget:crate::LinuxStorageCloseBudget)->Result<(),LinuxStorageRetirementCustodyFailure>{
+    if budget.remaining().is_zero(){return Err(LinuxStorageRetirementCustodyFailure::new(refuse("original retirement parent close deadline"),RetirementOriginals::default()));}
+    if let Some(file)=file.take(){let mut attempt=crate::UnixOriginalCloseAttempt::new();attempt.close_file(file);
+        if let Err(failure)=attempt.finish(){let(error,failure)=failure.into_error_pair();return Err(LinuxStorageRetirementCustodyFailure::new(error,RetirementOriginals{native_close:Some(failure),..Default::default()}));}}
+    Ok(())
+}
 fn combine_close<T>(operation: io::Result<T>, closed: io::Result<()>) -> io::Result<T> {
     match (operation, closed) {
         (Ok(value), Ok(())) => Ok(value),
@@ -320,9 +343,143 @@ impl LinuxStorageCasRetirementInspection {
         }
         Ok(result)
     }
+    pub fn into_storage_retirement_boundary_retaining(
+        mut self,
+        exclusive: &LinuxStorageCasExclusiveCoordination<'_>,
+        request_id: &str,
+        activation_id: &str,
+    ) -> Result<LinuxStorageRetirementBoundary, LinuxStorageRetirementCustodyFailure> {
+        let inputs = (|| {
+            super::validate_hex(request_id, 32)?;
+            super::validate_hex(activation_id, 32)?;
+            if request_id == activation_id {
+                return Err(refuse("storage retirement activation must be independent"));
+            }
+            self.verify(exclusive)?;
+            let graph = self
+                .original
+                .graph
+                .as_ref()
+                .expect("verified original graph");
+            // Validate every fallible input before taking any original field.
+            if Arc::strong_count(&graph.realm_lease) != 2 {
+                return Err(refuse("other original inside CAS loans remain active"));
+            }
+            let payload = self
+                .original
+                .file
+                .as_ref()
+                .expect("verified original payload");
+            let parent = self
+                .original
+                .parent
+                .as_ref()
+                .expect("verified original parent");
+            Ok((
+                payload.metadata()?,
+                key(payload)?,
+                key(parent)?,
+                name(&format!("retirement-{activation_id}.payload"))?,
+            ))
+        })();
+        let (payload_before, payload_key, original_parent_key, quarantine_component) = match inputs
+        {
+            Ok(inputs) => inputs,
+            Err(error) => {
+                return Err(self.preserve_retirement_refusal(error))
+            }
+        };
+        let graph = self.original.graph.take().expect("verified original graph");
+        let parent = self
+            .original
+            .parent
+            .take()
+            .expect("verified original parent");
+        let payload = self
+            .original
+            .file
+            .take()
+            .expect("verified original payload");
+        let result = LinuxStorageRetirementBoundary {
+            marker: None,
+            payload_lease: self.original.lease.take(),
+            payload_before,
+            payload_key,
+            original_parent_key,
+            payload: Some(payload),
+            parent: Some(parent),
+            graph: Some(graph),
+            possession: self.possession,
+            layout: self.layout,
+            original_component: std::mem::replace(&mut self.original.component, CString::new("").expect("empty moved component")),
+            shard: std::mem::take(&mut self.original.shard),
+            quarantine_component,
+            length: self.original.length,
+            slot: LinuxStorageRetirementPayloadSlot::Original,
+            request_id: request_id.to_owned(),
+            activation_id: activation_id.to_owned(),
+        };
+        if let Err(error) = result.verify(exclusive) {
+            return Err(LinuxStorageRetirementCustodyFailure::new(error, RetirementOriginals { boundary: Some(result), ..Default::default() }));
+        }
+        Ok(result)
+    }
 }
 
 impl LinuxStorageRetirementBoundary {
+    pub fn close_restored_payload_retaining(&mut self,exclusive:&LinuxStorageCasExclusiveCoordination<'_>,budget:crate::LinuxStorageCloseBudget)
+        ->Result<LinuxStorageRetirementMoveObservation,LinuxStorageRetirementCustodyFailure>{
+        let prepared=(||{self.verify(exclusive)?;self.require_named_creator()?;
+            if self.slot!=LinuxStorageRetirementPayloadSlot::Restored{return Err(refuse("restored-close requires original named payload"));}
+            let original=self.payload_observation(exclusive)?;absent(&self.graph()?.temporary,&self.quarantine_component)?;Ok(original)})();
+        let original=prepared.map_err(|e|LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals::default()))?;
+        close_retirement_file(&mut self.payload_lease,&mut self.payload,budget)?;
+        self.slot=LinuxStorageRetirementPayloadSlot::RestoredClosed;
+        self.verify(exclusive).map_err(|e|LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals::default()))?;
+        let parent=self.graph().and_then(|g|key(&g.temporary)).map_err(|e|LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals::default()))?;
+        Ok(LinuxStorageRetirementMoveObservation{original,original_parent:self.original_parent_key,quarantine_parent:parent,quarantine_component:self.quarantine_component.to_string_lossy().into_owned(),current_slot:self.slot,source_slot_absent:true,both_original_parents_synced:true,original_payload_descriptor_closed:true})
+    }
+    pub fn close_unlinked_payload_retaining(&mut self,exclusive:&LinuxStorageCasExclusiveCoordination<'_>,budget:crate::LinuxStorageCloseBudget)
+        ->Result<LinuxStorageRetirementUnlinkObservation,LinuxStorageRetirementCustodyFailure>{
+        let checked=(||{self.verify(exclusive)?;self.require_named_creator()?;
+            if self.slot!=LinuxStorageRetirementPayloadSlot::UnlinkedLive{return Err(refuse("original payload close requires recorded unlink prefix"));}Ok(())})();
+        checked.map_err(|e|LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals::default()))?;
+        close_retirement_file(&mut self.payload_lease,&mut self.payload,budget)?;self.slot=LinuxStorageRetirementPayloadSlot::Unlinked;
+        self.independent_payload_absence().and_then(|()|self.verify(exclusive)).map_err(|e|LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals::default()))?;
+        let parent=self.graph().and_then(|g|key(&g.temporary)).map_err(|e|LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals::default()))?;
+        Ok(LinuxStorageRetirementUnlinkObservation{original_identity:self.payload_key,parent_identity:parent,component:self.quarantine_component.to_string_lossy().into_owned(),parent_synced:true,original_nlink_zero_verified:true,original_payload_descriptor_closed:true,original_slot_absent:true,quarantine_slot_absent:true})
+    }
+    /// Mutably consumes individual actual children, preserving the rest on refusal.
+    pub fn close_unlinked_marker_owner_retaining(&mut self,exclusive:&LinuxStorageCasExclusiveCoordination<'_>,budget:crate::LinuxStorageCloseBudget)
+        ->Result<LinuxStorageRetirementClosedBoundary,LinuxStorageRetirementCustodyFailure>{
+        let mut held=RetirementOriginals::default();
+        let input=(||{self.verify(exclusive)?;self.require_receipted()?;
+            if !matches!(self.slot,LinuxStorageRetirementPayloadSlot::Unlinked|LinuxStorageRetirementPayloadSlot::RestoredClosed){return Err(refuse("payload must be durably closed before owner close"));}
+            let marker=self.marker.as_ref().expect("verified creator");if !marker.unlinked{return Err(refuse("marker unlink prefix required"));}self.verify_marker(marker)?;
+            Ok((marker.key,marker.parent,marker.component.clone()))})();
+        let(marker_key,marker_parent,marker_component)=input.map_err(|e|LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals::default()))?;
+        held.graph=Some(self.graph.as_ref().expect("verified graph").duplicate_retaining()?);
+        match self.parent.as_ref().expect("verified parent").try_clone(){Ok(parent)=>held.files.push(parent),Err(e)=>return Err(LinuxStorageRetirementCustodyFailure::new(e,held))}
+        let marker=self.marker.as_mut().expect("actual marker");
+        if let Err(f)=close_retirement_file(&mut marker.lease,&mut marker.file,budget){let(e,f)=f.into_error_pair();held.nested.push(f);return Err(LinuxStorageRetirementCustodyFailure::new(e,held));}
+        if let Err(f)=close_retirement_parent(&mut self.parent,budget){let(e,f)=f.into_error_pair();held.nested.push(f);return Err(LinuxStorageRetirementCustodyFailure::new(e,held));}
+        let graph=self.graph.take().expect("original graph");
+        if let Err(f)=(LinuxStorageCasDirectoryGuard{graph:Some(graph),service_close:None}).close_retaining_with_budget(budget){let(e,f)=f.into_error_pair();held.directory_close=Some(f);return Err(LinuxStorageRetirementCustodyFailure::new(e,held));}
+        let result=LinuxStorageRetirementClosedBoundary{graph:held.graph.take(),parent:held.files.pop(),possession:Arc::clone(&self.possession),layout:self.layout.clone(),request_id:self.request_id.clone(),activation_id:self.activation_id.clone(),original_parent_key:self.original_parent_key,shard:self.shard.clone(),payload_before:self.payload_before.clone(),original_component:self.original_component.clone(),quarantine_component:self.quarantine_component.clone(),marker_component,marker_key,marker_parent,payload_key:self.payload_key,restored:self.slot==LinuxStorageRetirementPayloadSlot::RestoredClosed};
+        match result.verify(exclusive){Ok(())=>Ok(result),Err(e)=>Err(LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals{closed:Some(result),..Default::default()}))}
+    }
+    pub fn close_retaining(mut self,budget:crate::LinuxStorageCloseBudget)->Result<LinuxStorageCasDirectoryGuard,LinuxStorageRetirementCustodyFailure>{
+        let result = (|| {
+            if let Some(marker) = self.marker.as_mut() {
+                close_retirement_file(&mut marker.lease, &mut marker.file, budget)?;
+            }
+            close_retirement_file(&mut self.payload_lease, &mut self.payload, budget)?;
+            close_retirement_parent(&mut self.parent, budget)
+        })();
+        if let Err(f)=result{let(e,f)=f.into_error_pair();return Err(LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals{boundary:Some(self),nested:vec![f],..Default::default()}));}
+        match self.graph.take(){Some(graph)=>Ok(LinuxStorageCasDirectoryGuard{graph:Some(graph),service_close:None}),None=>Err(LinuxStorageRetirementCustodyFailure::new(refuse("retirement graph absent"),RetirementOriginals{boundary:Some(self),..Default::default()}))}
+    }
+
     pub fn activation_ids(
         &self,
         exclusive: &LinuxStorageCasExclusiveCoordination<'_>,
@@ -661,6 +818,41 @@ impl LinuxStorageRetirementBoundary {
         self.verify(exclusive)
     }
 
+
+    pub fn create_marker_retaining(
+        &mut self,exclusive:&LinuxStorageCasExclusiveCoordination<'_>,inventory:&super::LinuxStorageRetirementInventoryContext,
+    )->Result<(),LinuxStorageRetirementCustodyFailure>{
+        let mut held=RetirementOriginals::default();
+        let prepared=(||->io::Result<_>{
+            self.verify(exclusive)?;
+            if self.marker.is_some() || self.slot!=LinuxStorageRetirementPayloadSlot::Original{return Err(refuse("storage marker CREATE is a one-shot original effect"));}
+            let component=name(&format!("retirement-{}.owner",self.activation_id))?;
+            let mut bytes=[0;65];bytes.copy_from_slice(format!("{}:{}",self.request_id,self.activation_id).as_bytes());
+            let graph=self.graph()?;
+            absent(&graph.temporary,&component)?;absent(&graph.temporary,&self.quarantine_component)?;
+            inventory.require_unreceipted_activation(&self.request_id,&self.activation_id)?;
+            let mut reserved=super::retirement_inventory::bounded_inventory(graph,self.layout.limits,Some(inventory))?;
+            reserved.temporary_entries=reserved.temporary_entries.checked_add(1).ok_or_else(||refuse("storage marker entry reservation overflow"))?;
+            reserved.temporary_bytes=reserved.temporary_bytes.checked_add(65).ok_or_else(||refuse("storage marker complete byte reservation overflow"))?;
+            super::inventory_limit(reserved,self.layout.limits)?;
+            let parent=graph.invocation_budget.ok_or_else(||refuse("owning retirement requires original parent deadline"))?;
+            crate::linux_write_lease::check_optional_storage_budget(Some(parent))?;
+            let descriptor=unsafe{libc::openat(graph.temporary.as_raw_fd(),component.as_ptr(),libc::O_RDWR|libc::O_CLOEXEC|libc::O_NOFOLLOW|libc::O_CREAT|libc::O_EXCL,0o600)};
+            held.files.push(super::super::owned_descriptor(descriptor)?);
+            let file=&held.files[0];same_image(file,&graph.owner,false)?;
+            let parent=graph.invocation_budget.ok_or_else(||refuse("owning retirement requires original parent deadline"))?;
+            held.lease=Some(match OriginalWriteLease::acquire_retaining(file,parent){Ok(lease)=>lease,Err(failure)=>{let(error,failure)=failure.into_error_pair();held.lease_acquire=Some(failure);return Err(error);}});
+            crate::linux_write_lease::write_storage_original(file,&bytes,0,Some(parent))?;
+            crate::linux_write_lease::check_optional_storage_budget(Some(parent))?;file.sync_all()?;
+            crate::linux_write_lease::check_optional_storage_budget(Some(parent))?;graph.temporary.sync_all()?;
+            crate::linux_write_lease::check_optional_storage_budget(Some(parent))?;
+            same_slot(&graph.temporary,&component,file)?;held.lease.as_ref().expect("original marker lease").verify()?;
+            Ok((component,bytes,key(file)?,key(&graph.temporary)?,private(file,false)?))
+        })();
+        let(component,bytes,key,parent,before)=match prepared{Ok(v)=>v,Err(first)=>return Err(LinuxStorageRetirementCustodyFailure::new(first,held))};
+        self.marker=Some(OriginalMarker{key,parent,component,before,bytes,file:held.files.pop(),lease:held.lease.take(),creator_receipt_consumed:false,unlinked:false});
+        self.verify(exclusive).map_err(|first|LinuxStorageRetirementCustodyFailure::new(first,held))
+    }
     fn marker_observation(&self) -> io::Result<LinuxStorageRetirementMarkerObservation> {
         let marker = self
             .marker
@@ -991,6 +1183,11 @@ impl LinuxStorageRetirementBoundary {
     }
 
     fn independent_payload_absence(&self) -> io::Result<()> {
+        if super::retirement_auxiliary_active(){
+            let parent=super::retirement_auxiliary_file(self.parent()?.try_clone()?);
+            let temporary=super::retirement_auxiliary_file(self.graph()?.temporary.try_clone()?);
+            absent(&parent,&self.original_component)?;return absent(&temporary,&self.quarantine_component);
+        }
         let parent = self.parent()?.try_clone()?;
         let temporary = match self.graph()?.temporary.try_clone() {
             Ok(temporary) => temporary,
@@ -1273,6 +1470,11 @@ pub struct LinuxStorageRetirementClosedBoundary {
 }
 
 impl LinuxStorageRetirementClosedBoundary {
+    pub fn close_retaining(mut self,budget:crate::LinuxStorageCloseBudget)->Result<LinuxStorageCasDirectoryGuard,LinuxStorageRetirementCustodyFailure>{
+        if let Err(f)=close_retirement_parent(&mut self.parent,budget){let(e,f)=f.into_error_pair();return Err(LinuxStorageRetirementCustodyFailure::new(e,RetirementOriginals{closed:Some(self),nested:vec![f],..Default::default()}));}
+        match self.graph.take(){Some(graph)=>Ok(LinuxStorageCasDirectoryGuard{graph:Some(graph),service_close:None}),None=>Err(LinuxStorageRetirementCustodyFailure::new(refuse("retirement closed graph absent"),RetirementOriginals{closed:Some(self),..Default::default()}))}
+    }
+
     pub fn inventory_with_retirement_prefixes(
         &self,
         exclusive: &LinuxStorageCasExclusiveCoordination<'_>,

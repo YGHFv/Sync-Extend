@@ -347,3 +347,49 @@ pub fn capture_current_user_private_acl(file: &File) -> io::Result<(Vec<u8>, Vec
     verify_current_user_private_file(file)?;
     Ok((owner_bytes, acl_bytes))
 }
+
+/// Exact owner/DACL descriptor for an explicitly selected public configuration
+/// source. This observation grants no private-file, creator or writer authority.
+/// Ancestors may belong to the system; the selected root and files must belong
+/// to the nonimpersonated current user. Application output contains digests only.
+pub(super) fn capture_configuration_source_security(
+    file: &File,
+    directory: bool,
+    require_current_user: bool,
+) -> io::Result<Vec<u8>> {
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorLength, IsValidSecurityDescriptor, SE_SELF_RELATIVE,
+    };
+    regular(file, directory)?;
+    let user = ProcessUser::new()?;
+    let mut owner = ptr::null_mut();
+    let mut acl = ptr::null_mut();
+    let mut descriptor = ptr::null_mut();
+    // SAFETY: live retained HANDLE and writable native outputs.
+    let status = unsafe {
+        GetSecurityInfo(file.as_raw_handle() as HANDLE, SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner, ptr::null_mut(), &mut acl, ptr::null_mut(), &mut descriptor)
+    };
+    if status != 0 { return Err(io::Error::from_raw_os_error(status as i32)); }
+    let _allocation = LocalAllocation(descriptor);
+    let mut control = 0;
+    let mut revision = 0;
+    // SAFETY: GetSecurityInfo owns a self-relative descriptor with live fields.
+    if descriptor.is_null() || owner.is_null() || acl.is_null()
+        || unsafe { IsValidSecurityDescriptor(descriptor) } == 0
+        || unsafe { IsValidSid(owner) } == 0 || unsafe { IsValidAcl(acl) } == 0
+        || require_current_user && unsafe { EqualSid(owner, user.sid()) } == 0
+        || unsafe { GetSecurityDescriptorControl(descriptor, &mut control, &mut revision) } == 0
+        || control & SE_SELF_RELATIVE == 0
+    { return Err(invalid("explicit source owner and bounded DACL descriptor required")); }
+    // SAFETY: successful valid self-relative descriptor owns its declared bytes.
+    let length = unsafe { GetSecurityDescriptorLength(descriptor) } as usize;
+    if !(20..=131072).contains(&length) {
+        return Err(invalid("configuration source security descriptor bounds"));
+    }
+    // SAFETY: bounded native descriptor remains allocated for the entire copy.
+    let bytes = unsafe { std::slice::from_raw_parts(descriptor.cast::<u8>(), length) }.to_vec();
+    regular(file, directory)?;
+    Ok(bytes)
+}

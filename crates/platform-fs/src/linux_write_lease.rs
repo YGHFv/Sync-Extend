@@ -117,7 +117,7 @@ pub(crate) fn write_storage_original_for_service(file: &File, input: &[u8], offs
         crate::unix_descriptor_io::write_all_until(file, input, offset, deadline)
     })();
     let post = stamp.finish();
-    result.and(post)
+    if crate::LinuxStorageRetirementCustodyFailure::auxiliary_active(){match(result,post){(Err(first),Err(later))=>{crate::LinuxStorageRetirementCustodyFailure::auxiliary_note_later(later);Err(first)},(Err(e),_)|(_,Err(e))=>Err(e),(Ok(v),Ok(()))=>Ok(v)}}else{result.and(post)}
 }
 
 pub(crate) fn storage_child_errors(
@@ -230,7 +230,7 @@ impl OriginalWriteLease {
                 ),
             ));
         }
-        let timeout = std::fs::read_to_string("/proc/sys/fs/lease-break-time")
+        let timeout = (if crate::LinuxStorageRetirementCustodyFailure::auxiliary_active(){crate::LinuxStorageRetirementCustodyFailure::auxiliary_read("/proc/sys/fs/lease-break-time",4096)}else{std::fs::read_to_string("/proc/sys/fs/lease-break-time")})
             .map_err(|error| before(Stage::KernelPolicy, error))?
             .trim()
             .parse::<u64>()
@@ -349,7 +349,7 @@ impl OriginalWriteLease {
                         })
                 };
                 let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
-                result.and(post)
+                if crate::LinuxStorageRetirementCustodyFailure::auxiliary_active(){match(result,post){(Err(first),Err(later))=>{crate::LinuxStorageRetirementCustodyFailure::auxiliary_note_later(later);Err(first)},(Err(e),_)|(_,Err(e))=>Err(e),(Ok(v),Ok(()))=>Ok(v)}}else{result.and(post)}
                 });
                 let active = setup.is_ok();
                 if ready.send(setup).is_ok() && active {
@@ -392,7 +392,7 @@ impl OriginalWriteLease {
                     Ok(stamp) => {
                         let result = close_original(watched);
                         let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
-                        result.and(post)
+                        if crate::LinuxStorageRetirementCustodyFailure::auxiliary_active(){match(result,post){(Err(first),Err(later))=>{crate::LinuxStorageRetirementCustodyFailure::auxiliary_note_later(later);Err(first)},(Err(e),_)|(_,Err(e))=>Err(e),(Ok(v),Ok(()))=>Ok(v)}}else{result.and(post)}
                     }
                     Err(error) => {
                         // No close admission: retain the actual original. The
@@ -466,7 +466,7 @@ impl OriginalWriteLease {
         let stamp = self.service_probe.as_ref().map(|probe| probe.begin(probe.phase()?)).transpose()?;
         let result = self.verify_original();
         let post = stamp.map_or(Ok(()), |stamp| stamp.finish());
-        result.and(post)
+        if crate::LinuxStorageRetirementCustodyFailure::auxiliary_active(){match(result,post){(Err(first),Err(later))=>{crate::LinuxStorageRetirementCustodyFailure::auxiliary_note_later(later);Err(first)},(Err(e),_)|(_,Err(e))=>Err(e),(Ok(v),Ok(()))=>Ok(v)}}else{result.and(post)}
     }
     fn verify_original(&self) -> io::Result<()> {
         let file = self.file.as_ref().ok_or_else(|| {

@@ -67,10 +67,21 @@ fn key(file: &File) -> io::Result<UnixFileKey> {
 /// exists, including during creation or after an actual process kill.
 /// Unsupported filesystems fail before receiving bytes.
 pub fn create_anonymous_upload(parent: &Path) -> io::Result<File> {
-    use std::os::unix::fs::PermissionsExt;
     let directory = UnixDirectory::open(parent)?;
-    let metadata = directory.file.metadata()?;
-    if metadata.permissions().mode() & 0o077 != 0 {
+    let file = create_anonymous_upload_in_original(&directory.file)?;
+    if file.metadata()?.nlink() != 0 || !file.metadata()?.is_file() {
+        return Err(unsupported("anonymous upload descriptor was linked"));
+    }
+    Ok(file)
+}
+
+/// Internal opener for a caller retaining its own original parent graph. Return
+/// the created original before post-open inspection so that caller can retain it
+/// on inspection failure. This function alone issues no namespace authority.
+pub(crate) fn create_anonymous_upload_in_original(parent: &File) -> io::Result<File> {
+    use std::os::unix::fs::PermissionsExt;
+    let metadata = parent.metadata()?;
+    if !metadata.is_dir() || metadata.permissions().mode() & 0o077 != 0 {
         return Err(unsupported(
             "upload parent must have owner-only permissions",
         ));
@@ -80,17 +91,13 @@ pub fn create_anonymous_upload(parent: &Path) -> io::Result<File> {
     // requires the supplied owner-only mode and returns one owned descriptor.
     let descriptor = unsafe {
         libc::openat(
-            directory.file.as_raw_fd(),
+            parent.as_raw_fd(),
             name.as_ptr(),
             libc::O_TMPFILE | libc::O_RDWR | libc::O_CLOEXEC | libc::O_EXCL,
             0o600 as libc::mode_t,
         )
     };
-    let file = owned_descriptor(descriptor)?;
-    if file.metadata()?.nlink() != 0 || !file.metadata()?.is_file() {
-        return Err(unsupported("anonymous upload descriptor was linked"));
-    }
-    Ok(file)
+    owned_descriptor(descriptor)
 }
 
 /// Hold one exclusive owner on the exact state directory without creating a lock file.
@@ -497,7 +504,7 @@ pub use storage_cas::{
     LinuxStorageCasExpectedLayout, LinuxStorageCasFileCloseFailure, LinuxStorageCasFileGuard,
     LinuxStorageCasFileObservation, LinuxStorageCasInventory, LinuxStorageCasLimits,
     LinuxStorageCasObservation, LinuxStorageCasStaged, LinuxStorageOutsideFileClosed,
-    LinuxStorageRetirementBoundary, LinuxStorageRetirementClosedBoundary,
+    LinuxStorageRetirementCustodyFailure, LinuxStorageRetirementBoundary, LinuxStorageRetirementClosedBoundary,
     LinuxStorageRetirementClosedObservation, LinuxStorageRetirementCreatorReceipt,
     LinuxStorageRetirementInventoryContext, LinuxStorageRetirementInventoryPhase,
     LinuxStorageRetirementInventoryPrefix, LinuxStorageRetirementMarkerObservation,

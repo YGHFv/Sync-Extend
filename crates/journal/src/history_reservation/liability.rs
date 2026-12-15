@@ -124,13 +124,13 @@ pub(crate) fn validate_rows(rows: &[JournalStoredRow]) -> Result<TreeStorageChar
         }
         charge.rows = charge
             .rows
-            .checked_add(stored.native_footprint.phase_record_count + 2)
+            .checked_add(stored.phase_record_count()? + 2)
             .ok_or(JournalError::Invariant(
                 "original native liability row charge overflow",
             ))?;
         charge.logical_bytes = charge
             .logical_bytes
-            .checked_add(stored.native_footprint.metadata_peak_bytes)
+            .checked_add(stored.metadata_peak()?)
             .ok_or(JournalError::Invariant(
                 "original native liability byte charge overflow",
             ))?;
@@ -198,13 +198,13 @@ pub(crate) fn legacy_charge(connection: &rusqlite::Connection) -> Result<TreeSto
         }
         charge.rows = charge
             .rows
-            .checked_add(stored.native_footprint.phase_record_count + 3)
+            .checked_add(stored.phase_record_count()? + 3)
             .ok_or(JournalError::Invariant(
                 "original native liability legacy row overflow",
             ))?;
         charge.logical_bytes = charge
             .logical_bytes
-            .checked_add(stored.native_footprint.metadata_peak_bytes)
+            .checked_add(stored.metadata_peak()?)
             .and_then(|bytes| bytes.checked_add((key.len() + json.len()) as u64))
             .ok_or(JournalError::Invariant(
                 "original native liability legacy byte overflow",
@@ -244,16 +244,29 @@ pub(crate) fn protected_content(
         if super::linux_terminal::cleaned_connection(connection, &stored.attempt)? {
             continue;
         }
-        for content in stored
-            .planned
-            .entries
-            .values()
-            .filter_map(|entry| entry.content.as_ref())
-        {
-            for chunk in &content.chunks {
-                result.insert(chunk.content_id.clone());
-            }
-        }
+        result.extend(reservation_content(&stored)?);
+    }
+    Ok(result)
+}
+
+/// CAS liabilities of an already validated complete reservation. REPLACE v2
+/// retains its exact old preimage as well as the planned manifest. Neither a
+/// later current manifest nor removal of the pending KEY releases these IDs;
+/// only the existing qualified native cleanup above can release the liability.
+/// CREATE v1/v3/v4 and their canonical persisted representations are unchanged.
+pub(super) fn reservation_content(
+    stored: &Stored,
+) -> Result<std::collections::BTreeSet<ContentId>> {
+    let mut result = std::collections::BTreeSet::new();
+    for content in stored.planned.entries.values().filter_map(|entry| entry.content.as_ref()) {
+        result.extend(content.chunks.iter().map(|chunk| chunk.content_id.clone()));
+    }
+    if matches!(stored.version, 2 | 6) {
+        let prior = stored.baseline.entries.values()
+            .find(|entry| entry.path == stored.future_path)
+            .and_then(|entry| entry.content.as_ref())
+            .ok_or(JournalError::Invariant("reserved replacement original content absent"))?;
+        result.extend(prior.chunks.iter().map(|chunk| chunk.content_id.clone()));
     }
     Ok(result)
 }
@@ -300,3 +313,5 @@ pub(crate) fn verify_pending_rows(json: &str, rows: &[JournalStoredRow]) -> Resu
 pub(super) fn original_for_phase(key: &str, json: &str) -> Result<Stored> {
     Ok(parse(key, json)?.1)
 }
+
+// COPY preserves the complete source in planned; reservation_content deduplicates its exact chunks.

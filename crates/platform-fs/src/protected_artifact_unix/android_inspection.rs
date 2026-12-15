@@ -189,3 +189,21 @@ pub fn inspect_android_private_input(
         closed_descriptors: closed.actual_closed_descriptors(),
     })
 }
+
+// Native acquisition is separate from the read-only artifact observation above.
+#[cfg(target_arch = "aarch64")]
+mod native_issuer;
+#[cfg(target_arch = "aarch64")]
+pub use native_issuer::{close_android_original_tcp_stream,close_android_original_tcp_listener,
+    AndroidReplacementRetention, AndroidReplacementRetentionFailure,
+    AndroidReplacementRetentionTerminal, AndroidReplacementRetentionFacts,
+    AndroidRequestTree, AndroidRequestTreeEntry, AndroidReceivedUpload, AndroidNativeResourcePrefix, AndroidNativeResourceAcquireFailure,
+    AndroidNativeResourceCloseFailure, AndroidJournalOriginals, AndroidJournalAcquireFailure,
+    AndroidReplacementJournalSqlite, AndroidReplacementJournalTerminal,
+    AndroidJournalLayout, AndroidJournalSqlite, AndroidJournalSqliteFailure, AndroidJournalSqliteClosed,
+    AndroidJournalSqliteWork, AndroidCasIo, AndroidCasStage, AndroidCasPublication, AndroidCasPublicationFacts,
+    AndroidTargetCreator, AndroidTargetCreatorFacts, AndroidTargetLineage,
+    AndroidFileCopyBinding, AndroidFileCopyObservation, AndroidFileCopyLineage, AndroidFileCopyTransition, AndroidFileCopyContentRead, AndroidFileCopyMembership, AndroidFileCopyFacts, AndroidFileCopyIo, AndroidFileCopyTerminal,
+    AndroidFileDeleteBinding, AndroidFileDeleteObservation, AndroidFileDeleteFacts, AndroidFileDeleteTransition, AndroidFileDeleteContentRead, AndroidFileDeleteMembership, AndroidFileDeleteIo, AndroidFileDeleteTerminal,
+    AndroidDirectoryBinding, AndroidDirectoryObservation, AndroidDirectoryFacts, AndroidDirectoryTransition, AndroidDirectoryIo, AndroidDirectoryTerminal,
+    AndroidReplacementSlotObservation, AndroidReplacementObservationScope, AndroidReplacementSlotObservations};

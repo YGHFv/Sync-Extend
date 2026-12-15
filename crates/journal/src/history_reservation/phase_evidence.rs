@@ -48,17 +48,29 @@ pub(super) fn validate(
     prior: Option<&Phase>,
     prior_json: Option<&str>,
 ) -> Result<Phase> {
-    if json.len() as u64 > stored.native_footprint.max_phase_record_bytes {
+    if json.len() as u64 > stored.phase_record_limit()? {
         return Err(JournalError::Invariant("original native phase byte bound"));
     }
     let phase: Phase = serde_json::from_str(json)?;
-    let stages = [
+    if stored.version == 7 { return super::file_copy::validate_phase(key,json,stored,prior,prior_json,phase); }
+    if stored.version == 6 { return validate_delete(key,json,stored,prior,prior_json,phase); }
+    if stored.version == 5 { return validate_directory(key, json, stored, prior, prior_json, phase); }
+    let legacy_stages = [
         "outside_intent_synced",
         "original_create_requested",
         "original_create_observed",
         "original_create_published_and_source_absent",
     ];
-    if phase.version != 1
+    let android_stages = ["android_fd_intent_committed", "android_fd_link_requested",
+        "android_fd_creator_observed", "android_fd_target_published_and_synced"];
+    let replace_stages = ["android_replace_intent_committed", "android_replace_switch_requested",
+        "android_replace_payload_staged", "android_replace_published_scratch_absent"];
+    // Version 2 is purpose-bound REPLACE only. Legacy Phase1+Stored2 keeps
+    // its old CREATE semantics; neither branch may adopt a mixed-version chain.
+    let replace = phase.version == 2 && stored.version == 2;
+    let stages = if replace { &replace_stages }
+        else if stored.version == 4 { &android_stages } else { &legacy_stages };
+    if !(phase.version == 1 || replace)
         || phase.sequence > 3
         || phase.attempt != stored.attempt
         || key != format!("{PREFIX}{}.{:04}", stored.attempt, phase.sequence)
@@ -68,12 +80,15 @@ pub(super) fn validate(
             != ContentId::hash(serde_json::to_string(stored)?.as_bytes())
         || phase.predecessor != prior_json.map(|json| ContentId::hash(json.as_bytes()))
         || prior.map_or(phase.sequence != 0, |prior| {
-            prior.sequence + 1 != phase.sequence || prior.intent_digest != phase.intent_digest
+            prior.version != phase.version || prior.sequence + 1 != phase.sequence || prior.intent_digest != phase.intent_digest
         })
     {
         return Err(JournalError::Invariant(
             "original native phase canonical chain scope differs",
         ));
+    }
+    if (stored.version == 4 || replace) && phase.intent_digest != phase.original_reservation_digest {
+        return Err(JournalError::Invariant("Android phase intent must be exact durable generation bytes"));
     }
     if phase.sequence < 2 {
         if phase.original_file_key.is_some()
@@ -98,7 +113,7 @@ pub(super) fn validate(
                 "original native phase actual keys required",
             ));
         }
-        if phase.sequence == 2
+        if phase.sequence == 2 && !replace
             && (phase.payload_bytes != 0
                 || phase.payload_digest != Some(ContentId::hash(b""))
                 || phase.original_create_slot_absent)
@@ -107,14 +122,27 @@ pub(super) fn validate(
                 "original CREATE observation must start empty",
             ));
         }
+        if replace && phase.sequence == 2
+            && (phase.payload_bytes != stored.file_footprint()?.payload_bytes
+                || phase.payload_digest.as_ref() != Some(&stored.file_footprint()?.payload_digest)
+                || phase.original_create_slot_absent) {
+            return Err(JournalError::Invariant("REPLACE staged phase must describe full new payload and live scratch"));
+        }
+        if stored.version == 4 {
+            let lineage = stored.android_lineage.as_ref().ok_or(JournalError::Invariant("Android phase lineage missing"))?;
+            if phase.original_file_key != Some(lineage.creator) || phase.original_parent_key != Some(lineage.parent)
+                || phase.intent_digest != ContentId::hash(serde_json::to_string(stored)?.as_bytes()) {
+                return Err(JournalError::Invariant("Android phase differs from original durable generation"));
+            }
+        }
         if phase.sequence == 3 {
             let prior = prior.ok_or(JournalError::Invariant(
                 "original CREATE prior phase absent",
             ))?;
             if phase.original_file_key != prior.original_file_key
                 || phase.original_parent_key != prior.original_parent_key
-                || phase.payload_bytes != stored.native_footprint.payload_bytes
-                || phase.payload_digest.as_ref() != Some(&stored.native_footprint.payload_digest)
+                || phase.payload_bytes != stored.file_footprint()?.payload_bytes
+                || phase.payload_digest.as_ref() != Some(&stored.file_footprint()?.payload_digest)
                 || !phase.original_create_slot_absent
             {
                 return Err(JournalError::Invariant(
@@ -207,4 +235,62 @@ pub(crate) fn validate_connection(connection: &rusqlite::Connection) -> Result<(
         previous.insert(phase.attempt.clone(), (phase, json));
     }
     Ok(())
+}
+
+fn validate_directory(key:&str,json:&str,stored:&Stored,prior:Option<&Phase>,prior_json:Option<&str>,phase:Phase)->Result<Phase> {
+    let lineage=stored.directory_lineage.as_ref().ok_or(JournalError::Invariant("directory phase lineage absent"))?;
+    let stages=["android_directory_intent_committed","android_directory_stage_requested",
+        "android_directory_stage_observed_synced","android_directory_published_stage_absent"];
+    if phase.version!=3 || phase.sequence>3 || phase.attempt!=stored.attempt
+        || phase.stage!=stages[phase.sequence as usize]
+        || key!=format!("{PREFIX}{}.{:04}",stored.attempt,phase.sequence)
+        || serde_json::to_string(&phase)?!=json
+        || phase.original_reservation_digest!=ContentId::hash(serde_json::to_string(stored)?.as_bytes())
+        || phase.intent_digest!=phase.original_reservation_digest
+        || phase.predecessor!=prior_json.map(|v|ContentId::hash(v.as_bytes()))
+        || prior.map_or(phase.sequence!=0,|p|p.version!=3 || p.sequence+1!=phase.sequence || p.intent_digest!=phase.intent_digest)
+        || phase.payload_digest.is_some() || phase.payload_bytes!=0 {
+        return Err(JournalError::Invariant("directory phase canonical purpose or predecessor"));
+    }
+    if phase.sequence<2 {
+        if phase.original_file_key.is_some() || phase.original_parent_key.is_some() || phase.original_create_slot_absent {
+            return Err(JournalError::Invariant("directory phase predicts future inode"));
+        }
+    } else {
+        let inode=phase.original_file_key.ok_or(JournalError::Invariant("directory actual inode absent"))?;
+        if inode.0==0 || inode.1==0 || inode.0!=lineage.root.0
+            || phase.original_parent_key!=Some(if phase.sequence==2 {lineage.marker} else {lineage.target_parent})
+            || phase.original_create_slot_absent!=(phase.sequence==3)
+            || (phase.sequence==3 && prior.and_then(|p|p.original_file_key)!=Some(inode)) {
+            return Err(JournalError::Invariant("directory phase actual inode or parent transition"));
+        }
+    }
+    Ok(phase)
+}
+
+fn validate_delete(key:&str,json:&str,stored:&Stored,prior:Option<&Phase>,prior_json:Option<&str>,phase:Phase)->Result<Phase> {
+    let l=stored.delete_lineage.as_ref().ok_or(JournalError::Invariant("delete phase lineage absent"))?;
+    let stages=super::file_delete::STAGES;
+    if phase.version!=4 || phase.sequence>3 || phase.attempt!=stored.attempt
+        || phase.stage!=stages[phase.sequence as usize]
+        || key!=format!("{PREFIX}{}.{:04}",stored.attempt,phase.sequence)
+        || serde_json::to_string(&phase)?!=json
+        || phase.original_reservation_digest!=ContentId::hash(serde_json::to_string(stored)?.as_bytes())
+        || phase.intent_digest!=phase.original_reservation_digest
+        || phase.predecessor!=prior_json.map(|v|ContentId::hash(v.as_bytes()))
+        || prior.map_or(phase.sequence!=0,|p|p.version!=4 || p.sequence+1!=phase.sequence || p.intent_digest!=phase.intent_digest) {
+        return Err(JournalError::Invariant("delete phase canonical purpose or predecessor"));
+    }
+    if phase.sequence<2 {
+        if phase.original_file_key.is_some() || phase.original_parent_key.is_some() || phase.payload_digest.is_some()
+            || phase.payload_bytes!=0 || phase.original_create_slot_absent {
+            return Err(JournalError::Invariant("delete pre-effect phase claims native result"));
+        }
+    } else if phase.original_file_key!=Some(l.old) || phase.original_parent_key!=Some(l.marker)
+        || phase.payload_digest.as_ref()!=Some(&l.content) || phase.payload_bytes!=l.bytes
+        || phase.original_create_slot_absent!=(phase.sequence==3)
+        || (phase.sequence==3 && prior.and_then(|p|p.original_file_key)!=Some(l.old)) {
+        return Err(JournalError::Invariant("delete retained old inode content or absence differs"));
+    }
+    Ok(phase)
 }

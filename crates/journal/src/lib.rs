@@ -7,7 +7,7 @@ use sync_extend_core_model::*;
 
 const MAX_OPERATION_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PENDING_OPS: u64 = 10_000;
-const SCHEMA_VERSION: u32 = 77;
+const SCHEMA_VERSION: u32 = 78;
 
 #[cfg(windows)]
 pub use original_write_transition::{RecoveredGcCustody, RecoveredGcCustodyPhase};
@@ -124,6 +124,13 @@ pub use unix_original_journal::{
     PreparedOriginalUnixMaterialization, OriginalUnixMaterializationRecovery, PendingOriginalUnixMaterializationJournal,
     OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal,
     OriginalUnixPrefixDescription, PreparedOriginalUnixPrefix, PreparedOriginalUnixPrefixStep, PendingOriginalUnixPrefixJournal,
+    OriginalUnixCompactPrefixDescription, PreparedOriginalUnixCompactPrefix,
+    PreparedOriginalUnixCompactPrefixStep,
+    OriginalUnixCompactPrefixStepPrediction, PendingOriginalUnixCompactPrefixJournal,
+    OriginalUnixCompactFrameKind, OriginalUnixCompactSignedFrame, OriginalUnixCompactMemberKey,
+    OriginalUnixCompactMemberIdentity, OriginalUnixCompactPlanMetadata, OriginalUnixCompactReadyMetadata,
+    OriginalUnixCompactNativeMetadata, OriginalUnixCompactProgressMetadata,
+    COMPACT_PAYLOAD_BYTES, COMPACT_NATIVE_BYTES, COMPACT_PROGRESS_BYTES, COMPACT_INTENT_BYTES,
     OriginalUnixRelocationDescription, OriginalUnixRelocationKind,
     PreparedOriginalUnixRelocation, PendingOriginalUnixRelocationJournal,
     OriginalUnixRecoveryIntent, OriginalUnixCommittedReceive, OriginalUnixForwardedSubtreePlan, OriginalUnixTransitionInput,
@@ -269,6 +276,8 @@ pub use conflict_resolution::{
 mod forwarded_page_inbox;
 mod operation_batch;
 mod original_page_inbox;
+mod original_session_observation;
+pub use original_session_observation::OriginalSessionOperationObservation;
 mod original_provenance;
 mod tree_native_effects;
 pub use original_page_inbox::OriginalPageEnvelope;
@@ -318,8 +327,10 @@ mod storage_policy;
 pub use storage_generation::{StorageDeploymentGeneration, STORAGE_DEPLOYMENT_GENERATION_KEY};
 mod storage_retirement;
 mod storage_retirement_unix;
+#[cfg(target_os="linux")]
+pub use storage_retirement_unix::ownership::{OwnedUnixRetirement,UnixRetirementFailure,SqlFacts as UnixRetirementSqlFacts};
 #[cfg(target_os = "linux")]
-pub use storage_retirement_unix::native::UnixStorageRetirementNativeTerminal;
+pub use storage_retirement_unix::native::{UnixStorageRetirementNativeTerminal,OwnedUnixRetirementNativeTerminal};
 pub use storage_retirement_unix::native::{
     UnixStorageRetirementNativeActivation, UnixStorageRetirementNativeDisposition,
     UnixStorageRetirementNativeEvent, UnixStorageRetirementNativeEvidence,
@@ -328,6 +339,12 @@ pub use storage_retirement_unix::native::{
 };
 pub use storage_retirement_unix::UnixStorageRetirementAdmission;
 mod storage_snapshot_handoff;
+mod storage_replica_schedule;
+pub use storage_replica_schedule::{ReplicaScheduleTarget, ReplicaScheduleDescriptor,
+    ReplicaSchedulePeerState, ReplicaScheduleHandoffState, ReplicaSchedulePeer,
+    ReplicaScheduleHeader, ReplicaScheduleRound, ReplicaScheduleDescription,
+    ReplicaScheduleExpectation, ReplicaScheduleMutation, ReplicaScheduleCommit,
+    ReplicaScheduleCommitCapture};
 pub use storage_retirement::disposal::StorageRetirementDisposalReport;
 #[cfg(windows)]
 pub use storage_retirement::owner::StorageRetirementOwnerCreation;
@@ -1265,6 +1282,11 @@ impl Journal {
             backup_image::native_history_persistence::migrate_schema77_owned(&mut *connection)?;
             backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
         }
+        if matches!(opening_version, 72 | 73 | 74 | 75 | 76 | 77) {
+            connection.pragma_update(None, "foreign_keys", true)?;
+            backup_image::native_history_persistence::migrate_schema78_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
+        }
         if opening_version == SCHEMA_VERSION {
             backup_image::validate_current_catalog(&connection)?;
         }
@@ -1668,6 +1690,11 @@ impl Journal {
         }
         let latest_version:u32=connection.pragma_query_value(None,"user_version",|row|row.get(0))?;
         if latest_version==76 { backup_image::native_history_persistence::migrate_schema77_owned(&mut *connection)?; }
+        let latest_version:u32=connection.pragma_query_value(None,"user_version",|row|row.get(0))?;
+        if latest_version==77 {
+            backup_image::native_history_persistence::migrate_schema78_owned(&mut *connection)?;
+            backup_image::inspection_deadline::restore_after_owned_migration(&mut *connection)?;
+        }
 
         backup_image::native_history_persistence::schema::validate(&connection)?;
         deletion_retention::validate_schema(&connection)?;
@@ -2950,174 +2977,10 @@ impl Journal {
         Ok(root)
     }
 
-    fn commit_history_sql(
-        &self,
-        tx: &Transaction<'_>,
-        expected_root: Option<&SnapshotId>,
-        manifest: &Manifest,
-        operations: &[Operation],
-        timestamp: u64,
-        completion: Completion<'_>,
-    ) -> Result<SnapshotId> {
-        let root = manifest.root()?;
-        rename_observation::audit_observation(tx, &manifest.space_id, limits::MAX_ENTRIES)?;
-        let mutation_active: Option<String> = tx.query_row(
-            "SELECT transaction_id FROM mutations WHERE space_id=?1 AND state IN ('prepared','executing','quarantined','moved','replaced')",
-            [manifest.space_id.as_str()], |r| r.get(0),
-        ).optional()?;
-        let mutation = match completion {
-            Completion::Mutation(id) => Some(id),
-            _ => None,
-        };
-        let publication = match completion {
-            Completion::Publication(id) => Some(id),
-            #[cfg(windows)]
-            Completion::NativePublication(id) => Some(id),
-            _ => None,
-        };
-        if mutation_active.as_deref() != mutation.map(EntryId::as_str) {
-            return Err(JournalError::Invariant(
-                "active mutation must be resolved first",
-            ));
-        }
-        let active: Option<String> = tx.query_row(
-            "SELECT transaction_id FROM publications WHERE space_id=?1 AND (state!='committed' OR cleaned=0)",
-            [manifest.space_id.as_str()], |r| r.get(0),
-        ).optional()?;
-        if active.as_deref() != publication.map(EntryId::as_str) {
-            return Err(JournalError::Invariant(
-                "outstanding publication must be recovered first",
-            ));
-        }
-        let existing: Option<String> = tx
-            .query_row(
-                "SELECT snapshot_id FROM current_manifests WHERE space_id=?1",
-                [manifest.space_id.as_str()],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if existing.as_deref() != expected_root.map(SnapshotId::as_str) {
-            return Err(JournalError::Invariant("manifest baseline changed"));
-        }
-        let previous_json: Option<String> = tx
-            .query_row(
-                "SELECT manifest FROM snapshots WHERE snapshot_id=?1",
-                [existing.as_deref().unwrap_or("")],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let mut expected_vector = match previous_json {
-            Some(json) => serde_json::from_str::<Manifest>(&json)?.version_vector,
-            None => VersionVector::default(),
-        };
-        for op in operations {
-            op.validate()?;
-            let p = &op.payload;
-            if p.space_id != manifest.space_id
-                || p.causal != expected_vector
-                || p.origin_seq != cursor(tx, &p.space_id, &p.origin_device_id)? + 1
-            {
-                return Err(JournalError::Invariant("local sequence discontinuity"));
-            }
-            for (device, seq) in &p.causal.0 {
-                if cursor(tx, &p.space_id, device)? < *seq {
-                    return Err(JournalError::Invariant("missing causal dependency"));
-                }
-            }
-            tx.execute(
-                "INSERT INTO operations VALUES (?1,?2,?3,?4,?5,'materialized')",
-                params![
-                    op.op_id.as_str(),
-                    p.space_id.as_str(),
-                    p.origin_device_id.as_str(),
-                    sql_integer(p.origin_seq)?,
-                    serde_json::to_string(op)?
-                ],
-            )?;
-            set_cursor(tx, &p.space_id, &p.origin_device_id, p.origin_seq)?;
-            expected_vector.observe(p.origin_device_id.clone(), p.origin_seq);
-        }
-        if manifest.version_vector != expected_vector {
-            return Err(JournalError::Invariant(
-                "manifest vector does not match committed operations",
-            ));
-        }
-        let json = serde_json::to_string(manifest)?;
-        let stored: Option<(String, String, String)> = tx
-            .query_row(
-                "SELECT space_id,
-                    CASE WHEN length(CAST(manifest AS BLOB))<=16777216 THEN manifest ELSE '' END,
-                    state FROM snapshots WHERE snapshot_id=?1",
-                [root.as_str()],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?;
-        if let Some((space, old, state)) = stored {
-            if space != manifest.space_id.as_str() || old != json || state != "materialized" {
-                return Err(JournalError::Invariant(
-                    "existing snapshot differs from local commit",
-                ));
-            }
-        } else {
-            tx.execute(
-                "INSERT INTO snapshots VALUES (?1,?2,?3,?4,'materialized',0)",
-                params![
-                    root.as_str(),
-                    manifest.space_id.as_str(),
-                    json,
-                    sql_integer(timestamp)?
-                ],
-            )?;
-        }
-        tx.execute(
-            "INSERT INTO current_manifests VALUES (?1,?2)
-             ON CONFLICT(space_id) DO UPDATE SET snapshot_id=excluded.snapshot_id",
-            params![manifest.space_id.as_str(), root.as_str()],
-        )?;
-        pin_snapshot(tx, root.as_str(), manifest)?;
-        if let Some(id) = publication {
-            #[cfg(windows)]
-            let native = matches!(completion, Completion::NativePublication(_));
-            #[cfg(not(windows))]
-            let native = false;
-            let changed = if native {
-                tx.execute(
-                    "UPDATE publications SET state='committed',committed_snapshot=?1
-                     WHERE transaction_id=?2 AND state='preparing'",
-                    params![root.as_str(), id.as_str()],
-                )?
-            } else {
-                tx.execute(
-                    "UPDATE publications SET state='committed',committed_snapshot=?1
-                 WHERE transaction_id=?2 AND state='published'",
-                    params![root.as_str(), id.as_str()],
-                )?
-            };
-            if changed != 1 {
-                return Err(JournalError::Invariant(
-                    "publication changed before completion",
-                ));
-            }
-            tx.execute(
-                "DELETE FROM publication_objects WHERE transaction_id=?1",
-                [id.as_str()],
-            )?;
-        }
-        if let Some(id) = mutation {
-            if tx.execute(
-                "UPDATE mutations SET state='committed',committed_snapshot=?1 WHERE transaction_id=?2 AND state IN ('quarantined','moved','replaced')",
-                params![root.as_str(), id.as_str()],
-            )? != 1 {
-                return Err(JournalError::Invariant("mutation changed before completion"));
-            }
-            tx.execute(
-                "DELETE FROM mutation_objects WHERE transaction_id=?1",
-                [id.as_str()],
-            )?;
-        }
-        Ok(root)
+    fn commit_history_sql(&self, tx: &Transaction<'_>, expected_root: Option<&SnapshotId>,
+        manifest: &Manifest, operations: &[Operation], timestamp: u64, completion: Completion<'_>) -> Result<SnapshotId> {
+        commit_history_sql_shared(tx, expected_root, manifest, operations, timestamp, completion)
     }
-
     pub fn integrity_check(&self) -> Result<()> {
         let result: String = self
             .connection
@@ -3929,6 +3792,14 @@ mod original_coordination;
 #[cfg(any(windows, target_os = "linux"))]
 mod journal_connection_owner;
 mod sqlite_mutation;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+mod android_original;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub use android_original::{AndroidOriginalJournal, AndroidOriginalJournalFailure,
+    AndroidIdentityCommit, AndroidIdentityFailure, AndroidCasStageFailure, AndroidCasPublicationFailure,
+    AndroidTargetCreatorFailure, AndroidHistorySqlOutcome, AndroidHistoryTransactionProgress,
+    AndroidHistoryTransactionFailure, AndroidHistoryTransactionReceipt,
+    AndroidReplacementPending, AndroidReplacementFailure, AndroidReplacementClose, AndroidReplacementProgress};
 mod identity_operations;
 mod receive_operations;
 #[cfg(target_os = "linux")]
@@ -4324,3 +4195,180 @@ pub use recovered_retention::{
     RecoveredRetentionAudit, RecoveredRetentionMapping, RecoveredRetentionRelease,
     MAX_RECOVERED_PINS,
 };
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn commit_history_sql_shared(
+    tx: &Transaction<'_>, expected_root: Option<&SnapshotId>, manifest: &Manifest,
+    operations: &[Operation], timestamp: u64, completion: Completion<'_>,
+) -> Result<SnapshotId> {
+        let root = manifest.root()?;
+        rename_observation::audit_observation(tx, &manifest.space_id, limits::MAX_ENTRIES)?;
+        let mutation_active: Option<String> = tx.query_row(
+            "SELECT transaction_id FROM mutations WHERE space_id=?1 AND state IN ('prepared','executing','quarantined','moved','replaced')",
+            [manifest.space_id.as_str()], |r| r.get(0),
+        ).optional()?;
+        let mutation = match completion {
+            Completion::Mutation(id) => Some(id),
+            _ => None,
+        };
+        let publication = match completion {
+            Completion::Publication(id) => Some(id),
+            #[cfg(windows)]
+            Completion::NativePublication(id) => Some(id),
+            _ => None,
+        };
+        if mutation_active.as_deref() != mutation.map(EntryId::as_str) {
+            return Err(JournalError::Invariant(
+                "active mutation must be resolved first",
+            ));
+        }
+        let active: Option<String> = tx.query_row(
+            "SELECT transaction_id FROM publications WHERE space_id=?1 AND (state!='committed' OR cleaned=0)",
+            [manifest.space_id.as_str()], |r| r.get(0),
+        ).optional()?;
+        if active.as_deref() != publication.map(EntryId::as_str) {
+            return Err(JournalError::Invariant(
+                "outstanding publication must be recovered first",
+            ));
+        }
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT snapshot_id FROM current_manifests WHERE space_id=?1",
+                [manifest.space_id.as_str()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if existing.as_deref() != expected_root.map(SnapshotId::as_str) {
+            return Err(JournalError::Invariant("manifest baseline changed"));
+        }
+        let previous_json: Option<String> = tx
+            .query_row(
+                "SELECT manifest FROM snapshots WHERE snapshot_id=?1",
+                [existing.as_deref().unwrap_or("")],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let mut expected_vector = match previous_json {
+            Some(json) => serde_json::from_str::<Manifest>(&json)?.version_vector,
+            None => VersionVector::default(),
+        };
+        for op in operations {
+            op.validate()?;
+            let p = &op.payload;
+            if p.space_id != manifest.space_id
+                || p.causal != expected_vector
+                || p.origin_seq != cursor(tx, &p.space_id, &p.origin_device_id)? + 1
+            {
+                return Err(JournalError::Invariant("local sequence discontinuity"));
+            }
+            for (device, seq) in &p.causal.0 {
+                if cursor(tx, &p.space_id, device)? < *seq {
+                    return Err(JournalError::Invariant("missing causal dependency"));
+                }
+            }
+            tx.execute(
+                "INSERT INTO operations VALUES (?1,?2,?3,?4,?5,'materialized')",
+                params![
+                    op.op_id.as_str(),
+                    p.space_id.as_str(),
+                    p.origin_device_id.as_str(),
+                    sql_integer(p.origin_seq)?,
+                    serde_json::to_string(op)?
+                ],
+            )?;
+            set_cursor(tx, &p.space_id, &p.origin_device_id, p.origin_seq)?;
+            expected_vector.observe(p.origin_device_id.clone(), p.origin_seq);
+        }
+        if manifest.version_vector != expected_vector {
+            return Err(JournalError::Invariant(
+                "manifest vector does not match committed operations",
+            ));
+        }
+        let json = serde_json::to_string(manifest)?;
+        let stored: Option<(String, String, String)> = tx
+            .query_row(
+                "SELECT space_id,
+                    CASE WHEN length(CAST(manifest AS BLOB))<=16777216 THEN manifest ELSE '' END,
+                    state FROM snapshots WHERE snapshot_id=?1",
+                [root.as_str()],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        if let Some((space, old, state)) = stored {
+            if space != manifest.space_id.as_str() || old != json || state != "materialized" {
+                return Err(JournalError::Invariant(
+                    "existing snapshot differs from local commit",
+                ));
+            }
+        } else {
+            tx.execute(
+                "INSERT INTO snapshots VALUES (?1,?2,?3,?4,'materialized',0)",
+                params![
+                    root.as_str(),
+                    manifest.space_id.as_str(),
+                    json,
+                    sql_integer(timestamp)?
+                ],
+            )?;
+        }
+        tx.execute(
+            "INSERT INTO current_manifests VALUES (?1,?2)
+             ON CONFLICT(space_id) DO UPDATE SET snapshot_id=excluded.snapshot_id",
+            params![manifest.space_id.as_str(), root.as_str()],
+        )?;
+        pin_snapshot(tx, root.as_str(), manifest)?;
+        if let Some(id) = publication {
+            #[cfg(windows)]
+            let native = matches!(completion, Completion::NativePublication(_));
+            #[cfg(not(windows))]
+            let native = false;
+            let changed = if native {
+                tx.execute(
+                    "UPDATE publications SET state='committed',committed_snapshot=?1
+                     WHERE transaction_id=?2 AND state='preparing'",
+                    params![root.as_str(), id.as_str()],
+                )?
+            } else {
+                tx.execute(
+                    "UPDATE publications SET state='committed',committed_snapshot=?1
+                 WHERE transaction_id=?2 AND state='published'",
+                    params![root.as_str(), id.as_str()],
+                )?
+            };
+            if changed != 1 {
+                return Err(JournalError::Invariant(
+                    "publication changed before completion",
+                ));
+            }
+            tx.execute(
+                "DELETE FROM publication_objects WHERE transaction_id=?1",
+                [id.as_str()],
+            )?;
+        }
+        if let Some(id) = mutation {
+            if tx.execute(
+                "UPDATE mutations SET state='committed',committed_snapshot=?1 WHERE transaction_id=?2 AND state IN ('quarantined','moved','replaced')",
+                params![root.as_str(), id.as_str()],
+            )? != 1 {
+                return Err(JournalError::Invariant("mutation changed before completion"));
+            }
+            tx.execute(
+                "DELETE FROM mutation_objects WHERE transaction_id=?1",
+                [id.as_str()],
+            )?;
+        }
+        Ok(root)
+}
+
+pub use history_reservation::{OriginalNativeDirectoryFootprint, OriginalNativeDirectoryPhaseChain};
+pub use history_reservation::directory::AndroidDirectoryHistoryPlan;
+pub use history_reservation::directory::AndroidDirectorySqlOutcome;
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+pub use android_original::{AndroidDirectoryJournal,AndroidDirectoryClose,AndroidDirectoryFailure,AndroidDirectoryProgress};
+pub use history_reservation::{OriginalNativeDeleteFootprint,OriginalNativeDeletePhaseChain,AndroidFileDeleteHistoryPlan,AndroidFileDeleteSqlOutcome};
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+pub use android_original::{AndroidFileDeleteJournal,AndroidFileDeleteClose,AndroidFileDeleteFailure,AndroidFileDeleteProgress};
+
+pub use history_reservation::{OriginalNativeCopyFootprint,OriginalNativeCopyPhaseChain,AndroidFileCopyHistoryPlan,AndroidFileCopySqlOutcome,android_copy_destination_entry_id};
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+pub use android_original::{AndroidFileCopyJournal,AndroidFileCopyClose,AndroidFileCopyFailure,AndroidFileCopyProgress};

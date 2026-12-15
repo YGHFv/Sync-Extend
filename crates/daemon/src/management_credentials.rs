@@ -63,6 +63,77 @@ fn unprotect(config: &ManagementConfig, bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(value.token.into_bytes())
 }
 
+#[cfg(windows)]
+pub(crate) fn rotated_ciphertext(before: &ManagementConfig, after: &ManagementConfig,
+    original: &[u8]) -> Result<Vec<u8>> {
+    before.validate()?; after.validate()?;
+    let mut expected = before.clone(); expected.token_file = after.token_file.clone();
+    if &expected != after || before.token_file == after.token_file
+        || before.token_protection != TokenProtection::WindowsUser {
+        return Err("only a current-user management token selector change is allowed".into());
+    }
+    let mut old = unprotect(before, original)?;
+    let mut token = format!("{}{}", EntryId::random()?, EntryId::random()?).into_bytes();
+    let different = valid(&token) && token != old;
+    old.fill(0);
+    if !different { token.fill(0); return Err("new random management token must differ; no retry".into()); }
+    let encrypted = protect(after, &token); token.fill(0);
+    let encrypted = encrypted?;
+    verify_rotated_ciphertext(before, after, original, &encrypted)?;
+    Ok(encrypted)
+}
+
+#[cfg(windows)]
+pub(crate) fn verify_rotated_ciphertext(before: &ManagementConfig, after: &ManagementConfig,
+    original: &[u8], next: &[u8]) -> Result<()> {
+    before.validate()?; after.validate()?;
+    let mut expected = before.clone(); expected.token_file = after.token_file.clone();
+    if &expected != after || before.token_file == after.token_file
+        || before.token_protection != TokenProtection::WindowsUser {
+        return Err("management settings other than token_file changed".into());
+    }
+    let mut old = unprotect(before, original)?; let mut new = unprotect(after, next)?;
+    let different = valid(&old) && valid(&new) && old != new;
+    old.fill(0); new.fill(0);
+    if !different { return Err("new protected token differs from the original binding".into()); }
+    Ok(())
+}
+
+/// Same secret, new explicitly selected protected token pathname. The caller
+/// retains the original source HANDLE and the new private creator throughout.
+/// This returns only DPAPI ciphertext; it never generates or reveals a token.
+#[cfg(windows)]
+pub(crate) fn rebind_current_user_token(
+    original: &ManagementConfig,
+    relocated: &ManagementConfig,
+    original_ciphertext: &[u8],
+) -> Result<Vec<u8>> {
+    original.validate()?; relocated.validate()?;
+    let mut expected = original.clone();
+    expected.token_file.clone_from(&relocated.token_file);
+    if original.token_protection != TokenProtection::WindowsUser
+        || original == relocated || expected != *relocated
+        || original_ciphertext.is_empty() || original_ciphertext.len() > 4096 {
+        return Err("explicit same-credential current-user token relocation required".into());
+    }
+    let token = unprotect(original, original_ciphertext)?;
+    let rebound = protect(relocated, &token)?;
+    if rebound.is_empty() || rebound.len() > 4096
+        || unprotect(relocated, &rebound)? != token {
+        return Err("relocated protected token did not retain its exact credential binding".into());
+    }
+    Ok(rebound)
+}
+
+#[cfg(windows)]
+pub(crate) fn validate_current_user_original(config:&ManagementConfig, ciphertext:&[u8])->Result<()> {
+    config.validate()?;
+    if config.token_protection != TokenProtection::WindowsUser || ciphertext.is_empty() || ciphertext.len()>4096 {
+        return Err("bounded original current-user management credential required".into())
+    }
+    let _=unprotect(config,ciphertext)?;Ok(())
+}
+
 #[cfg(not(windows))]
 fn protect(_: &ManagementConfig, _: &[u8]) -> Result<Vec<u8>> {
     Err("windows_user management protection requires Windows".into())

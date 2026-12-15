@@ -520,10 +520,16 @@ struct PreviewState {
 }
 
 struct PreviewGlobal {
+    // Internal scan invalidation epoch, including unconfigured/same-generation ABA.
+    // None is permanently poisoned on overflow; it is never reset in-process.
+    scan_serial: Option<u64>,
     owner: Option<PreviewState>,
     // The one raw-body charge outlives owner stop/token/generation changes.
     // Its exact token is transferred from reading to pending to the worker.
     quota: Option<PreviewQuota>,
+    // Admission only. The actual LocalSpace/Journal never enter this registry.
+    // This exact token outlives a generation change until its original turn ends.
+    owner_turn: Option<OwnerTurnIdentity>,
 }
 
 struct OwnerPreviewContext {
@@ -534,9 +540,160 @@ struct OwnerPreviewContext {
 }
 
 static PREVIEW_STATE: std::sync::Mutex<PreviewGlobal> = std::sync::Mutex::new(PreviewGlobal {
+    scan_serial: Some(0),
     owner: None,
     quota: None,
+    owner_turn: None,
 });
+
+struct OwnerTurnIdentity {
+    generation: Option<EntryId>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+/// One admission turn on the retained resource actor. This is not a native or
+/// SQLite capability: only the caller already holding LocalSpace can use it.
+/// A stale turn can release only the original registry token it was issued.
+pub(crate) struct RestorePreviewOwnerTurn {
+    scan_serial: u64,
+    generation: Option<EntryId>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl RestorePreviewOwnerTurn {
+    pub(crate) fn current(&self) -> bool {
+        use std::sync::{atomic::Ordering, Arc};
+        !self.cancelled.load(Ordering::Acquire)
+            && !super::control_stop_requested()
+            && PREVIEW_STATE.lock().ok().is_some_and(|global| {
+                global.scan_serial == Some(self.scan_serial)
+                    && global.owner.as_ref().map(|state| &state.generation) == self.generation.as_ref()
+                    && global.owner_turn.as_ref().is_some_and(|turn| {
+                        turn.generation == self.generation
+                            && Arc::ptr_eq(&turn.cancelled, &self.cancelled)
+                    })
+            })
+    }
+}
+
+/// Read-only admission epoch; no LocalSpace/Journal or public control capability.
+pub(crate) struct RestorePreviewScanEpoch {
+    generation: Option<EntryId>,
+    serial: u64,
+}
+impl RestorePreviewScanEpoch {
+    /// Collection decision ONLY, never authorizes root/CAS/Journal work.
+    pub(crate) fn still_configured(&self) -> bool {
+        !super::control_stop_requested() && PREVIEW_STATE.lock().ok().is_some_and(|global| {
+            global.scan_serial == Some(self.serial)
+                && global.owner.as_ref().map(|state| &state.generation) == self.generation.as_ref()
+        })
+    }
+    pub(crate) fn current(&self, turn: &RestorePreviewOwnerTurn) -> bool {
+        self.serial == turn.scan_serial && self.generation == turn.generation && turn.current()
+    }
+    /// Final memory-only readiness publication after all planned report IO. The
+    /// epoch and exact original registry token cannot rotate under this lock.
+    pub(crate) fn publish_ready(&self, turn: &RestorePreviewOwnerTurn) -> bool {
+        use std::sync::{atomic::Ordering, Arc};
+        let Ok(global) = PREVIEW_STATE.lock() else { return false; };
+        if super::control_stop_requested() || turn.cancelled.load(Ordering::Acquire)
+            || global.scan_serial != Some(self.serial) || turn.scan_serial != self.serial
+            || self.generation != turn.generation
+            || global.owner.as_ref().map(|state| &state.generation) != self.generation.as_ref()
+            || !global.owner_turn.as_ref().is_some_and(|owned| owned.generation == self.generation
+                && Arc::ptr_eq(&owned.cancelled, &turn.cancelled)) { return false; }
+        super::READY.store(true, Ordering::Release);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        super::super::local_control::READY.store(true, Ordering::Release);
+        if super::control_stop_requested() {
+            super::READY.store(false, Ordering::Release);
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            super::super::local_control::READY.store(false, Ordering::Release);
+            return false;
+        }
+        true
+    }
+}
+impl RestorePreviewOwnerTurn {
+    /// One deliberate readiness transition. It invalidates this exact turn, so
+    /// no resource work may start until its Drop and a new matching owner turn.
+    pub(crate) fn defer_for_scan(&self) -> Option<RestorePreviewScanEpoch> {
+        use std::sync::{atomic::Ordering, Arc};
+        let mut global = PREVIEW_STATE.lock().ok()?;
+        if self.cancelled.load(Ordering::Acquire) || super::control_stop_requested()
+            || global.scan_serial != Some(self.scan_serial)
+            || global.owner.as_ref().map(|state| &state.generation) != self.generation.as_ref()
+            || !global.owner_turn.as_ref().is_some_and(|turn| turn.generation == self.generation
+                && Arc::ptr_eq(&turn.cancelled, &self.cancelled)) {
+            return None;
+        }
+        super::READY.store(false, Ordering::Release);
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        super::super::local_control::READY.store(false, Ordering::Release);
+        invalidate(&mut global);
+        if let Some(state) = global.owner.as_mut() {
+            match state.cache_epoch.checked_add(1) {
+                Some(value) => state.cache_epoch = value,
+                None => global.owner = None,
+            }
+        }
+        if global.owner.as_ref().map(|state| &state.generation) != self.generation.as_ref() {
+            return None;
+        }
+        Some(RestorePreviewScanEpoch { generation: self.generation.clone(), serial: global.scan_serial? })
+    }
+}
+
+impl Drop for RestorePreviewOwnerTurn {
+    fn drop(&mut self) {
+        if let Ok(mut global) = PREVIEW_STATE.lock() {
+            if global.owner_turn.as_ref().is_some_and(|turn| {
+                turn.generation == self.generation
+                    && std::sync::Arc::ptr_eq(&turn.cancelled, &self.cancelled)
+            }) {
+                global.owner_turn = None;
+            }
+        }
+    }
+}
+
+fn begin_owner_turn(refuse_queued_preview: bool) -> Option<RestorePreviewOwnerTurn> {
+    let mut global = PREVIEW_STATE.lock().ok()?;
+    let scan_serial = global.scan_serial?;
+    if global.owner_turn.is_some()
+        || global.quota.as_ref().is_some_and(|quota| {
+            // A body already being read must reach Pending without a new
+            // scan claiming its actor. Only Pending can be consumed here.
+            refuse_queued_preview || quota.phase != PreviewQuotaPhase::Pending
+        })
+        || super::control_stop_requested()
+    {
+        return None;
+    }
+    let generation = global.owner.as_ref().map(|state| state.generation.clone());
+    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    global.owner_turn = Some(OwnerTurnIdentity {
+        generation: generation.clone(),
+        cancelled: cancelled.clone(),
+    });
+    Some(RestorePreviewOwnerTurn { scan_serial, generation, cancelled })
+}
+
+/// The actor may take the pending preview, so this turn permits its own quota.
+pub(crate) fn try_restore_preview_owner_turn() -> Option<RestorePreviewOwnerTurn> {
+    begin_owner_turn(false)
+}
+
+/// A DAV reservation never jumps ahead of a Reading/Pending/Flight preview.
+pub(crate) fn try_restore_preview_http_turn() -> Option<RestorePreviewOwnerTurn> {
+    begin_owner_turn(true)
+}
+
+pub(crate) fn restore_preview_pending_space() -> Option<SpaceId> {
+    PREVIEW_STATE.lock().ok()?.owner.as_ref()?.pending.as_ref()
+        .map(|pending| pending.request.space_id.clone())
+}
 
 fn release_quota_locked(
     global: &mut PreviewGlobal,
@@ -578,6 +735,7 @@ fn reserve_preview_body(
         .map_err(|_| "preview owner unavailable")?;
     if !(1..=MAX_PREVIEW_BODY).contains(&raw_bytes)
         || global.quota.is_some()
+        || global.owner_turn.is_some()
         || !global
             .owner
             .as_ref()
@@ -602,6 +760,10 @@ fn reserve_preview_body(
 
 fn invalidate(global: &mut PreviewGlobal) {
     use std::sync::atomic::Ordering;
+    global.scan_serial = global.scan_serial.and_then(|value| value.checked_add(1));
+    if let Some(turn) = &global.owner_turn {
+        turn.cancelled.store(true, Ordering::Release);
+    }
     if let Some(quota) = &global.quota {
         quota.cancelled.store(true, Ordering::Release);
     }
@@ -1071,6 +1233,7 @@ pub fn serve_preview(
             if state.generation != *generation
                 || !state.spaces.contains_key(&value.request.space_id)
                 || state.pending.is_some()
+                || global.owner_turn.is_some()
                 || !global.quota.as_ref().is_some_and(|quota| {
                     quota.phase == PreviewQuotaPhase::Reading
                         && quota.raw_bytes == length

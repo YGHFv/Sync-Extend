@@ -18,7 +18,7 @@ use sync_extend_core_model::{
 mod linux;
 
 #[cfg(target_os = "linux")]
-pub use linux::UnixStorageRetirementNativeTerminal;
+pub use linux::{UnixStorageRetirementNativeTerminal,OwnedUnixRetirementNativeTerminal};
 #[cfg(target_os = "linux")]
 pub(crate) use linux::inventory_context;
 

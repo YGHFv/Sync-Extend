@@ -27,9 +27,39 @@ use sync_extend_core_model::{
 };
 use sync_extend_reconcile::{LocalSpace, ReconcileError, WebDavBaseline, WebDavCommit};
 
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+struct CopyJsonBuffer<const N:usize>{bytes:[u8;N],used:usize}
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+impl<const N:usize> CopyJsonBuffer<N>{
+    fn new()->Self{Self{bytes:[0;N],used:0}}
+    fn as_bytes(&self)->&[u8]{&self.bytes[..self.used]}
+}
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+impl<const N:usize> std::io::Write for CopyJsonBuffer<N>{
+    fn write(&mut self,value:&[u8])->std::io::Result<usize>{
+        let end=self.used.checked_add(value.len()).filter(|end|*end<=N)
+            .ok_or_else(||std::io::Error::new(std::io::ErrorKind::InvalidData,"COPY safe output capacity"))?;
+        self.bytes[self.used..end].copy_from_slice(value);self.used=end;Ok(value.len())
+    }
+    fn flush(&mut self)->std::io::Result<()>{Ok(())}
+}
+
+mod admission;
 mod diagnostics;
 mod host_tls;
 mod polling;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+mod android_create;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(crate) use android_create::{dispatch_original_create, AndroidCreateHttpTerminal};
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(crate) use android_create::{dispatch_original_replace, AndroidReplaceHttpTerminal};
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+mod android_gateway;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(crate) use android_gateway::serve_android_original_create;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(crate) use android_gateway::serve_android_original_replace;
 #[cfg(windows)]
 mod recovered;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -227,6 +257,18 @@ pub fn serve(
     } else {
         None
     };
+    if let Some(owner) = polling.take() {
+        // The retained owner remains on this exact thread. Only bounded raw
+        // socket admission/refusal runs on the joined intake thread.
+        return admission::serve_retained(
+            runtime, limits, scan_interval_secs, shutdown,
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            control,
+            #[cfg(target_os = "linux")]
+            linux_owner,
+            owner, gateway, tls,
+        );
+    }
     let mut locks = Locks::default();
     let mut requests = 0u64;
     // A due scan cannot be postponed by more than four accepted connections.
@@ -640,6 +682,36 @@ fn private_upload_parent(path: &Path) -> Result<(), Box<dyn std::error::Error>> 
     Ok(())
 }
 
+const FILE_MUTATION_METHODS: [&str; 5] = ["PUT", "DELETE", "MOVE", "COPY", "MKCOL"];
+
+/// The caller still supplies the original, current native-owner decision.
+fn file_mutation_supported(method: &str, native_write_supported: bool) -> bool {
+    native_write_supported && (!cfg!(target_os = "linux") || method == "PUT")
+}
+
+/// Describe configured handler candidates, without acquiring a running owner or
+/// authorizing an account. Even a listed method still needs runtime admission.
+pub(crate) fn configured_operation_support(export: &webdav::WebDavExport) -> serde_json::Value {
+    let candidate_native = export.writable
+        && if cfg!(windows) {
+            export.allow_native_windows_writes
+        } else {
+            cfg!(target_os = "linux")
+        };
+    let methods: Vec<_> = FILE_MUTATION_METHODS
+        .iter()
+        .copied()
+        .filter(|method| file_mutation_supported(method, candidate_native))
+        .collect();
+    serde_json::json!({
+        "format_version": 1,
+        "configuration_only": true,
+        "read_methods": ["GET", "HEAD", "PROPFIND", "OPTIONS"],
+        "file_mutations": if methods.is_empty() { "unavailable" } else { "runtime_required" },
+        "mutation_methods": methods,
+    })
+}
+
 fn dispatch(
     runtime: &Runtime,
     limits: &LocalLimits,
@@ -673,10 +745,8 @@ fn dispatch(
             false
         }
     };
-    if matches!(
-        request.method.as_str(),
-        "PUT" | "DELETE" | "MOVE" | "COPY" | "MKCOL"
-    ) && (!native_write_supported || (cfg!(target_os = "linux") && request.method != "PUT"))
+    if FILE_MUTATION_METHODS.contains(&request.method.as_str())
+        && !file_mutation_supported(&request.method, native_write_supported)
     {
         return Err(501);
     }
@@ -1509,3 +1579,17 @@ fn propfind_manifest(
     xml.push_str("</D:multistatus>");
     Ok(xml)
 }
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(crate) use android_create::{dispatch_original_directory, AndroidDirectoryHttpTerminal};
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub(crate) use android_gateway::{serve_android_original_directory, AndroidDirectoryGatewayClosed, AndroidDirectoryGatewayFailure};
+
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+pub(crate) use android_create::{dispatch_original_delete,AndroidFileDeleteHttpTerminal};
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+pub(crate) use android_create::{dispatch_original_copy,AndroidFileCopyHttpTerminal};
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+pub(crate) use android_gateway::{serve_android_original_copy,AndroidFileCopyGatewayClosed,AndroidFileCopyGatewayFailure};
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+pub(crate) use android_gateway::{serve_android_original_delete,AndroidFileDeleteGatewayClosed,AndroidFileDeleteGatewayFailure};

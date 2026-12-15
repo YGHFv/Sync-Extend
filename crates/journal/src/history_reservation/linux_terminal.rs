@@ -150,6 +150,7 @@ fn parse<T: for<'a> Deserialize<'a> + Serialize>(json: &str) -> Result<T> {
 fn validate_final(json: &str) -> Result<(Final, Stored)> {
     let value: Final = parse(json)?;
     let stored: Stored = parse(&value.reservation_json)?;
+        if stored.version==7 { return Err(JournalError::Invariant("legacy cancellation/cleanup refuses COPY purpose")); }
     stored.validate(sync_extend_core_model::limits::MAX_ENTRIES)?;
     let snapshot: Manifest = parse(&value.snapshot_json)?;
     let operations: Vec<Operation> = value

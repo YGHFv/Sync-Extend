@@ -209,10 +209,12 @@ pub(super) fn storage_receive_owners(
             "storage receive requires exact worktree-free initialized identity",
         ));
     }
+    // Schedule rows have their own bounded, identity-bound catalog audit.
+    crate::storage_replica_schedule::audit_connection(view.connection)?;
     let keys: Vec<String> = view
         .connection
-        .prepare_cached("SELECT key FROM main.local_state ORDER BY key")?
-        .query_map([], |row| row.get(0))?
+        .prepare_cached("SELECT key FROM main.local_state WHERE instr(key, ?1) != 1 ORDER BY key LIMIT 4")?
+        .query_map([crate::storage_replica_schedule::PREFIX], |row| row.get(0))?
         .collect::<rusqlite::Result<_>>()?;
     if keys != ["device_id", "space_id", "storage_role"] {
         return Err(invalid("storage receive exact role identity keys"));

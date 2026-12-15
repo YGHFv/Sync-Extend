@@ -12,10 +12,14 @@ mod easytier;
 mod ksu_gateway_config;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 mod ksu_export_config;
+#[cfg(any(target_os = "linux", target_os = "android"))]
+mod ksu_account_config;
 #[cfg(windows)]
 mod windows_export_config;
 #[cfg(windows)]
 mod windows_private_profile;
+#[cfg(windows)]
+mod windows_configuration_relocation;
 #[cfg(target_os = "linux")]
 mod linux_namespace;
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -25,6 +29,8 @@ mod management_credentials;
 mod native_history_audit;
 mod original_content_cli;
 mod original_page_cli;
+#[cfg(windows)]
+mod original_session_cli;
 #[cfg(windows)]
 mod protected_deployment;
 #[cfg(windows)]
@@ -83,6 +89,56 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Observe bounded NTFS stream metadata for one explicitly selected file.
+    #[cfg(windows)]
+    WindowsFileStreamInspect {
+        #[arg(long)]
+        path: PathBuf,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..=1024))]
+        max_streams: u32,
+        #[arg(long, value_parser = clap::value_parser!(u32).range(4096..=1048576))]
+        max_buffer_bytes: u32,
+        #[arg(long, value_parser = clap::value_parser!(u64).range(1..=60))]
+        seconds: u64,
+    },
+    /// Describe the native configuration-only relocation and bound lifecycle script.
+    #[cfg(windows)]
+    WindowsConfigurationRelocationCapabilities,
+    /// Inspect an explicit new configuration location; original data stays put.
+    #[cfg(windows)]
+    WindowsConfigurationRelocationContext {
+        #[arg(long)] install_root: PathBuf,
+        #[arg(long)] deployment: PathBuf,
+        #[arg(long)] owner_generation: String,
+        #[arg(long)] destination: PathBuf,
+    },
+    /// Explicitly relocate only configuration and protected credentials; data stays put.
+    #[cfg(windows)]
+    WindowsConfigurationRelocationApply {
+        #[arg(long)] install_root: PathBuf,
+        #[arg(long)] deployment: PathBuf,
+        #[arg(long)] owner_generation: String,
+        #[arg(long)] request: PathBuf,
+    },
+    /// Inspect or explicitly finish only a persisted source-closed relocation.
+    #[cfg(windows)]
+    WindowsConfigurationRelocationInspect {
+        #[arg(long)] install_root: PathBuf,
+        #[arg(long)] deployment: PathBuf,
+        #[arg(long)] complete: bool,
+    },
+    /// Retain completed relocation descriptors across the caller's lifecycle lock.
+    #[cfg(windows)]
+    WindowsConfigurationRelocationGuard {
+        #[arg(long)] install_root: PathBuf,
+        #[arg(long)] deployment: PathBuf,
+    },
+    /// Verify actual stopped writers before explicit start of a relocated config.
+    #[cfg(windows)]
+    WindowsConfigurationRelocationStopped {
+        #[arg(long)] install_root: PathBuf,
+        #[arg(long)] deployment: PathBuf,
+    },
     /// CREATE a private new profile and retain its directory guards to finish.
     #[cfg(windows)]
     WindowsPrivateProfile {
@@ -105,6 +161,36 @@ enum Command {
         #[arg(long)]
         request: Option<PathBuf>,
     },
+    /// Rotate one WebDAV secret or add one readonly account while the original managed owner is stopped.
+    #[cfg(windows)]
+    WindowsWebdavAccount {
+        #[arg(long)]
+        install_root: PathBuf,
+        #[arg(long)]
+        deployment: PathBuf,
+        #[arg(long)]
+        owner_generation: String,
+        #[arg(long, conflicts_with = "request", required_unless_present = "request")]
+        context: bool,
+        #[arg(long)]
+        request: Option<PathBuf>,
+    },
+    /// Rotate management credentials while stopped, or verify its explicit resume binding.
+    #[cfg(windows)]
+    WindowsManagementToken {
+        #[arg(long)]
+        install_root: PathBuf,
+        #[arg(long)]
+        deployment: PathBuf,
+        #[arg(long)]
+        owner_generation: String,
+        #[arg(long, conflicts_with_all = ["request", "resume_context"], required_unless_present_any = ["request", "resume_context"])]
+        context: bool,
+        #[arg(long, conflicts_with_all = ["context", "request"])]
+        resume_context: bool,
+        #[arg(long)]
+        request: Option<PathBuf>,
+    },
     /// Inspect or explicitly toggle one stopped, fixed-path KernelSU gateway.
     #[cfg(any(target_os = "linux", target_os = "android"))]
     KsuWebdavToggle {
@@ -120,6 +206,16 @@ enum Command {
         context: bool,
         #[arg(long, requires = "context")]
         export_name: Option<String>,
+        #[arg(long)]
+        request_hex: Option<String>,
+    },
+    /// Change one account while stopped; disclose a selected current secret only by explicit opt-in.
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    KsuWebdavAccount {
+        #[arg(long, conflicts_with_all = ["request_hex", "disclose"], required_unless_present = "request_hex")]
+        context: bool,
+        #[arg(long, requires = "request_hex")]
+        disclose: bool,
         #[arg(long)]
         request_hex: Option<String>,
     },
@@ -522,6 +618,173 @@ enum Command {
         #[arg(long, value_parser = clap::value_parser!(u64).range(1..=86400))]
         scan_interval_secs: Option<u64>,
     },
+    /// Explicit Android original-FD CREATE gateway; optional one OPTIONS preflight. No polling,
+    /// retries, replacement, general native Ready, or ordinary DAV opt-in.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalCreateGateway {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        expected_snapshot: String,
+        /// Permit one authenticated, exact-resource, empty OPTIONS before the only PUT.
+        #[arg(long)]
+        allow_options: bool,
+        #[arg(long,default_value_t=4*1024*1024,value_parser=clap::value_parser!(u32).range(1..=4194304))]
+        max_bytes: u32,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
+    /// Explicit Android original-FD REPLACE gateway; optional one OPTIONS preflight. No polling,
+    /// retries, general native Ready, or ordinary DAV opt-in.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalReplaceGateway {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        expected_snapshot: String,
+        /// Permit one authenticated, exact-resource, empty OPTIONS before the only PUT.
+        #[arg(long)]
+        allow_options: bool,
+        #[arg(long,default_value_t=4*1024*1024,value_parser=clap::value_parser!(u32).range(1..=4194304))]
+        max_bytes: u32,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
+    /// Copy one ordinary file to an absent destination using existing verified CAS only.
+    /// UNKNOWN requires explicit recovery; this command never overwrites or retries.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalCopy {
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        source_entry_id: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        destination: String,
+        #[arg(long)]
+        expected_snapshot: String,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
+    /// Serve one authenticated COPY with explicit Overwrite:F, Depth:0 and no body.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalCopyGateway {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        source_entry_id: String,
+        #[arg(long)]
+        source: String,
+        #[arg(long)]
+        destination: String,
+        #[arg(long)]
+        expected_snapshot: String,
+        #[arg(long)]
+        allow_options: bool,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
+    /// Serve one authenticated empty DELETE on the fixed finite loopback gateway.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalDeleteGateway {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        entry_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        expected_snapshot: String,
+        #[arg(long)]
+        allow_options: bool,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
+    /// Serve one authenticated empty MKCOL on the fixed finite loopback gateway.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalMkcolGateway {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        expected_snapshot: String,
+        #[arg(long)]
+        allow_options: bool,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
+    /// Remove one explicitly selected ordinary file; old bytes remain retained.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalDelete {
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        entry_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        expected_snapshot: String,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
+    /// Create one empty directory with an explicit baseline on one finite original graph.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalMkcol {
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long)]
+        expected_snapshot: String,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
+    /// Observe the exact user, backup and scratch slots of one pending REPLACE.
+    /// Fresh observations never resume a write or establish historical completion.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalReplaceObserveNative {
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        attempt: String,
+        #[arg(long)]
+        intent_digest: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
+    /// Observe one persisted Android REPLACE attempt using a fresh quiescent graph.
+    /// This is not recovery, completion, retry, or historical native verification.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    AndroidOriginalReplaceInspect {
+        #[arg(long)]
+        space_id: String,
+        #[arg(long)]
+        attempt: String,
+        #[arg(long)]
+        intent_digest: String,
+        #[arg(long)]
+        path: String,
+        #[arg(long,value_parser=clap::value_parser!(u64).range(6..=600))]
+        seconds: u64,
+    },
     /// Check the gateway configuration and, when enabled, the local credential file.
     WebdavCheck {
         #[arg(long)]
@@ -632,6 +895,26 @@ enum Command {
         transaction: String,
         #[arg(long)]
         allow_non_atomic_tree: bool,
+    },
+    /// One explicitly planned supported session; partial progress is durable.
+    #[cfg(windows)]
+    ExchangeOriginalSession {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        address: std::net::SocketAddr,
+    },
+    /// Accept one exact preapproved supported plan, without automatic retries.
+    #[cfg(windows)]
+    ServeOriginalSession {
+        #[arg(long)]
+        data_dir: PathBuf,
+        #[arg(long)]
+        plan: PathBuf,
+        #[arg(long)]
+        listen: std::net::SocketAddr,
     },
     /// Run delayed paired original cycles; retained signed resolutions precede pages.
     #[cfg(windows)]
@@ -1599,6 +1882,15 @@ fn print(value: &impl serde::Serialize) -> Result<(), Box<dyn std::error::Error>
     Ok(())
 }
 
+/// Fallible output only for the explicit replacement owner. The original
+/// terminal remains in the caller through serialization, write and flush.
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+fn print_android_replace(value:&serde_json::Value)->Result<(),Box<dyn std::error::Error>> {
+    use std::io::Write;
+    let mut bytes=serde_json::to_vec(value)?;bytes.push(b'\n');
+    let stdout=std::io::stdout();let mut output=stdout.lock();
+    output.write_all(&bytes)?;output.flush()?;Ok(())
+}
 #[cfg(target_os = "linux")]
 fn main() -> ExitCode {
     // The Linux storage-only owner must run before any ordinary thread is
@@ -1626,7 +1918,547 @@ fn main() -> ExitCode {
 
 #[inline(never)]
 fn run() -> ExitCode {
+    #[cfg(windows)]
+    let parsed = {
+        // Inspect errors must not echo an arbitrary path, argument or raw OS error.
+        // An exact token only selects error redaction; Clap still parses exactly once.
+        let stream_route = std::env::args_os().skip(1)
+            .any(|argument| argument == "windows-file-stream-inspect");
+        match Cli::try_parse() {
+            Ok(parsed) => parsed,
+            Err(error) if stream_route => {
+                if matches!(error.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) {
+                    use std::io::Write as _;
+                    let safe_help = b"syncd windows-file-stream-inspect --path <ABSOLUTE_LOCAL_FILE> --max-streams <1..1024> --max-buffer-bytes <4096..1048576; multiple of 8> --seconds <1..60>\nObserves stream metadata only; no content or ACL inspection, copying or atomic snapshot.\n";
+                    let mut output = std::io::stdout().lock();
+                    return if output.write_all(safe_help).and_then(|()| output.flush()).is_ok() {
+                        ExitCode::SUCCESS
+                    } else {
+                        ExitCode::FAILURE
+                    };
+                }
+                eprintln!("syncd: invalid Windows stream inspection arguments");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => error.exit(),
+        }
+    };
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    let parsed = {
+        let copy_route = std::env::args_os().skip(1)
+            .any(|argument| argument == "android-original-copy" || argument == "android-original-copy-gateway");
+        let delete_route = std::env::args_os().skip(1)
+            .any(|argument| argument == "android-original-delete" || argument == "android-original-delete-gateway");
+        let directory_route = std::env::args_os().skip(1)
+            .any(|argument| argument == "android-original-mkcol" || argument == "android-original-mkcol-gateway");
+        match Cli::try_parse() {
+            Ok(parsed) => parsed,
+            Err(error) if copy_route => {
+                if matches!(error.kind(),clap::error::ErrorKind::DisplayHelp|clap::error::ErrorKind::DisplayVersion){
+                    use std::io::Write as _;
+                    let help=b"syncd android-original-copy --space-id <ID> --source-entry-id <ID> --source <PORTABLE_PATH> --destination <PORTABLE_PATH> --expected-snapshot <ID> --seconds <6..600>\nsyncd android-original-copy-gateway --config <FIXED_ANDROID_CONFIG> --space-id <ID> --source-entry-id <ID> --source <PORTABLE_PATH> --destination <PORTABLE_PATH> --expected-snapshot <ID> [--allow-options] --seconds <6..600>\nCopies one ordinary file using existing verified CAS to an absent target. No overwrite, automatic retry or remote completion.\n";
+                    let mut output=std::io::stdout().lock();
+                    return if output.write_all(help).and_then(|()|output.flush()).is_ok(){ExitCode::SUCCESS}else{ExitCode::FAILURE};
+                }
+                eprintln!("syncd: invalid explicit Android COPY arguments");return ExitCode::FAILURE;
+            }
+            Err(error) if delete_route => {
+                if matches!(error.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) {
+                    use std::io::Write as _;
+                    let help=b"syncd android-original-delete --space-id <ID> --entry-id <ID> --path <PORTABLE_PATH> --expected-snapshot <ID> --seconds <6..600>\nRemoves one user name; old content remains retained, no space or remote completion is claimed.\nsyncd android-original-delete-gateway --config <FIXED_ANDROID_CONFIG> --space-id <ID> --entry-id <ID> --path <PORTABLE_PATH> --expected-snapshot <ID> [--allow-options] --seconds <6..600>\nThe local command and authenticated finite HTTP gateway are separate operations.\n";
+                    let mut output=std::io::stdout().lock();
+                    return if output.write_all(help).and_then(|()|output.flush()).is_ok() {ExitCode::SUCCESS} else {ExitCode::FAILURE};
+                }
+                eprintln!("syncd: invalid Android file DELETE arguments");
+                return ExitCode::FAILURE;
+            }
+            Err(error) if directory_route => {
+                if matches!(error.kind(), clap::error::ErrorKind::DisplayHelp | clap::error::ErrorKind::DisplayVersion) {
+                    use std::io::Write as _;
+                    let safe_help = b"syncd android-original-mkcol --space-id <ID> --path <PORTABLE_PATH> --expected-snapshot <ID> --seconds <6..600>\nsyncd android-original-mkcol-gateway --config <FIXED_ANDROID_CONFIG> --space-id <ID> --path <PORTABLE_PATH> --expected-snapshot <ID> [--allow-options] --seconds <6..600>\nThe local directory command and authenticated finite HTTP gateway are separate operations.\n";
+                    let mut output = std::io::stdout().lock();
+                    return if output.write_all(safe_help).and_then(|()| output.flush()).is_ok() {
+                        ExitCode::SUCCESS
+                    } else { ExitCode::FAILURE };
+                }
+                eprintln!("syncd: invalid Android directory command arguments");
+                return ExitCode::FAILURE;
+            }
+            Err(error) => error.exit(),
+        }
+    };
+    #[cfg(not(any(windows,all(target_os="android",target_arch="aarch64"))))]
     let parsed = Cli::parse();
+    #[cfg(windows)]
+    if let Command::WindowsFileStreamInspect { path, max_streams, max_buffer_bytes, seconds } = &parsed.command {
+        use std::{io::Write as _, os::windows::ffi::OsStrExt as _, path::{Component, Prefix}};
+        use sync_extend_platform_fs::{GuardedReadFile, WindowsOriginalCloseAttempt,
+            WindowsStreamInspectionLimits, inspect_windows_file_streams};
+        let Some(deadline) = std::time::Instant::now().checked_add(Duration::from_secs(*seconds)) else {
+            eprintln!("syncd: Windows stream inspection deadline refused");
+            return ExitCode::FAILURE;
+        };
+        if parsed.limits.is_some() || parsed.transport_attempt_policy.is_some()
+            || parsed.transport_attempt_budget_dir.is_some() {
+            eprintln!("syncd: Windows stream inspection accepts only its explicit finite arguments");
+            return ExitCode::FAILURE;
+        }
+        let units: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let disk_path = matches!(path.components().next(), Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(), Prefix::Disk(_)));
+        if !path.is_absolute() || !disk_path || !(3..=32767).contains(&units.len())
+            || units.iter().any(|unit| *unit < 32 || *unit == 127)
+            || units.iter().skip(2).any(|unit| *unit == u16::from(b':'))
+            || path.components().any(|component| matches!(component, Component::ParentDir)) {
+            eprintln!("syncd: Windows stream inspection requires one absolute local file path");
+            return ExitCode::FAILURE;
+        }
+        let limits = WindowsStreamInspectionLimits { max_streams: *max_streams, max_buffer_bytes: *max_buffer_bytes };
+        if let Err(error) = limits.validate() {
+            let _retained = Box::leak(Box::new(error));
+            eprintln!("syncd: Windows stream inspection limits refused");
+            return ExitCode::FAILURE;
+        }
+        if std::time::Instant::now() >= deadline {
+            eprintln!("syncd: Windows stream inspection deadline reached before open");
+            return ExitCode::FAILURE;
+        }
+        let original = match GuardedReadFile::open_retaining(path) {
+            Ok(original) => original,
+            Err(failure) => {
+                // Failed admission may retain the original resource after a failed close.
+                let _retained = Box::leak(Box::new(failure));
+                eprintln!("syncd: Windows stream inspection original open failed");
+                return ExitCode::FAILURE;
+            }
+        };
+        // Inspection uses this original HANDLE only. Close is attempted once even
+        // after inspection/deadline failure, with both actual terminals retained.
+        let observed = inspect_windows_file_streams(&original, limits, deadline);
+        let mut close = WindowsOriginalCloseAttempt::new();
+        original.close_into_attempt(&mut close);
+        let closed = close.finish();
+        match (observed, closed) {
+            (Ok(report), Ok(closed)) => {
+                let output_result = (|| -> std::io::Result<()> {
+                    if closed.actual_closed_handles() != 1 {
+                        return Err(std::io::Error::other("original close witness refused"));
+                    }
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "inspection deadline reached"));
+                    }
+                    let value = serde_json::json!({
+                        "schema": "sync-extend-windows-file-stream-inspection/v1",
+                        "status": if report.named_stream_count == 0 { "NO_NAMED_STREAM_OBSERVED" } else { "NAMED_STREAMS_OBSERVED" },
+                        "named_streams_observed": report.named_stream_count != 0,
+                        "named_stream_count": report.named_stream_count,
+                        "named_logical_bytes": report.named_logical_bytes,
+                        "named_allocation_bytes": report.named_allocation_bytes,
+                        "default_stream_bytes": report.default_stream_bytes,
+                        "observations_equal": true,
+                        "original_closed": true,
+                        "metadata_enumeration_complete": true,
+                        "content_read": false,
+                        "acl_inspected": false,
+                        "ads_copied": false,
+                        "atomic_snapshot": false
+                    });
+                    let mut bytes = serde_json::to_vec(&value).map_err(std::io::Error::other)?;
+                    if bytes.len() > 2048 {
+                        return Err(std::io::Error::other("inspection summary exceeds fixed bound"));
+                    }
+                    bytes.push(b'\n');
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "inspection deadline reached"));
+                    }
+                    let mut output = std::io::stdout().lock();
+                    output.write_all(&bytes)?;
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "inspection deadline reached"));
+                    }
+                    output.flush()?;
+                    if std::time::Instant::now() >= deadline {
+                        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "inspection deadline reached"));
+                    }
+                    Ok(())
+                })();
+                if let Err(error) = output_result {
+                    let _retained = Box::leak(Box::new((report, closed, error)));
+                    eprintln!("syncd: Windows stream inspection output failed");
+                    return ExitCode::FAILURE;
+                }
+                return ExitCode::SUCCESS;
+            }
+            (work, terminal) => {
+                let _retained = Box::leak(Box::new((work, terminal)));
+                eprintln!("syncd: Windows stream inspection or original close failed");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalCopy{space_id,source_entry_id,source,destination,expected_snapshot,seconds}=&parsed.command {
+        let entered=std::time::Instant::now();
+        let Some(deadline)=entered.checked_add(Duration::from_secs(*seconds)) else{return ExitCode::FAILURE;};
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: Android COPY accepts only explicit finite scope; existing verified CAS required");return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            source_entry_id.parse::<sync_extend_core_model::EntryId>()?,PortablePath::new(source.clone())?,
+            PortablePath::new(destination.clone())?,expected_snapshot.parse::<sync_extend_core_model::SnapshotId>()?))})();
+        let(space,entry,source,destination,expected)=match scope{Ok(value)=>value,Err(_)=>{
+            eprintln!("syncd: Android COPY explicit scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match sync_extend_reconcile::copy_android_file_once(&space,&entry,&source,&destination,&expected,
+            &sync_extend_core_model::limits::LocalLimits::default(),deadline){
+            Ok(closed)=>{let stdout=std::io::stdout();let mut output=stdout.lock();
+                match closed.write_summary(&mut output,deadline){Ok(())=>ExitCode::SUCCESS,
+                    Err(error)=>{let _retained=closed.retain_output_failure(error);ExitCode::FAILURE}}}
+            Err(failure)=>{let stdout=std::io::stdout();let mut output=stdout.lock();
+                let _retained=match failure.write_summary(&mut output,deadline){Ok(())=>failure,
+                    Err(error)=>failure.retain_output_failure(error)};ExitCode::FAILURE}
+        };
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalCopyGateway{config,space_id,source_entry_id,source,destination,expected_snapshot,allow_options,seconds}=&parsed.command {
+        let entered=std::time::Instant::now();
+        let Some(deadline)=entered.checked_add(Duration::from_secs(*seconds)) else{return ExitCode::FAILURE;};
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: COPY gateway accepts only explicit finite scope");return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            source_entry_id.parse::<sync_extend_core_model::EntryId>()?,PortablePath::new(source.clone())?,
+            PortablePath::new(destination.clone())?,expected_snapshot.parse::<sync_extend_core_model::SnapshotId>()?))})();
+        let(space,entry,source,destination,expected)=match scope{Ok(value)=>value,Err(_)=>{
+            eprintln!("syncd: COPY gateway explicit scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match webdav::serve_android_original_copy(config,&space,&entry,&source,&destination,&expected,*allow_options,deadline,
+            &sync_extend_core_model::limits::LocalLimits::default()){
+            Ok(closed)=>{let stdout=std::io::stdout();let mut output=stdout.lock();
+                match closed.write_summary(&mut output,deadline){Ok(())=>ExitCode::SUCCESS,
+                    Err(error)=>{let _retained=closed.retain_output_failure(error);ExitCode::FAILURE}}}
+            Err(failure)=>{let stdout=std::io::stdout();let mut output=stdout.lock();
+                let _retained=match failure.write_summary(&mut output,deadline){Ok(())=>failure,
+                    Err(error)=>failure.retain_output_failure(error)};ExitCode::FAILURE}
+        };
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalDeleteGateway{config,space_id,entry_id,path,expected_snapshot,allow_options,seconds}=&parsed.command {
+        let Some(deadline)=std::time::Instant::now().checked_add(Duration::from_secs(*seconds)) else {return ExitCode::FAILURE;};
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: file DELETE gateway accepts only explicit finite arguments");return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            entry_id.parse::<sync_extend_core_model::EntryId>()?,PortablePath::new(path.clone())?,expected_snapshot.parse::<sync_extend_core_model::SnapshotId>()?))})();
+        let(space,entry,path,snapshot)=match scope{Ok(scope)=>scope,Err(_)=>{
+            eprintln!("syncd: file DELETE gateway scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match webdav::serve_android_original_delete(config,&space,&entry,&path,&snapshot,*allow_options,deadline,
+            &sync_extend_core_model::limits::LocalLimits::default()){
+            Ok(closed)=>{
+                let stdout=std::io::stdout();let mut output=stdout.lock();
+                match closed.write_summary(&mut output,deadline){Ok(())=>ExitCode::SUCCESS,
+                    Err(error)=>{let _retained=closed.retain_output_failure(error);ExitCode::FAILURE}}
+            }
+            Err(failure)=>{
+                let stdout=std::io::stdout();let mut output=stdout.lock();
+                let _retained=match failure.write_summary(&mut output,deadline){Ok(())=>failure,
+                    Err(error)=>failure.retain_output_failure(error)};
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalMkcolGateway{config,space_id,path,expected_snapshot,allow_options,seconds}=&parsed.command {
+        let deadline=std::time::Instant::now()+Duration::from_secs(*seconds);
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: directory gateway accepts only explicit finite arguments");return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            PortablePath::new(path.clone())?,expected_snapshot.parse::<sync_extend_core_model::SnapshotId>()?))})();
+        let(space,path,snapshot)=match scope{Ok(scope)=>scope,Err(_)=>{
+            eprintln!("syncd: directory gateway scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match webdav::serve_android_original_directory(config,&space,&path,&snapshot,*allow_options,deadline,
+            &sync_extend_core_model::limits::LocalLimits::default()){
+            Ok(closed)=>{
+                let stdout=std::io::stdout();let mut output=stdout.lock();
+                match closed.write_summary(&mut output,deadline){Ok(())=>ExitCode::SUCCESS,
+                    Err(error)=>{let _retained=closed.retain_output_failure(error);ExitCode::FAILURE}}
+            }
+            Err(failure)=>{
+                let stdout=std::io::stdout();let mut output=stdout.lock();
+                let _retained=match failure.write_summary(&mut output,deadline){Ok(())=>failure,
+                    Err(error)=>failure.retain_output_failure(error)};
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalDelete{space_id,entry_id,path,expected_snapshot,seconds}=&parsed.command {
+        let entered=std::time::Instant::now();
+        let Some(deadline)=entered.checked_add(Duration::from_secs(*seconds)) else {return ExitCode::FAILURE;};
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: Android file DELETE accepts only explicit finite arguments");
+            return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((
+            space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            entry_id.parse::<sync_extend_core_model::EntryId>()?,
+            PortablePath::new(path.clone())?,
+            expected_snapshot.parse::<sync_extend_core_model::SnapshotId>()?))})();
+        let(space,entry,path,expected)=match scope {Ok(scope)=>scope,Err(_)=>{
+            eprintln!("syncd: Android file DELETE scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match sync_extend_reconcile::delete_android_file_once(&space,&entry,&path,&expected,
+            &sync_extend_core_model::limits::LocalLimits::default(),deadline){
+            Ok(closed)=>{
+                let stdout=std::io::stdout();let mut output=stdout.lock();
+                match closed.write_summary(&mut output,deadline){
+                    Ok(())=>ExitCode::SUCCESS,
+                    Err(error)=>{let _retained=closed.retain_output_failure(error);ExitCode::FAILURE}
+                }
+            }
+            Err(failure)=>{
+                let stdout=std::io::stdout();let mut output=stdout.lock();
+                let _retained=match failure.write_summary(&mut output,deadline){
+                    Ok(())=>failure,Err(error)=>failure.retain_output_failure(error),
+                };
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalMkcol{space_id,path,expected_snapshot,seconds}=&parsed.command {
+        let deadline=std::time::Instant::now()+Duration::from_secs(*seconds);
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: Android directory creation accepts only its explicit finite arguments");
+            return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((
+            space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            PortablePath::new(path.clone())?,
+            expected_snapshot.parse::<sync_extend_core_model::SnapshotId>()?))})();
+        let (space,path,expected)=match scope{Ok(scope)=>scope,Err(_)=>{
+            eprintln!("syncd: Android directory scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match sync_extend_reconcile::create_android_directory_once(&space,&path,&expected,
+            &sync_extend_core_model::limits::LocalLimits::default(),deadline) {
+            Ok(closed)=>{
+                let stdout=std::io::stdout();let mut output=stdout.lock();
+                match closed.write_summary(&mut output,deadline) {
+                    Ok(())=>ExitCode::SUCCESS,
+                    Err(error)=>{
+                        let _retained=closed.retain_output_failure(error);
+                        // The SDK root retains the exact terminal through this
+                        // generic local drop and until process exit.
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(failure)=>{
+                let stdout=std::io::stdout();let mut output=stdout.lock();
+                let _retained=match failure.write_summary(&mut output,deadline) {
+                    Ok(())=>failure,Err(error)=>failure.retain_output_failure(error),
+                };
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalReplaceObserveNative{space_id,attempt,intent_digest,path,seconds}=&parsed.command {
+        // The same absolute budget covers fresh acquisition, paired SQL/native/SQL reads,
+        // original close and the only serialization/write/flush attempt.
+        let deadline=std::time::Instant::now()+Duration::from_secs(*seconds);
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: Android REPLACE native observation accepts only its explicit finite command arguments");
+            return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((
+            space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            attempt.parse::<sync_extend_core_model::EntryId>()?,
+            intent_digest.parse::<sync_extend_core_model::ContentId>()?,
+            PortablePath::new(path.clone())?))})();
+        let (space,attempt,digest,path)=match scope{Ok(scope)=>scope,Err(_)=>{
+            eprintln!("syncd: Android REPLACE native observation scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match sync_extend_reconcile::observe_android_replacement_pending_native(
+            &space,&attempt,&digest,&path,&sync_extend_core_model::limits::LocalLimits::default(),deadline) {
+            Ok(closed)=>{
+                let output=(||->Result<(),std::io::Error> {
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE native observation output original deadline"));}
+                    use std::io::Write;
+                    let mut bytes=serde_json::to_vec(&closed.summary()).map_err(std::io::Error::other)?;
+                    if bytes.len()>=16384{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Android native observation output byte bound"));}
+                    bytes.push(b'\n');
+                    let stdout=std::io::stdout();let mut output=stdout.lock();
+                    output.write_all(&bytes)?;output.flush()?;
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE native observation output exceeded original deadline"));}
+                    Ok(())
+                })();
+                match output {
+                    Ok(())=>ExitCode::SUCCESS,
+                    Err(error)=>{
+                        let _=Box::leak(Box::new(closed.retain_output_failure(error)));ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(failure)=>{
+                let output=(||->Result<(),std::io::Error> {
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE native observation failure output original deadline"));}
+                    use std::io::Write;
+                    let mut bytes=serde_json::to_vec(&failure.summary()).map_err(std::io::Error::other)?;
+                    if bytes.len()>=16384{return Err(std::io::Error::new(std::io::ErrorKind::InvalidData,"Android native observation output byte bound"));}
+                    bytes.push(b'\n');
+                    let stdout=std::io::stdout();let mut output=stdout.lock();
+                    output.write_all(&bytes)?;output.flush()?;
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE native observation failure output exceeded original deadline"));}
+                    Ok(())
+                })();
+                let retained=match output {Ok(())=>failure,Err(error)=>failure.retain_output_failure(error)};
+                // The same fresh terminal and any output error remain owned to
+                // process exit. No second output, close, acquisition or retry.
+                let _=Box::leak(Box::new(retained));ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalReplaceInspect{space_id,attempt,intent_digest,path,seconds}=&parsed.command {
+        // The same absolute budget covers fresh acquisition, paired SQL reads,
+        // original close and the only serialization/write/flush attempt.
+        let deadline=std::time::Instant::now()+Duration::from_secs(*seconds);
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: Android REPLACE inspection accepts only its explicit finite command arguments");
+            return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((
+            space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            attempt.parse::<sync_extend_core_model::EntryId>()?,
+            intent_digest.parse::<sync_extend_core_model::ContentId>()?,
+            PortablePath::new(path.clone())?))})();
+        let (space,attempt,digest,path)=match scope{Ok(scope)=>scope,Err(_)=>{
+            eprintln!("syncd: Android REPLACE inspection scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match sync_extend_reconcile::inspect_android_replacement_pending(
+            &space,&attempt,&digest,&path,&sync_extend_core_model::limits::LocalLimits::default(),deadline) {
+            Ok(closed)=>{
+                let output=(||->Result<(),std::io::Error> {
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE inspection output original deadline"));}
+                    use std::io::Write;
+                    let mut bytes=serde_json::to_vec(&closed.summary()).map_err(std::io::Error::other)?;bytes.push(b'\n');
+                    let stdout=std::io::stdout();let mut output=stdout.lock();
+                    output.write_all(&bytes)?;output.flush()?;
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE inspection output exceeded original deadline"));}
+                    Ok(())
+                })();
+                match output {
+                    Ok(())=>ExitCode::SUCCESS,
+                    Err(error)=>{
+                        let _=Box::leak(Box::new(closed.retain_output_failure(error)));ExitCode::FAILURE
+                    }
+                }
+            }
+            Err(failure)=>{
+                let output=(||->Result<(),std::io::Error> {
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE inspection failure output original deadline"));}
+                    use std::io::Write;
+                    let mut bytes=serde_json::to_vec(&failure.summary()).map_err(std::io::Error::other)?;bytes.push(b'\n');
+                    let stdout=std::io::stdout();let mut output=stdout.lock();
+                    output.write_all(&bytes)?;output.flush()?;
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE inspection failure output exceeded original deadline"));}
+                    Ok(())
+                })();
+                let retained=match output {Ok(())=>failure,Err(error)=>failure.retain_output_failure(error)};
+                // The same fresh terminal and any output error remain owned to
+                // process exit. No second output, close, acquisition or retry.
+                let _=Box::leak(Box::new(retained));ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalCreateGateway{config,space_id,path,expected_snapshot,allow_options,max_bytes,seconds}=&parsed.command {
+        // Start once BEFORE any owner acquisition/configuration/bind/wait. No
+        // request,401,body,SQL or close phase replenishes this absolute budget.
+        let deadline=std::time::Instant::now()+Duration::from_secs(*seconds);
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: Android single CREATE accepts only its explicit finite command arguments");
+            return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            PortablePath::new(path.clone())?,expected_snapshot.parse::<sync_extend_core_model::SnapshotId>()?))})();
+        let (space,path,snapshot)=match scope{Ok(scope)=>scope,Err(_)=>{
+            eprintln!("syncd: Android single CREATE scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match webdav::serve_android_original_create(config,&space,&path,&snapshot,*max_bytes,*allow_options,deadline,
+            &sync_extend_core_model::limits::LocalLimits::default()){
+            Ok(closed)=>{
+                let output={
+                    let stdout=std::io::stdout();let mut writer=stdout.lock();
+                    closed.write_summary(&mut writer,deadline)
+                };
+                match output {Ok(())=>ExitCode::SUCCESS,Err(error)=>{
+                    closed.retain_output_failure(error);ExitCode::FAILURE
+                }}
+            }
+            Err(failure)=>{
+                let output={
+                    let stdout=std::io::stdout();let mut writer=stdout.lock();
+                    failure.write_summary(&mut writer,deadline)
+                };
+                // Keep the original failure and any output error through process
+                // exit. No second output, close, acquisition or request retry.
+                match output {Ok(())=>{let _=Box::leak(Box::new(failure));},
+                    Err(error)=>failure.retain_output_failure(error)}
+                ExitCode::FAILURE
+            }
+        };
+    }
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    if let Command::AndroidOriginalReplaceGateway{config,space_id,path,expected_snapshot,allow_options,max_bytes,seconds}=&parsed.command {
+        let deadline=std::time::Instant::now()+Duration::from_secs(*seconds);
+        if parsed.limits.is_some()||parsed.transport_attempt_policy.is_some()||
+            parsed.transport_attempt_budget_dir.is_some()||parsed.control_directory.is_some(){
+            eprintln!("syncd: Android single REPLACE accepts only its explicit finite command arguments");
+            return ExitCode::FAILURE;
+        }
+        let scope=(||->sync_extend_core_model::Result<_>{Ok((space_id.parse::<sync_extend_core_model::SpaceId>()?,
+            PortablePath::new(path.clone())?,expected_snapshot.parse::<sync_extend_core_model::SnapshotId>()?))})();
+        let (space,path,snapshot)=match scope{Ok(scope)=>scope,Err(_)=>{
+            eprintln!("syncd: Android single REPLACE scope syntax refused");return ExitCode::FAILURE;
+        }};
+        return match webdav::serve_android_original_replace(config,&space,&path,&snapshot,*max_bytes,*allow_options,deadline,
+            &sync_extend_core_model::limits::LocalLimits::default()) {
+            Ok(closed)=>{
+                let output=(||->Result<(),Box<dyn std::error::Error>> {
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE output original deadline").into());}
+                    print_android_replace(&closed.summary)?;
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE output exceeded original deadline").into());}
+                    Ok(())
+                })();
+                match output {Ok(())=>ExitCode::SUCCESS,Err(error)=>{closed.retain_output_failure(error);ExitCode::FAILURE}}
+            }
+            Err(failure)=>{
+                let output=(||->Result<(),Box<dyn std::error::Error>> {
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE failure output original deadline").into());}
+                    print_android_replace(&failure.summary())?;
+                    if std::time::Instant::now()>=deadline{return Err(std::io::Error::new(std::io::ErrorKind::TimedOut,"Android REPLACE failure output exceeded original deadline").into());}
+                    Ok(())
+                })();
+                // Never retry JSON output, namespace work, history or original
+                // close. Preserve the actual first and any output tail error.
+                let _=Box::leak(Box::new((failure,output.err())));ExitCode::FAILURE
+            }
+        };
+    }
     #[cfg(target_os = "android")]
     if let Command::AndroidCheckPrivateInput { path, max_bytes } = &parsed.command {
         if parsed.limits.is_some() || parsed.transport_attempt_policy.is_some()
@@ -1978,6 +2810,35 @@ async fn execute(
     };
     match cli.command {
         #[cfg(windows)]
+        Command::WindowsConfigurationRelocationCapabilities => {
+            print(&windows_configuration_relocation::capabilities())?;
+        }
+        #[cfg(windows)]
+        Command::WindowsConfigurationRelocationContext {install_root,deployment,owner_generation,destination} => {
+            print(&windows_configuration_relocation::context(&install_root,&deployment,&owner_generation,&destination)
+                .map_err(|_|"explicit stopped configuration relocation context refused; original public data and copies are retained")?)?;
+        }
+        #[cfg(windows)]
+        Command::WindowsConfigurationRelocationApply{install_root,deployment,owner_generation,request}=>{
+            print(&windows_configuration_relocation::apply(&install_root,&deployment,&owner_generation,&request)
+                .map_err(|_|"configuration relocation refused; keep the installation stopped and inspect its exclusion record")?)?;
+        }
+        #[cfg(windows)]
+        Command::WindowsConfigurationRelocationInspect{install_root,deployment,complete}=>{
+            print(&windows_configuration_relocation::inspect(&install_root,&deployment,complete)
+                .map_err(|_|"configuration relocation inspection refused; no completion or stopped authority issued")?)?;
+        }
+        #[cfg(windows)]
+        Command::WindowsConfigurationRelocationGuard{install_root,deployment}=>{
+            windows_configuration_relocation::guard(&install_root,&deployment)
+                .map_err(|_|"configuration relocation lifecycle guard refused or original close uncertain")?;
+        }
+        #[cfg(windows)]
+        Command::WindowsConfigurationRelocationStopped{install_root,deployment}=>{
+            print(&windows_configuration_relocation::stopped(&install_root,&deployment)
+                .map_err(|_|"relocated configuration requires actual stopped writer and terminal proof before start")?)?;
+        }
+        #[cfg(windows)]
         Command::WindowsPrivateProfile { profile } => {
             windows_private_profile::run(&profile)
                 .map_err(|_| "new private profile initialization refused; existing or incomplete directories are never adopted")?;
@@ -1992,10 +2853,37 @@ async fn execute(
             }.map_err(|_| "stopped managed export operation refused; reload its context before retrying")?;
             print(&outcome)?;
         }
+        #[cfg(windows)]
+        Command::WindowsWebdavAccount { install_root, deployment, owner_generation, context, request } => {
+            let outcome = if context {
+                windows_export_config::account_context(&install_root, &deployment, &owner_generation)
+            } else {
+                windows_export_config::account_apply(&install_root, &deployment, &owner_generation,
+                    request.as_deref().ok_or("bounded private account request required")?)
+            }.map_err(|_| "stopped account operation refused before creation; reload its context")?;
+            print(&outcome)?;
+        }
+        #[cfg(windows)]
+        Command::WindowsManagementToken { install_root, deployment, owner_generation, context, resume_context, request } => {
+            let outcome = if context {
+                windows_export_config::token_context(&install_root, &deployment, &owner_generation)
+            } else if resume_context {
+                windows_export_config::token_resume_context(&install_root, &deployment, &owner_generation)
+            } else {
+                windows_export_config::token_apply(&install_root, &deployment, &owner_generation,
+                    request.as_deref().ok_or("bounded private token request required")?)
+            }.map_err(|_| "stopped management token operation refused; inspect the current configuration")?;
+            print(&outcome)?;
+        }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Command::KsuWebdavExport { context, export_name, request_hex } => {
             print(&if context { ksu_export_config::context(export_name.as_deref().ok_or("existing export name required")?)? }
                 else { ksu_export_config::apply(request_hex.as_deref().ok_or("explicit export request required")?)? })?;
+        }
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        Command::KsuWebdavAccount { context, disclose, request_hex } => {
+            ksu_account_config::run(context, disclose, request_hex.as_deref())
+                .map_err(ksu_account_config::refused)?.write()?;
         }
         #[cfg(any(target_os = "linux", target_os = "android"))]
         Command::KsuWebdavToggle { context, request_hex } => {
@@ -2587,6 +3475,14 @@ async fn execute(
         } => {
             let local = LocalSpace::join_space(&data_dir, &root, &space.parse()?, limits.clone())?;
             print(&local.status()?)?;
+        }
+        #[cfg(windows)]
+        Command::ExchangeOriginalSession { data_dir, plan, address } => {
+            original_session_cli::run(open(&data_dir)?, &data_dir, &plan, address, false, &transport_budget).await?;
+        }
+        #[cfg(windows)]
+        Command::ServeOriginalSession { data_dir, plan, listen } => {
+            original_session_cli::run(open(&data_dir)?, &data_dir, &plan, listen, true, &transport_budget).await?;
         }
         #[cfg(windows)]
         Command::ServeOriginalCycle {
@@ -3478,9 +4374,49 @@ async fn execute(
         Command::Diagnostics { data_dir } => {
             print(&open(&data_dir)?.diagnostics()?)?;
         }
+        #[cfg(windows)]
+        Command::WindowsFileStreamInspect { .. } => {
+            return Err("Windows stream inspection must run before ordinary owner preparation".into());
+        }
         #[cfg(target_os = "android")]
         Command::AndroidCheckPrivateInput { .. } => {
             return Err("Android private input check must run before owner preparation".into());
+        }
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        Command::AndroidOriginalCreateGateway { .. } => {
+            return Err("Android single CREATE must run before ordinary owner preparation".into());
+        }
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        Command::AndroidOriginalReplaceGateway { .. } => {
+            return Err("Android single REPLACE must run before ordinary owner preparation".into());
+        }
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        Command::AndroidOriginalCopy { .. } | Command::AndroidOriginalCopyGateway { .. } => {
+            return Err("Android COPY must use its original finite owner route".into());
+        }
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        Command::AndroidOriginalDeleteGateway { .. } => {
+            return Err("Android file DELETE gateway must run before ordinary owner preparation".into());
+        }
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        Command::AndroidOriginalMkcolGateway { .. } => {
+            return Err("Android directory gateway must run before ordinary owner preparation".into());
+        }
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        Command::AndroidOriginalDelete { .. } => {
+            return Err("Android file DELETE must run before ordinary owner preparation".into());
+        }
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        Command::AndroidOriginalMkcol { .. } => {
+            return Err("Android directory creation must run before ordinary owner preparation".into());
+        }
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        Command::AndroidOriginalReplaceObserveNative { .. } => {
+            return Err("Android REPLACE native observation must run before ordinary owner preparation".into());
+        }
+        #[cfg(all(target_os="android",target_arch="aarch64"))]
+        Command::AndroidOriginalReplaceInspect { .. } => {
+            return Err("Android REPLACE inspection must run before ordinary owner preparation".into());
         }
         #[cfg(target_os = "linux")]
         Command::RecoveredUnix { .. } => {

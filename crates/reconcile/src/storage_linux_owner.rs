@@ -1146,6 +1146,11 @@ fn read_linux_storage_owner_config_impl(
 }
 
 fn process_start_ticks() -> Result<u64> {
+    if sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure::auxiliary_active(){
+        let text=sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure::auxiliary_read("/proc/self/stat",4096)?;
+        let fields=text.rsplit_once(')').ok_or(ReconcileError::Invariant("storage owner process stat"))?.1;
+        return fields.split_whitespace().nth(19).and_then(|v|v.parse().ok()).filter(|v|*v!=0).ok_or(ReconcileError::Invariant("storage owner process birth"));
+    }
     let mut text = String::new();
     File::open("/proc/self/stat")?
         .take(4097)
@@ -1166,6 +1171,10 @@ fn process_start_ticks() -> Result<u64> {
 }
 
 fn root_names(path: &Path) -> Result<BTreeSet<std::ffi::OsString>> {
+    if sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure::auxiliary_active(){
+        // Preserve old observation of one beyond the legal thirteen names.
+        return Ok(sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure::auxiliary_names_unbounded_work(path,14)?.into_iter().collect());
+    }
     Ok(fs::read_dir(path)?
         // The complete fixed layout has at most thirteen legal entries.
         // Observe one more so a foreign slot cannot hide after the bound.
@@ -1486,6 +1495,35 @@ impl LinuxStorageOwner {
         parent:sync_extend_platform_fs::LinuxStorageCloseBudget)->Result<Self>{
         Self::prepare(config,false,Some(parent))
     }
+    /// Reopen one distinct v2 peer inside this original live namespace. The
+    /// namespace capability is borrowed, never reconstructed from observations.
+    /// Failure retains the exact newly acquired prefix and original first error.
+    pub fn reopen_peer_existing_with_parent_budget(
+        &self, config: LinuxStorageOwnerConfig,
+        parent: sync_extend_platform_fs::LinuxStorageCloseBudget,
+    ) -> std::result::Result<Self, LinuxStorageOwnerPrepareFailure> {
+        let budget = self.tighten_original_close_budget(parent);
+        let result = (|| -> Result<Self> {
+            self.verify()?;
+            if self.service_probe.is_some() || self.invocation_budget.is_none() || self.config.format_version != 2
+                || config.format_version != 2 || config.expected_device == self.config.expected_device
+                || config.storage.space_id != self.config.storage.space_id
+            { return Err(ReconcileError::Invariant("explicit distinct same-space live local peer required")); }
+            for first in [&self.config.backing_image, &self.config.mount_root, &self.config.storage.data_dir] {
+                for next in [&config.backing_image, &config.mount_root, &config.storage.data_dir] {
+                    if first.starts_with(next) || next.starts_with(first) {
+                        return Err(ReconcileError::Invariant("local peer roots must be distinct and nonnested"));
+                    }
+                }
+            }
+            Self::prepare_in_namespace(config, false, Some(budget), None, Some(&self.owner))
+        })();
+        result.map_err(|error| match error {
+            ReconcileError::StorageOwnerPrepare(failure) => *failure,
+            error => LinuxStorageOwnerPrepareFailure::empty(
+                error, LinuxStorageOwnerPrepareStage::ConfigPreflight, budget),
+        })
+    }
     fn prepare(config: LinuxStorageOwnerConfig, initialize: bool,
         parent:Option<sync_extend_platform_fs::LinuxStorageCloseBudget>) -> Result<Self> {
         Self::prepare_with_service(config,initialize,parent,None)
@@ -1505,7 +1543,14 @@ impl LinuxStorageOwner {
     fn prepare_with_service(config: LinuxStorageOwnerConfig, initialize: bool,
         parent: Option<sync_extend_platform_fs::LinuxStorageCloseBudget>,
         service_probe: Option<sync_extend_platform_fs::LinuxStorageServiceProbe>) -> Result<Self> {
+        Self::prepare_in_namespace(config, initialize, parent, service_probe, None)
+    }
+    fn prepare_in_namespace(config: LinuxStorageOwnerConfig, initialize: bool,
+        parent: Option<sync_extend_platform_fs::LinuxStorageCloseBudget>,
+        service_probe: Option<sync_extend_platform_fs::LinuxStorageServiceProbe>,
+        peer: Option<&LinuxNamespaceCapability>) -> Result<Self> {
         let check_parent=||->Result<()>{
+            if let Some(original) = peer { original.verify()?; }
             if let Some(probe)=&service_probe { probe.check(sync_extend_platform_fs::LinuxStorageServicePhase::Work)?; }
             if parent.is_some_and(|budget|budget.remaining().is_zero()){
                 return Err(ReconcileError::ResourceLimit("original Storage owner acquisition deadline exhausted"));
@@ -1666,7 +1711,10 @@ impl LinuxStorageOwner {
                 }
             };
         let root = root_slot.take().expect("preflight retained same root FD");
-        let acquired_namespace = if let Some(probe) = &service_probe {
+        let acquired_namespace = if let Some(original) = peer {
+            original.acquire_storage_peer_private_ext4_image_retaining(
+                &config.backing_image, &config.mount_root, image_identity, preparation_budget)
+        } else if let Some(probe) = &service_probe {
             LinuxNamespaceCapability::acquire_storage_only_private_ext4_image_for_service(
                 &config.backing_image, &config.mount_root, image_identity,
                 preparation_budget, probe.clone())

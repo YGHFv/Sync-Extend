@@ -165,6 +165,7 @@ impl OriginalLinuxCleanupCompletion {
     }
     pub fn snapshot_id(&self) -> Result<SnapshotId> {
         let stored: Stored = parse(&self.permit.final_record.reservation_json)?;
+        if stored.version==7 { return Err(JournalError::Invariant("legacy cancellation/cleanup refuses COPY purpose")); }
         stored.planned.root().map_err(Into::into)
     }
 }

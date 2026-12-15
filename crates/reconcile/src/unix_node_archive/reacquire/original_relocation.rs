@@ -470,7 +470,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             self.original_relocation_journal.as_mut().unwrap().verify_archive_source(source, &image)?;
         } else { self.verify_adopted_baseline(self.inspection)?; }
         let inputs = super::super::metadata::ordered_inputs(self.archive, &pending.plan.before,
-            &|slot, maximum| self.held_metadata_bytes(slot, maximum))?;
+            &|slot, maximum| self.held_metadata_bytes(slot, maximum), self.execution_deadline)?;
         for (record, intent) in inputs { self.original_relocation_journal.as_mut().unwrap().verify_transition_input(&record, &intent)?; }
         self.manifest = if pending.after { sql.after_manifest().clone() } else { sql.before_manifest().clone() };
         self.observe_forwarded_native()?;
@@ -575,7 +575,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         if self.pending_forwarded.is_some() || self.original_recovery.is_some() || self.original_resume_plan.is_some()
             || self.original_pending_journal.is_some() || self.original_prefix.is_some() || self.original_prefix_plan_only.is_some()
             || self.original_prefix_journal.is_some() || self.original_subtree.is_some() || self.original_subtree_plan_only.is_some()
-            || self.original_subtree_journal.is_some() || self.original_relocation.is_some() || self.original_relocation_journal.is_some() {
+            || self.original_subtree_journal.is_some() || self.original_relocation.is_some() || self.original_relocation_journal.is_some()
+            || self.original_compact.is_some() || self.original_compact_journal.is_some() || self.original_compact_plan_only.is_some() {
             return Err(ReconcileError::Invariant("original relocation excludes other pending protocols"));
         }
         let envelope = self.journal.as_mut().expect("same actual relocation Journal").original_retained_envelope(request)?;

@@ -41,6 +41,10 @@ mod operation_batch;
 mod original_applied;
 mod original_content;
 mod original_page;
+mod original_session;
+pub use original_session::{SignedSupportedOriginalObservation, SupportedOriginalObservation,
+    SupportedOriginalSessionPlan, SupportedOriginalOrigin, SupportedOriginalBudget,
+    SupportedOriginalCapability, SupportedOriginalConflictPolicy, MAX_SESSION_ORIGIN_OPERATIONS};
 mod resolution_wire;
 pub use resolution_wire::{
     OriginalConflictOffer, OriginalConflictTargetReceipt, SignedOriginalConflictOffer,

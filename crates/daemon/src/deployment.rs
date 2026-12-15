@@ -55,6 +55,7 @@ pub fn check(path: &Path, describe_webdav: bool) -> Result<serde_json::Value> {
                 "space_id": export.space_id,
                 "subtree": export.subtree,
                 "writable": export.writable,
+                "operation_support": super::webdav::configured_operation_support(export),
             })).collect::<Vec<_>>(),
         });
         if let Some(interval) = scan_interval_secs {

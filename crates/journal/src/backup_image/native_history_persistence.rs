@@ -45,6 +45,13 @@ pub(crate) fn migrate_schema75(connection: &mut Connection) -> Result<()> {
     super::native_history_source_audit::migrate_schema75(connection)
 }
 
+pub(crate) fn migrate_schema78(connection:&mut Connection)->Result<()> {
+    super::native_history_source_audit::migrate_schema78(connection)
+}
+pub(crate) fn migrate_schema78_owned<C: crate::sqlite_mutation::SqliteMutation>(connection:&mut C)->Result<()> {
+    super::native_history_source_audit::migrate_schema78_owned(connection)
+}
+
 pub(crate) fn migrate_schema77(connection:&mut Connection)->Result<()> {
     super::native_history_source_audit::migrate_schema77(connection)
 }

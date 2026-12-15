@@ -363,7 +363,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             self.original_subtree_journal.as_mut().unwrap().verify_archive_source(source, &image)?;
         } else { self.verify_adopted_baseline(self.inspection)?; }
         let inputs = super::super::metadata::ordered_inputs(self.archive, &pending.plan.before,
-            &|slot, maximum| self.held_metadata_bytes(slot, maximum))?;
+            &|slot, maximum| self.held_metadata_bytes(slot, maximum), self.execution_deadline)?;
         for (record, intent) in inputs { self.original_subtree_journal.as_mut().unwrap().verify_transition_input(&record, &intent)?; }
         self.manifest = if pending.after { sql.manifest().clone() } else { sql.baseline().clone() };
         self.observe_forwarded_native()?; self.original_subtree_journal.as_mut().unwrap().verify()?; self.check_execution()
@@ -829,7 +829,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             limits.validate()?; self.verify()?;
             if self.pending_forwarded.is_some() || self.original_recovery.is_some() || self.original_pending_journal.is_some()
                 || self.original_resume_plan.is_some() || self.original_prefix.is_some() || self.original_prefix_journal.is_some()
-                || self.original_prefix_plan_only.is_some() || self.original_subtree.is_some() || self.original_subtree_journal.is_some() {
+                || self.original_prefix_plan_only.is_some() || self.original_subtree.is_some() || self.original_subtree_journal.is_some()
+                || self.original_compact.is_some() || self.original_compact_journal.is_some() || self.original_compact_plan_only.is_some() {
                 return Err(ReconcileError::Invariant("original subtree excludes other pending domains"));
             }
             let envelope = self.journal.as_mut().unwrap().original_retained_envelope(request)?;

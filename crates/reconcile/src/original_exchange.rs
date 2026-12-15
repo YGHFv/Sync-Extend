@@ -29,7 +29,15 @@ impl LocalSpace {
         &self,
         connection: &mut Connection,
     ) -> Result<OriginalExchangeReceipt> {
-        let signed = self.serve_original_content_page_inner(connection).await?;
+        self.serve_original_exchange_recorded(connection, None).await.map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) async fn serve_original_exchange_recorded(
+        &self,
+        connection: &mut Connection,
+        scope: Option<&sync_extend_transport::SupportedOriginalSessionPlan>,
+    ) -> Result<(OriginalExchangeReceipt, sync_extend_transport::SignedOriginalOperationPage)> {
+        let signed = self.serve_original_content_page_scoped(connection, scope).await?;
         let outcome: OriginalExchangeReceipt = connection
             .receive_json_after_application_with_permit(
                 connection.reserve_incoming_json(ProducerKind::OriginalOutcomeControl)?,
@@ -77,7 +85,7 @@ impl LocalSpace {
                 &request,
             )
             .await?;
-        Ok(outcome)
+        Ok((outcome, signed))
     }
 
     pub async fn pull_original_exchange(
@@ -85,11 +93,26 @@ impl LocalSpace {
         connection: &mut Connection,
         after: u64,
     ) -> Result<OriginalExchangeReceipt> {
-        let pulled = self.pull_original_content_page(connection, after).await?;
+        self.pull_original_exchange_recorded(connection, after, None, None).await.map(|(outcome, _)| outcome)
+    }
+
+    pub(crate) async fn pull_original_exchange_recorded(
+        &mut self,
+        connection: &mut Connection,
+        after: u64,
+        scope: Option<&sync_extend_transport::SupportedOriginalSessionPlan>,
+        deadline: Option<std::time::Instant>,
+    ) -> Result<(OriginalExchangeReceipt, sync_extend_transport::SignedOriginalOperationPage)> {
+        let pulled = self.pull_original_content_page_scoped(connection, after, scope).await?;
         let request = pulled.preparation.page_request_id;
         let mut received_receipt = None;
         let mut applied_receipt = None;
+        let mut deadline_exhausted = false;
         let attempt = (|| -> Result<()> {
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                deadline_exhausted = true;
+                return Err(ReconcileError::ResourceLimit("supported session native deadline"));
+            }
             if pulled.signed_page.page.operations.is_empty() {
                 return Err(ReconcileError::Invariant(
                     "original exchange idle tip has no new page receipt",
@@ -103,6 +126,12 @@ impl LocalSpace {
                 ));
             }
             for signed in &pulled.signed_page.page.operations {
+                // Stop before admitting the next original native operation. An
+                // already-entered synchronous owner is never detached or replaced.
+                if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                    deadline_exhausted = true;
+                    return Err(ReconcileError::ResourceLimit("supported session native deadline"));
+                }
                 let applied = self.apply_original_operation(&request, &signed.operation.op_id)?;
                 if !matches!(
                     applied.state,
@@ -113,9 +142,27 @@ impl LocalSpace {
                     ));
                 }
             }
+            if deadline.is_some_and(|d| std::time::Instant::now() >= d) {
+                deadline_exhausted = true;
+                return Err(ReconcileError::ResourceLimit("supported session native deadline"));
+            }
             applied_receipt = Some(self.original_applied_receipt(&request)?);
             Ok(())
         })();
+        if let (Some(scope), Err(error)) = (scope, &attempt) {
+            let audit = self.record_supported_original_attempt_failure(scope, &request, error, deadline_exhausted);
+            // Retain the original failure before any later wire/deadline error.
+            // Scoped sessions do not silently downgrade a real native refusal.
+            if deadline_exhausted {
+                // A real audit failure must not disappear into deadline partial.
+                audit?;
+                return Err(sync_extend_transport::TransportError::Protocol("supported session deadline").into());
+            }
+            if let Err(audit_error) = audit {
+                eprintln!("supported original secondary audit persistence failure: {audit_error}");
+            }
+            return Err(attempt.err().ok_or(ReconcileError::Invariant("supported session failure absent"))?);
+        }
         // Final and its independent signed durable receipts remain authoritative
         // if this later transport reservation fails. Prepare the wire outcome
         // only after that reservation; no rollback of native state is claimed.
@@ -150,6 +197,6 @@ impl LocalSpace {
                 "original exchange acknowledgement differs",
             ));
         }
-        Ok(outcome)
+        Ok((outcome, pulled.signed_page))
     }
 }

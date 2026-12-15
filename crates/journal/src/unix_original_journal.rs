@@ -18,6 +18,11 @@ mod local_commit;
 mod metadata;
 mod forwarded;
 mod original;
+mod original_compact_wire;
+pub use original_compact_wire::{OriginalUnixCompactFrameKind, OriginalUnixCompactSignedFrame,
+    OriginalUnixCompactMemberKey, OriginalUnixCompactMemberIdentity, OriginalUnixCompactPlanMetadata,
+    OriginalUnixCompactReadyMetadata, OriginalUnixCompactNativeMetadata, OriginalUnixCompactProgressMetadata,
+    COMPACT_PAYLOAD_BYTES, COMPACT_NATIVE_BYTES, COMPACT_PROGRESS_BYTES, COMPACT_INTENT_BYTES};
 trait OriginalRecoveryFrontier {
     fn local_turn(&self) -> u32;
     fn verify_opened_frontier(&self, original: &OriginalUnixRestoredJournal<'_>, before: &sync_extend_core_model::ContentId,
@@ -26,6 +31,9 @@ trait OriginalRecoveryFrontier {
     fn verify_opened_original(&self, original: &mut OriginalUnixRestoredJournal<'_>) -> Result<()>;
 }
 pub use original::{OriginalUnixRelocationDescription, OriginalUnixRelocationKind,
+    OriginalUnixCompactPrefixDescription, PreparedOriginalUnixCompactPrefix,
+    PreparedOriginalUnixCompactPrefixStep,
+    OriginalUnixCompactPrefixStepPrediction, PendingOriginalUnixCompactPrefixJournal,
     PreparedOriginalUnixRelocation, PendingOriginalUnixRelocationJournal,
     OriginalUnixSubtreeDescription, PreparedOriginalUnixSubtree, PreparedOriginalUnixSubtreeCommit, PendingOriginalUnixSubtreeJournal,
     PreparedOriginalUnixMaterialization, OriginalUnixMaterializationRecovery,

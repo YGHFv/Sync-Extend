@@ -12,7 +12,7 @@ const MAX_MOUNTINFO_BYTES: usize = 2 * 1024 * 1024;
 /// No Clone, deserialize or public constructor. All checks remain observational.
 pub struct OriginalPrivateMountTopologyObservation<'v> {
     volume: &'v HeldPrivateVolume,
-    namespace: File,
+    namespace: super::super::storage_cas::RetirementAuxiliaryFile,
     namespace_key: UnixFileKey,
     mount_record: String,
     original_volume: PrivateVolumeObservation,
@@ -23,6 +23,7 @@ fn refuse(message: &'static str) -> io::Error {
 }
 
 fn read_bounded(path: &str, max: usize) -> io::Result<String> {
+    if super::super::storage_cas::retirement_auxiliary_active(){return super::super::storage_cas::retirement_auxiliary_read(path,max);}
     let mut bytes = Vec::new();
     File::open(path)?
         .take(max as u64 + 1)
@@ -133,7 +134,9 @@ impl HeldPrivateVolume {
     ) -> io::Result<OriginalPrivateMountTopologyObservation<'_>> {
         self.verify()?;
         let namespace = File::open("/proc/self/ns/mnt")?;
+        let namespace=super::super::storage_cas::retirement_auxiliary_file(namespace);
         let initial = File::open("/proc/1/ns/mnt")?;
+        let initial=super::super::storage_cas::retirement_auxiliary_file(initial);
         let namespace_key = super::super::key(&namespace)?;
         if namespace_key == super::super::key(&initial)? {
             return Err(refuse(
@@ -157,6 +160,7 @@ impl OriginalPrivateMountTopologyObservation<'_> {
     pub fn verify(&self) -> io::Result<()> {
         self.volume.verify()?;
         let current = File::open("/proc/self/ns/mnt")?;
+        let current=super::super::storage_cas::retirement_auxiliary_file(current);
         if super::super::key(&self.namespace)? != self.namespace_key
             || super::super::key(&current)? != self.namespace_key
             || self.volume.observation() != self.original_volume

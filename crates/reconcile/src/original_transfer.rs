@@ -65,6 +65,16 @@ impl LocalSpace {
         &self,
         connection: &mut Connection,
     ) -> Result<SignedOriginalOperationPage> {
+        self.serve_original_content_page_scoped(connection, None).await
+    }
+
+    pub(crate) async fn serve_original_content_page_scoped(
+        &self,
+        connection: &mut Connection,
+        scope: Option<&sync_extend_transport::SupportedOriginalSessionPlan>,
+    ) -> Result<SignedOriginalOperationPage> {
+        #[cfg(not(windows))]
+        if scope.is_some() { return Err(ReconcileError::Invariant("supported session native platform unavailable")); }
         self.original_transfer_approval(connection)?;
         let request = connection
             .receive_json_with_permit::<Request>(
@@ -110,6 +120,7 @@ impl LocalSpace {
             },
         )
         .map_err(|_| ReconcileError::Invariant("original page signature/encoded bounds"))?;
+        if let Some(scope) = scope { scope.validate_page(&signed.page)?; }
         let offer = signed
             .verify_content_offer(
                 identity.peer_identity(),
@@ -229,6 +240,17 @@ impl LocalSpace {
         connection: &mut Connection,
         after: u64,
     ) -> Result<OriginalContentPull> {
+        self.pull_original_content_page_scoped(connection, after, None).await
+    }
+
+    pub(crate) async fn pull_original_content_page_scoped(
+        &mut self,
+        connection: &mut Connection,
+        after: u64,
+        scope: Option<&sync_extend_transport::SupportedOriginalSessionPlan>,
+    ) -> Result<OriginalContentPull> {
+        #[cfg(not(windows))]
+        if scope.is_some() { return Err(ReconcileError::Invariant("supported session native platform unavailable")); }
         self.original_transfer_approval(connection)?;
         let identity = self.transport_identity()?;
         let peer = connection.peer_identity().clone();
@@ -258,6 +280,10 @@ impl LocalSpace {
                 &self.limits,
             )
             .map_err(|_| ReconcileError::Invariant("original connection page invalid"))?;
+        // Session refusal precedes content/provenance/reference preparation.
+        if let Some(scope) = scope { scope.validate_page(&signed.page)?; }
+        #[cfg(windows)]
+        if let Some(scope) = scope { self.validate_supported_original_incoming_page(scope, &signed.page)?; }
         let planned_chunks = self.original_content_chunk_plan(&offer)?;
         let mut request_permit = if planned_chunks.is_empty() {
             None

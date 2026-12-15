@@ -17,7 +17,10 @@ pub(in crate::unix_node_archive::reacquire) struct PrefixPlanOnly { plan: GroupP
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Member { staging: (bool, Vec<String>), target: (bool, Vec<String>), replacing: bool }
+pub(super) struct Member {
+    pub(super) staging: (bool, Vec<String>), pub(super) target: (bool, Vec<String>),
+    pub(super) replacing: bool,
+}
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GroupPlan {
@@ -52,6 +55,24 @@ pub struct PreparedOriginalPrefixNative<'a, 'n> {
     ready: Vec<u8>,
     limits: sync_extend_core_model::limits::LocalLimits,
     next: usize,
+}
+
+impl PreparedOriginalPrefixNative<'_, '_> {
+    /// Internal read-only v4-to-v6 graph adapter. No consumer/writer dispatch
+    /// calls this in the first slice, and v4 admission/limits remain exact.
+    pub(super) fn describe_compact_readonly(&self) -> Result<super::compact::ReadonlyCompactPrefix> {
+        let node = self.node.as_ref().ok_or(ReconcileError::Invariant("compact same retained original owner absent"))?;
+        node.check_execution()?;
+        let plan:GroupPlan = authenticated(node.archive,&self.plan)?;
+        let ready:GroupReady = authenticated(node.archive,&self.ready)?;
+        validate_ready(&plan,&self.plan,&ready)?;
+        let sql = validate_plan(&plan)?;
+        let frontiers = (0..=sql.operations()).map(|index|
+            Ok((sql.rows(index)?.clone(),sql.manifest(index)?.root()?))).collect::<Result<Vec<_>>>()?;
+        super::compact::ReadonlyCompactPrefix::from_observed_parts(plan.request,plan.predecessor,plan.bounds,
+            plan.before.turns,ready.graphs[0].clone(),ready.listings[0].clone(),plan.members,frontiers,
+            || node.check_execution())
+    }
 }
 
 fn group_slot(generation: u32, first: u32, suffix: &str) -> Slot {
@@ -157,7 +178,7 @@ fn validate_plan(plan: &GroupPlan) -> Result<OriginalUnixPrefixDescription> {
     Ok(sql)
 }
 
-fn next_graph(graph: &budget::Record, member: &Member) -> Result<budget::Record> {
+pub(super) fn next_graph(graph: &budget::Record, member: &Member) -> Result<budget::Record> {
     let stage = work_slot(&member.staging); let target = work_slot(&member.target);
     let mut next = graph.clone();
     let staged = next.objects.iter().find(|o| o.role == "work_file" && o.path == stage.parts.join("/"))
@@ -314,7 +335,8 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             if self.pending_forwarded.is_some() || self.original_recovery.is_some()
                 || self.original_resume_plan.is_some() || self.original_pending_journal.is_some()
                 || self.original_prefix.is_some() || self.original_prefix_journal.is_some()
-                || self.original_subtree.is_some() || self.original_subtree_journal.is_some() || self.original_subtree_plan_only.is_some() {
+                || self.original_subtree.is_some() || self.original_subtree_journal.is_some() || self.original_subtree_plan_only.is_some()
+                || self.original_compact.is_some() || self.original_compact_journal.is_some() || self.original_compact_plan_only.is_some() {
                 return Err(ReconcileError::Invariant("original prefix excludes other pending domains"));
             }
             let envelope = self.journal.as_mut().expect("same actual Journal").original_retained_envelope(request)?;
@@ -860,7 +882,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
             self.original_prefix_journal.as_mut().unwrap().verify_archive_source(source, &image)?;
         } else { self.verify_adopted_baseline(self.inspection)?; }
         let inputs = super::super::metadata::ordered_inputs(self.archive, &pending.plan.before,
-            &|slot, maximum| self.held_metadata_bytes(slot, maximum))?;
+            &|slot, maximum| self.held_metadata_bytes(slot, maximum), self.execution_deadline)?;
         for (record, intent) in inputs { self.original_prefix_journal.as_mut().unwrap().verify_transition_input(&record, &intent)?; }
         for i in 0..pending.completed {
             let turn = pending.plan.before.turns + i as u32;

@@ -1,5 +1,11 @@
 //! Storage role shares managed CAS/Journal but never constructs a local worktree.
 #[cfg(target_os = "linux")]
+mod placement;
+#[cfg(target_os = "linux")]
+pub use placement::{SnapshotPlacementBounds, SnapshotPlacementFacts, SnapshotPlacementFailure, SnapshotPlacementOutcome};
+#[cfg(target_os = "linux")]
+pub use placement::{SnapshotReplicaBounds, SnapshotReplicaTargetProgress, SnapshotReplicaProgress, SnapshotReplicaOutcome, SnapshotReplicaFailure};
+#[cfg(target_os = "linux")]
 mod close;
 mod management;
 mod coverage;
@@ -51,6 +57,50 @@ pub struct StorageNode {
     linux_storage_owner: Option<std::sync::Arc<crate::LinuxStorageOwner>>,
     #[cfg(target_os = "linux")]
     linux_identity_control: Option<File>,
+}
+
+#[cfg(target_os="linux")]
+pub struct UnixRetirementNodeContext {
+    pub(super) config: StorageNodeConfig,
+    pub(super) device: DeviceId,
+    pub(super) cas: crate::storage_linux_cas::StorageCas,
+    traffic: sync_extend_journal::StorageTrafficLedger,
+    data_identity: crate::filesystem::PathIdentity,
+    file_identities: Vec<(PathBuf,crate::filesystem::PathIdentity)>,
+    lock: File,
+    linux_storage_owner: Option<std::sync::Arc<crate::LinuxStorageOwner>>,
+    linux_identity_control: Option<File>,
+}
+#[cfg(target_os="linux")]
+struct AcquiringRetirementNode {
+    node:Option<StorageNode>,
+    auxiliary:Option<sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure>,
+}
+#[cfg(target_os="linux")]
+impl Drop for AcquiringRetirementNode {
+    fn drop(&mut self){
+        if self.node.is_some() || self.auxiliary.is_some(){
+            // Unwind retains the exact node, Journal and auxiliary graph together.
+            let _=Box::leak(Box::new((self.node.take(),self.auxiliary.take())));
+        }
+    }
+}
+#[cfg(target_os="linux")]
+impl StorageNode {
+    pub(super) fn into_retirement_owner(self,budget:sync_extend_platform_fs::LinuxStorageCloseBudget)
+        ->std::result::Result<sync_extend_journal::OwnedUnixRetirement<UnixRetirementNodeContext>,crate::storage_retirement_fence::LinuxUnixRetirementFailure>{
+        let mut acquiring=AcquiringRetirementNode{node:Some(self),auxiliary:Some(sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure::auxiliary_custody())};
+        let verified=acquiring.auxiliary.as_ref().expect("actual acquiring collector").auxiliary_call(budget,||if budget.remaining().is_zero(){Err(ReconcileError::Invariant("original retirement invocation deadline before verification"))}else{acquiring.node.as_ref().expect("actual acquiring node").verify_storage()});
+        let auxiliary=acquiring.auxiliary.take().expect("same acquiring collector");
+        let Self{config,device,journal,cas,traffic,data_identity,file_identities,_lock,linux_storage_owner,linux_identity_control}=acquiring.node.take().expect("same acquiring node");
+        let mut original=journal.into_owned_unix_retirement(UnixRetirementNodeContext{config,device,cas,traffic,data_identity,file_identities,lock:_lock,linux_storage_owner,linux_identity_control},budget);
+        let verified=original.install_acquiring_auxiliary(auxiliary,verified);
+        match verified{Ok(())=>Ok(original),Err(first)=>Err(original.refuse(first))}
+    }
+    pub(super) fn from_retirement_owner(journal:Journal,context:UnixRetirementNodeContext)->Self{
+        let UnixRetirementNodeContext{config,device,cas,traffic,data_identity,file_identities,lock,linux_storage_owner,linux_identity_control}=context;
+        Self{config,device,journal,cas,traffic,data_identity,file_identities,_lock:lock,linux_storage_owner,linux_identity_control}
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -1414,6 +1464,14 @@ impl StorageNode {
         &self,
         received: &StorageReceivedSnapshot,
     ) -> Result<SignedStorageSnapshotReceipt> {
+        self.stored_snapshot_receipt_mode(received, false)
+    }
+
+    fn stored_snapshot_receipt_mode(
+        &self,
+        received: &StorageReceivedSnapshot,
+        strict_placement: bool,
+    ) -> Result<SignedStorageSnapshotReceipt> {
         self.verify_storage()?;
         let envelope = &received.envelope;
         self.verify_approved_key(&envelope.origin, false)?;
@@ -1504,8 +1562,18 @@ impl StorageNode {
                     "snapshot receipt exact content pin missing",
                 ));
             }
-            let guard = self.journal.acquire_cas_access(&chunk.content_id)?;
-            if self.cas.read(chunk).is_ok() {
+            let present = if strict_placement {
+                #[cfg(target_os = "linux")]
+                { self.strict_placement_receipt_chunk(chunk)?; true }
+                #[cfg(not(target_os = "linux"))]
+                { return Err(ReconcileError::Invariant("strict receipt requires acquired Linux owner")); }
+            } else {
+                let guard = self.journal.acquire_cas_access(&chunk.content_id)?;
+                let present = self.cas.read(chunk).is_ok();
+                drop(guard);
+                present
+            };
+            if present {
                 verified_chunks =
                     verified_chunks
                         .checked_add(1)
@@ -1516,9 +1584,13 @@ impl StorageNode {
                     .checked_add(u64::from(chunk.length))
                     .ok_or(ReconcileError::ResourceLimit("snapshot receipt byte count"))?;
             }
-            drop(guard);
         }
-        let complete = files.iter().all(|file| self.cas.verify(file).is_ok());
+        let complete = if strict_placement {
+            for file in &files { self.cas.verify(file)?; }
+            true
+        } else {
+            files.iter().all(|file| self.cas.verify(file).is_ok())
+        };
         let state = if complete {
             ForwardStoreState::ContentClosed
         } else if verified_chunks == 0 {
@@ -2386,3 +2458,47 @@ impl StorageNode {
         })
     }
 }
+
+// Persistent rounds revalidate a CONFIRMED target without any receive/recovery
+// writer. A stored descriptor is never an original owner or ContentClosed proof.
+#[cfg(target_os="linux")]
+impl StorageNode {
+    pub(super) fn schedule_readonly_received(&self,envelope:&ForwardedSnapshotEnvelope)
+        ->Result<StorageReceivedSnapshot>{
+        self.verify_storage()?;
+        self.verify_approved_key(&envelope.origin,false)?;
+        self.verify_approved_key(&envelope.forwarder,true)?;
+        self.config.admits(&envelope.origin.device_id,&envelope.forwarder.device_id,now_ms()?)?;
+        envelope.verify(&envelope.origin,&envelope.forwarder,self.transport_identity()?.peer_identity(),&envelope.channel_binding)?;
+        // Compare EVERY field, including forwarder, signature and binding. The
+        // older generic receipt subset is deliberately not this admission gate.
+        if !self.traffic.snapshots(&self.config,&self.device)?.iter().any(|stored|stored==envelope){
+            return Err(ReconcileError::Invariant("schedule whole retained envelope differs"));
+        }
+        for (device,sequence) in &envelope.signed_report.report.manifest.version_vector.0{
+            if self.journal.cursor(&self.config.space_id,device)?<*sequence{
+                return Err(ReconcileError::Invariant("schedule retained metadata prefix missing"));
+            }
+        }
+        let files:Vec<_>=envelope.signed_report.report.manifest.entries.values()
+            .filter_map(|entry|entry.content.clone()).collect();
+        let owner=if files.is_empty(){None}else{
+            let storage_id=envelope.storage_id()?;let id:EntryId=storage_id.as_str()[..32].parse()?;
+            let stored=self.journal.reference_reservations(&self.config.space_id,self.config.max_metadata_entries)?
+                .into_iter().find(|row|row.intent.owner_id==id)
+                .ok_or(ReconcileError::Invariant("schedule retained original reference owner absent"))?;
+            if stored.state!="reserved"||stored.intent.scope.kind!=ReferenceOwnerKind::Restore||
+                stored.intent.scope.space_id!=self.config.space_id||stored.intent.scope.target_device.is_some()||
+                stored.intent.scope.files!=files||stored.intent.created_at_ms!=0{
+                return Err(ReconcileError::Invariant("schedule retained original reference owner differs"));
+            }
+            Some(id)
+        };
+        self.verify_storage()?;
+        Ok(StorageReceivedSnapshot{envelope:envelope.clone(),owner})
+    }
+}
+
+#[cfg(target_os="linux")]
+pub use placement::{SnapshotReplicaSchedulePlan,SnapshotReplicaRoundBounds,SnapshotReplicaSchedulePeerStatus,
+    SnapshotReplicaScheduleStatus,SnapshotReplicaScheduleOutcome,SnapshotReplicaScheduleFailure};

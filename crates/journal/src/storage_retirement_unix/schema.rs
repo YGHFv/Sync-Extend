@@ -95,6 +95,7 @@ pub(crate) fn validate(connection: &Connection) -> Result<()> {
     static CURRENT: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
     static V76: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
     static V77: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
+    static V78: std::sync::OnceLock<Vec<SchemaObject>> = std::sync::OnceLock::new();
     let version: u32 = connection.pragma_query_value(None, "user_version", |row| row.get(0))?;
     if !(68..=crate::SCHEMA_VERSION).contains(&version) {
         return Err(JournalError::Invariant(
@@ -105,10 +106,11 @@ pub(crate) fn validate(connection: &Connection) -> Result<()> {
         75 => &CURRENT,
         76 => &V76,
         77 => &V77,
+        78 => &V78,
         _ => &EXPECTED,
     };
     if expected_catalog.get().is_none() {
-        if matches!(version, 75 | 76 | 77) {
+        if matches!(version, 75 | 76 | 77 | 78) {
             let _ = expected_catalog.set(crate::backup_image::unix_retirement_catalog(version)?);
         } else {
             let expected = Connection::open_in_memory()?;

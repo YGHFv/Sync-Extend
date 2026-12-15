@@ -1,13 +1,13 @@
 //! Original live attempt phase observations, not restart/native/cleanup issuers.
 use super::{OriginalLocalHistoryReservation, Stored};
 use crate::{Journal, JournalError, Result};
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Transaction, TransactionBehavior};
 use sync_extend_core_model::{ContentId, EntryId};
 use sync_extend_platform_fs::{
     HeldPrivateVolume, OriginalOutsideIntent, OriginalPrivateVolumeFile,
 };
 
-use super::phase_evidence::{PREFIX, Phase};
+use super::phase_evidence::Phase;
 
 pub struct OriginalNativePhaseObservationReceipt {
     attempt: EntryId,
@@ -170,9 +170,10 @@ impl Journal {
         let absent = creator.observe_original_create_slot_absence()?;
         absent.verify()?;
         let stored: Stored = serde_json::from_str(reservation.exact_json())?;
+    if matches!(stored.version,6|7) { return Err(JournalError::Invariant("CREATE observer rejects delete purpose")); }
         stored.validate(max)?;
-        if ContentId::hash(&bytes) != stored.native_footprint.payload_digest
-            || bytes.len() as u64 != stored.native_footprint.payload_bytes
+        if ContentId::hash(&bytes) != stored.file_footprint()?.payload_digest
+            || bytes.len() as u64 != stored.file_footprint()?.payload_bytes
         {
             return Err(JournalError::Invariant(
                 "original native phase payload differs from original plan",
@@ -202,116 +203,15 @@ impl Journal {
     fn append_original_native_phase(
         &mut self,
         reservation: &OriginalLocalHistoryReservation,
-        mut phase: Phase,
+        phase: Phase,
         max: usize,
     ) -> Result<OriginalNativePhaseObservationReceipt> {
-        if !std::sync::Arc::ptr_eq(&self.original_local_history_issuer, &reservation.issuer) {
-            return Err(JournalError::Invariant(
-                "original native phase requires original live Journal issuer",
-            ));
-        }
-        let stored: Stored = serde_json::from_str(reservation.exact_json())?;
-        stored.validate(max)?;
-
-        if phase.attempt != stored.attempt || phase.sequence > 3 {
-            return Err(JournalError::Invariant(
-                "original native phase scope or budget",
-            ));
-        }
-
-        let mut original_issued_phases = reservation
-            .original_issued_phases
-            .lock()
-            .map_err(|_| JournalError::Invariant("original live native phase lock poisoned"))?;
-        if original_issued_phases.len() != phase.sequence as usize {
-            return Err(JournalError::Invariant(
-                "original native append live sequence differs",
-            ));
-        }
-        let bounds = self.writer_capacity_limits(max)?;
-        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)?;
-        super::liability::verify_pending_connection(&tx, reservation.exact_json())?;
-        super::phase_chain::verify_live_prefix(&tx, reservation, &original_issued_phases)?;
-
-        let before = self
-            .read_view()
-            .audit_local_commit_capacity(&stored.baseline.space_id, bounds)?;
-        super::verify_original_capacity_context(reservation.exact_json(), &before.rows)?;
-        let count: i64 = tx.query_row(
-            "SELECT count(*) FROM local_state WHERE substr(key,1,?1)=?2",
-            params![
-                i64::try_from(format!("{PREFIX}{}.", stored.attempt).len())
-                    .map_err(|_| JournalError::Invariant("original phase SQLite integer bound"))?,
-                format!("{PREFIX}{}.", stored.attempt)
-            ],
-            |row| row.get(0),
-        )?;
-        if count != i64::from(phase.sequence) {
-            return Err(JournalError::Invariant(
-                "original native phase sequence is not contiguous",
-            ));
-        }
-        let previous: Option<String> = if phase.sequence == 0 {
-            None
-        } else {
-            tx.query_row(
-                "SELECT value FROM local_state WHERE key=?1",
-                [format!(
-                    "{PREFIX}{}.{:04}",
-                    stored.attempt,
-                    phase.sequence - 1
-                )],
-                |row| row.get(0),
-            )
-            .optional()?
-        };
-        phase.predecessor = previous
-            .as_ref()
-            .map(|json| ContentId::hash(json.as_bytes()));
-        let exact_json = serde_json::to_string(&phase)?;
-        if exact_json.len() as u64 > stored.native_footprint.max_phase_record_bytes {
-            return Err(JournalError::Invariant(
-                "original native phase actual byte bound",
-            ));
-        }
-        tx.execute(
-            "INSERT INTO local_state VALUES (?1,?2)",
-            params![
-                format!("{PREFIX}{}.{:04}", stored.attempt, phase.sequence),
-                exact_json
-            ],
-        )?;
-        super::phase_chain::advance(&tx, &stored, &phase, &exact_json)?;
-        let after = self
-            .read_view()
-            .audit_local_commit_capacity(&stored.baseline.space_id, bounds)?;
-        if !after.report.within_accounted_limits()
-            || after.rows.len() != before.rows.len() + 1
-            || before
-                .rows
-                .iter()
-                .filter(|row| !super::phase_chain::is_cursor_row(row, &stored.attempt))
-                .any(|row| {
-                    !after.rows.iter().any(|current| {
-                        row.table() == current.table()
-                            && row.primary_key() == current.primary_key()
-                            && row.columns() == current.columns()
-                    })
-                })
-        {
-            return Err(JournalError::Invariant(
-                "original native phase collateral rows or capacity",
-            ));
-        }
-        let original_issued_json = exact_json.clone();
-        tx.commit()?;
-        original_issued_phases.push(original_issued_json);
-        Ok(OriginalNativePhaseObservationReceipt {
-            attempt: phase.attempt,
-            stage: phase.stage,
-            exact_digest: ContentId::hash(exact_json.as_bytes()),
-            exact_json,
-        })
+        let attempt = phase.attempt.clone();
+        let stage = phase.stage.clone();
+        let exact_json = super::append::append(&self.connection, &self.original_local_history_issuer,
+            self.max_storage_entries, reservation, phase, max)?;
+        Ok(OriginalNativePhaseObservationReceipt { attempt, stage,
+            exact_digest: ContentId::hash(exact_json.as_bytes()), exact_json })
     }
 }
 
@@ -330,6 +230,7 @@ fn verify_intent(
         ));
     }
     let stored: Stored = serde_json::from_str(reservation.exact_json())?;
+    if matches!(stored.version,6|7) { return Err(JournalError::Invariant("CREATE observer rejects delete purpose")); }
     if parts[1] != serde_json::to_value(&stored.planned.space_id)?
         || parts[2] != serde_json::to_value(&stored.original_device)?
         || parts[3] != serde_json::to_value(&stored.future_path)?

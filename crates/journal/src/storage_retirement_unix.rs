@@ -19,6 +19,8 @@ use sync_extend_core_model::{
     tree_storage_capacity::TreeStorageCharge,
 };
 
+#[cfg(target_os="linux")]
+pub(crate) mod ownership;
 pub(crate) mod native;
 pub(crate) mod native_schema;
 pub(crate) mod schema;
@@ -604,7 +606,8 @@ impl Journal {
     where
         E: From<JournalError>,
     {
-        self.with_unix_retirement_input(FreshInput::Request(request), config, device, now, inspect)
+        let _ = (now, inspect);
+        self.replay_unix_storage_retirement(request, config, device).map(|old| (None, old)).map_err(E::from)
     }
 
     #[cfg(target_os = "linux")]
@@ -633,15 +636,19 @@ impl Journal {
     where
         E: From<JournalError>,
     {
-        self.with_unix_retirement_input(FreshInput::Intent(intent), config, device, now, inspect)
+        let _ = (intent, config, device, now, inspect);
+        Err(JournalError::Invariant("fresh Unix retirement requires owning custody").into())
     }
 
     #[cfg(target_os = "linux")]
-    fn with_unix_retirement_input<E>(
+    pub(super) fn owned_unix_retirement_input<E>(
         &self,
         input: FreshInput<'_>,
         config: &StorageNodeConfig,
         device: &DeviceId,
+        custody: &mut ownership::Custody,
+        sql: &mut ownership::SqlFacts,
+        budget: sync_extend_platform_fs::LinuxStorageCloseBudget,
         now: impl Fn() -> std::result::Result<u64, E>,
         inspect: impl FnOnce(
             &sync_extend_platform_fs::LinuxStorageCasExclusiveCoordination<'_>,
@@ -667,28 +674,20 @@ impl Journal {
             return Err(invalid().into());
         }
         let bounds = self.writer_capacity_limits(config.max_metadata_entries)?;
-        {
-            let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Deferred)
-                .map_err(JournalError::from)?;
-            input.scope(&tx, config, device)?;
-            let full = self
-                .read_view()
-                .audit_storage_receive_capacity(&config.space_id, bounds)?;
-            if !full.report.within_accounted_limits() || !full.report.coverage_gaps().is_empty() {
-                return Err(invalid().into());
-            }
-            if let Some(old) = input.replay(audit(&tx)?, config, device)? {
-                tx.commit().map_err(JournalError::from)?;
-                return Ok((None, old));
-            }
-        }
+        let replay = ownership::sql_attempt(&self.connection, TransactionBehavior::Deferred, sql, budget, |tx| {
+            input.scope(tx, config, device)?;
+            let full = self.read_view().audit_storage_receive_capacity(&config.space_id, bounds)?;
+            if !full.report.within_accounted_limits() || !full.report.coverage_gaps().is_empty() { return Err(invalid().into()); }
+            input.replay(audit(tx)?, config, device).map_err(E::from)
+        })?;
+        if let Some(old) = replay { return Ok((None, old)); }
         if self.original_linux_cas_coordination.is_none() {
             return Err(invalid().into());
         }
-        let mut coordination = self.acquire_cas_coordination()?;
-        coordination.try_exclusive()?;
-        let tx = Transaction::new_unchecked(&self.connection, TransactionBehavior::Immediate)
-            .map_err(JournalError::from)?;
+        self.acquire_retirement_coordination_retaining(custody)?;
+        let coordination = custody.coordination.as_mut().expect("registered original guard");
+        coordination.try_retirement_exclusive_retaining()?;
+        ownership::sql_attempt(&self.connection, TransactionBehavior::Immediate, sql, budget, |tx| {
         input.scope(&tx, config, device)?;
         let before = self
             .read_view()
@@ -697,8 +696,6 @@ impl Journal {
             return Err(invalid().into());
         }
         if let Some(old) = input.replay(audit(&tx)?, config, device)? {
-            tx.commit().map_err(JournalError::from)?;
-            coordination.close_linux_storage_original()?;
             return Ok((None, old));
         }
         if referenced(&tx, input.content_id())? || self.gc_protected(input.content_id())? {
@@ -706,7 +703,8 @@ impl Journal {
         }
         self.require_cas_access(input.content_id())?;
         let exclusive = coordination.linux_storage_exclusive()?;
-        let held = inspect(&exclusive)?;
+        custody.inspection = Some(inspect(&exclusive)?);
+        let held = custody.inspection.as_ref().expect("registered actual inspection");
         let request = input.materialize(config, device, &exclusive, &held)?;
         verify_original(&request, &exclusive, &held)?;
         let fingerprint = request
@@ -746,6 +744,9 @@ impl Journal {
         if expected.rows > bounds.max_rows || expected.logical_bytes > bounds.max_logical_bytes {
             return Err(invalid().into());
         }
+        scope(tx, &request, config, device)?;
+        let preissue = self.read_view().audit_storage_receive_capacity(&config.space_id, bounds)?;
+        if preissue.rows != before.rows { return Err(invalid().into()); }
         self.unix_storage_retirement_clock_issue.issue("unix-retirement-clock-v1".into(), time, || {
             if old_clock.is_some() {
                 tx.execute(
@@ -773,7 +774,7 @@ impl Journal {
         let after = self
             .read_view()
             .audit_storage_receive_capacity(&config.space_id, bounds)?;
-        unchanged(&before, &after)?;
+        ownership::issuance_rows_exact(&before, &after, &request, config, device, time, old_clock)?;
         if after.report.accounted_total() != expected {
             return Err(invalid().into());
         }
@@ -781,8 +782,8 @@ impl Journal {
             .into_iter()
             .find(|row| row.request.request_id == request.request_id)
             .ok_or_else(invalid)?;
-        tx.commit().map_err(JournalError::from)?;
-        Ok((Some((coordination, held)), result))
+        Ok((None, result))
+        })
     }
 
     /// An unactivated request consumes its finite cancellation liability.

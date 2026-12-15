@@ -56,6 +56,9 @@ pub enum Action {
     OriginalPage {
         #[arg(long)]
         request: ContentId,
+        /// Explicit compact v6 distinct nonempty file-Put page protocol.
+        #[arg(long)]
+        compact_prefix: bool,
     },
     /// Resume this page_request_id from its signed original native plan/witness.
     ResumeOriginalPage {
@@ -547,16 +550,17 @@ fn native(
                 Ok((closed.actual_closed_descriptors(), Generation {number: closed.generation(), record: closed.path().to_path_buf(), digest: closed.digest().clone()},
                     Some(json!({"state":"adopted","page_request_id":request,"applied":false,"resumed_adoption":true}))))
             }
-            Action::OriginalPage { request } => {
+            Action::OriginalPage { request, compact_prefix } => {
                 let generation=descriptor.generation.as_ref().ok_or("original page requires exact closed generation")?;
                 entered_native=true;
                 let deadline=std::time::Instant::now()+Duration::from_secs(60);
                 let node=archive.reacquire_unix_generation_until(&namespace,&descriptor.data,&descriptor.worktree,
                     generation.number,&generation.digest,descriptor.inspection.bounds(),descriptor.restore.bounds(),deadline).map_err(resume_failure)?;
-                let completed=node.apply_received_original_page(&request,limits).map_err(resume_failure)?;
+                let completed=if compact_prefix { node.apply_received_original_compact_page(&request,limits) }
+                    else { node.apply_received_original_page(&request,limits) }.map_err(resume_failure)?;
                 let closed=completed.closed;
                 Ok((closed.actual_closed_descriptors(),Generation { number:closed.generation(),record:closed.path().to_path_buf(),digest:closed.digest().clone() },
-                    Some(json!({"state":"applied","page_request_id":request,"signature_domain":"original","receipt":completed.receipt}))))
+                    Some(json!({"state":"applied","page_request_id":request,"signature_domain":"original","compact_prefix":compact_prefix,"receipt":completed.receipt}))))
             }
             Action::ResumeOriginalPage { request } => {
                 let generation = descriptor.generation.as_ref().ok_or("original recovery requires its exact closed predecessor generation")?;

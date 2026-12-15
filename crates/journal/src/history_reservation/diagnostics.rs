@@ -26,6 +26,8 @@ impl crate::JournalBackupImage {
         bounds: crate::NodeInspectionBounds,
     ) -> Result<Option<FileManifest>> {
         let pending = pending_original_history(rows, space, bounds.max_entries)?;
+        let mut delete_keys=super::file_delete::recovered_keys(rows,space,bounds.max_entries)?;
+        delete_keys.extend(super::file_copy::recovered_keys(rows,space,bounds.max_entries)?);
         let pending_keys = if let Some((_, stored)) = &pending {
             phase_chain::validate_rows(rows)?;
             Some((
@@ -41,6 +43,7 @@ impl crate::JournalBackupImage {
             match row.primary_key() {
                 [key] if matches!(key.as_str(), "space_id" | "device_id" | "worktree" | KEY) => (),
                 [key] if key == crate::read_lease::recovery_hold::KEY => (),
+                [key] if delete_keys.contains(key) => (),
                 [key]
                     if pending_keys
                         .as_ref()
@@ -163,6 +166,10 @@ fn pending_original_history<'a>(
 }
 
 fn pending_original_history_file(stored: Stored) -> Result<FileManifest> {
+    if stored.version==6 {
+        return super::file_delete::old_entry(&stored)?.content.clone()
+            .ok_or(JournalError::Invariant("delete diagnostic original file absent"));
+    }
     stored
         .planned
         .entries
@@ -179,6 +186,8 @@ pub(crate) fn audit_recovered_attempt_rows(
     max: usize,
 ) -> Result<Vec<OriginalLocalHistoryAttemptDiagnostic>> {
     crate::storage_policy::validate(max)?;
+    super::file_delete::recovered_keys(rows,space,max)?;
+    super::file_copy::recovered_keys(rows,space,max)?;
     let mut result = cancel::diagnostics(rows)?;
     if let Some((json, stored)) = pending_original_history(rows, space, max)? {
         result.push(OriginalLocalHistoryAttemptDiagnostic {

@@ -5,12 +5,60 @@ param(
     [ValidateSet('x86_64', 'aarch64')][string]$LinuxTarget,
     [switch]$SkipBuild,
     [string]$BinaryPath,
-    [string]$OutputDirectory
+    [string]$OutputDirectory,
+    [string]$CargoExe,
+    [string]$CargoHome,
+    [string]$TargetDir,
+    [string]$OutputRoot
 )
 $ErrorActionPreference = 'Stop'
 $workspace = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 
+# Explicit output routing only. This preflight does not grant execution authority or prove
+# arbitrary toolchain/build-script behaviour; callers still own the resource window.
+function Resolve-OutputPath([string]$Value, [string]$Label) {
+    if ([string]::IsNullOrWhiteSpace($Value)) { throw "$Label requires an explicit path (or documented process environment)." }
+    if ($Value -match '[*?\x00-\x1f]') { throw "$Label contains unsupported path characters." }
+    $full = [IO.Path]::GetFullPath($Value)
+    if ($env:OS -eq 'Windows_NT') {
+        if ($full -cnotmatch '\A[A-Za-z]:\\' -or $full.Substring(2).Contains(':') -or
+            $full.StartsWith('\\') -or $full -match '[. ](\\|$)') {
+            throw "$Label must be a local drive path without ADS or ambiguous segments."
+        }
+    }
+    $volumeRoot = [IO.Path]::GetPathRoot($full)
+    if ($full.TrimEnd([IO.Path]::DirectorySeparatorChar) -eq $volumeRoot.TrimEnd([IO.Path]::DirectorySeparatorChar)) {
+        throw "$Label must not be a volume root."
+    }
+    $cursor = $full
+    while ($cursor) {
+        $item = Get-Item -LiteralPath $cursor -Force -ErrorAction SilentlyContinue
+        if ($null -ne $item) {
+            if (!$item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw "$Label has a non-directory or reparse ancestor."
+            }
+        }
+        $parent = [IO.Path]::GetDirectoryName($cursor)
+        if ($parent -eq $cursor) { break }
+        $cursor = $parent
+    }
+    return $full.TrimEnd([IO.Path]::DirectorySeparatorChar)
+}
+function Test-WithinPath([string]$Child, [string]$Parent) {
+    $comparison = if ($env:OS -eq 'Windows_NT') { [StringComparison]::OrdinalIgnoreCase } else { [StringComparison]::Ordinal }
+    return $Child.StartsWith(($Parent.TrimEnd([IO.Path]::DirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar), $comparison)
+}
+function Assert-DisjointPath([string]$Left, [string]$Right, [string]$Label) {
+    if ($Left -eq $Right -or (Test-WithinPath $Left $Right) -or (Test-WithinPath $Right $Left)) {
+        throw "$Label paths must not overlap."
+    }
+}
 function Get-SourceProvenance([string]$Root, [string]$Target) {
+    $top = @(& git -C $Root rev-parse --show-toplevel 2>$null)
+    if ($LASTEXITCODE -ne 0 -or $top.Count -ne 1 -or
+        [IO.Path]::GetFullPath($top[0]) -ne [IO.Path]::GetFullPath($Root)) {
+        throw 'Packaging requires its own exact Git checkout root; ancestor repositories and sparse overlays are not accepted.'
+    }
     $commit = (& git -C $Root rev-parse --verify HEAD 2>$null).Trim()
     if ($LASTEXITCODE -ne 0 -or $commit -cnotmatch '\A[0-9a-f]{40}\z') {
         throw 'A full Git source commit is required for package provenance.'
@@ -213,6 +261,61 @@ function Get-WindowsPackageVersionId($Manifest) {
     return 'windows-v2-' + ([BitConverter]::ToString($digest).Replace('-', '').ToLowerInvariant().Substring(0, 48))
 }
 
+# Explicit toolchain and output options select a pre-provisioned offline build.
+# The regular release entry point continues to use Cargo's process environment.
+$explicitBuild = $CargoExe -or $CargoHome -or $TargetDir -or $OutputRoot
+$outputBase = Join-Path $workspace '.local/packages'
+if ($explicitBuild) {
+    if (!$OutputRoot) {
+        if (!$OutputDirectory) { throw 'Specify -OutputRoot or the existing -OutputDirectory parameter.' }
+        $OutputRoot = [IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutputDirectory))
+    }
+    $outputBase = Resolve-OutputPath $OutputRoot 'OutputRoot'
+    if ($OutputDirectory) {
+        $OutputDirectory = Resolve-OutputPath $OutputDirectory 'OutputDirectory'
+        if (!(Test-WithinPath $OutputDirectory $outputBase)) { throw 'OutputDirectory must be strictly below OutputRoot.' }
+    }
+    $tempRoot = Resolve-OutputPath (Join-Path $outputBase 'tmp') 'Temporary directory'
+    if (!$CargoHome) { $CargoHome = $env:CARGO_HOME }
+    if (!$TargetDir) { $TargetDir = $env:CARGO_TARGET_DIR }
+    if (!$SkipBuild -or (!$BinaryPath -and $Platform -ne 'linux')) {
+        $TargetDir = Resolve-OutputPath $TargetDir 'TargetDir'
+        Assert-DisjointPath $TargetDir $outputBase 'TargetDir/OutputRoot'
+    }
+    if (!$SkipBuild) {
+        $CargoHome = Resolve-OutputPath $CargoHome 'CargoHome'
+        if (!(Test-Path -LiteralPath $CargoHome -PathType Container)) { throw 'Pre-provisioned offline CargoHome is required; this script does not populate it.' }
+        Assert-DisjointPath $CargoHome $outputBase 'CargoHome/OutputRoot'
+        Assert-DisjointPath $CargoHome $TargetDir 'CargoHome/TargetDir'
+        if (!$CargoExe -or ![IO.Path]::IsPathFullyQualified($CargoExe)) { throw 'Specify an absolute -CargoExe for the actual Cargo toolchain binary.' }
+        $cargoItem = Get-Item -LiteralPath $CargoExe -Force
+        if ($cargoItem.PSIsContainer -or ($cargoItem.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+            $cargoItem.FullName -match '[/\\]\.cargo[/\\]bin[/\\]') { throw 'CargoExe must be a regular toolchain binary, not a user-profile rustup proxy.' }
+        $CargoExe = $cargoItem.FullName
+        # Invoke the compiler adjacent to the selected Cargo instead of discovering a
+        # rustup proxy through PATH. No rustup installation/update is performed.
+        $toolBin = [IO.Path]::GetDirectoryName($CargoExe)
+        $exeSuffix = if ($env:OS -eq 'Windows_NT') { '.exe' } else { '' }
+        foreach ($tool in @('rustc', 'rustdoc')) {
+            $toolPath = Join-Path $toolBin "$tool$exeSuffix"
+            $toolItem = Get-Item -LiteralPath $toolPath -Force
+            if ($toolItem.PSIsContainer -or ($toolItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "A regular adjacent $tool toolchain binary is required." }
+            [Environment]::SetEnvironmentVariable($tool.ToUpperInvariant(), $toolPath, 'Process')
+        }
+        $env:CARGO_HOME = $CargoHome
+        $env:CARGO_TARGET_DIR = $TargetDir
+        $env:CARGO_NET_OFFLINE = 'true'
+    }
+    # No child process is started before temporary-output routing is explicit.
+    $env:TEMP = $tempRoot
+    $env:TMP = $tempRoot
+    $env:TMPDIR = $tempRoot
+    $env:GIT_OPTIONAL_LOCKS = '0'
+    $null = New-Item -ItemType Directory -Path $tempRoot -Force
+} else {
+    $CargoExe = 'cargo'
+    $TargetDir = if ($env:CARGO_TARGET_DIR) { [IO.Path]::GetFullPath($env:CARGO_TARGET_DIR) } else { Join-Path $workspace 'target' }
+}
 # Offline Linux example: pwsh ./packaging/build.ps1 -Platform linux -LinuxTarget x86_64 `
 #   -SkipBuild -BinaryPath ./syncd -OutputDirectory ./linux-package
 # Linux uses packaging/linux/package.sh and its declared POSIX/GNU tools; it never builds or downloads.
@@ -284,7 +387,6 @@ if ($Platform -eq 'linux') {
 if ($LinuxTarget) { throw '-LinuxTarget is only valid with -Platform linux.' }
 
 Set-Location -LiteralPath $workspace
-$env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 $target = if ($Platform -eq 'windows') { 'x86_64-pc-windows-msvc' } else { 'aarch64-linux-android' }
 $sourceProvenance = Get-SourceProvenance $workspace $target
 $binaryName = if ($Platform -eq 'windows') { 'syncd.exe' } else { 'syncd' }
@@ -303,7 +405,10 @@ if ($Platform -eq 'ksu' -and !$SkipBuild) {
 }
 if (!$SkipBuild) {
     $daemonManifest = Join-Path $workspace 'crates/daemon/Cargo.toml'
-    $executables = @(& cargo build -p sync-extend-daemon --bin syncd --release --locked --target $target --message-format=json-render-diagnostics | ForEach-Object {
+    $buildArgs = @('build', '-p', 'sync-extend-daemon', '--bin', 'syncd', '--release', '--locked',
+        '--target', $target, '--message-format=json-render-diagnostics')
+    if ($explicitBuild) { $buildArgs += @('--offline', '--target-dir', $TargetDir) }
+    $executables = @(& $CargoExe @buildArgs | ForEach-Object {
         $message = $_ | ConvertFrom-Json
         if ($message.reason -ceq 'compiler-artifact' -and $message.target.name -ceq 'syncd' -and
             $message.target.kind -ccontains 'bin' -and $message.executable -and
@@ -315,11 +420,12 @@ if (!$SkipBuild) {
     if ($executables.Count -ne 1 -or ![IO.Path]::IsPathFullyQualified($executables[0])) {
         throw 'Cargo did not identify exactly one built syncd executable.'
     }
-    $binary = $executables[0]
+    $binary = [IO.Path]::GetFullPath($executables[0])
+    if ($explicitBuild -and !(Test-WithinPath $binary $TargetDir)) { throw 'Cargo executable artifact escaped the explicit TargetDir.' }
 } elseif ($BinaryPath) {
     $binary = (Resolve-Path -LiteralPath $BinaryPath).Path
 } else {
-    $binary = Join-Path $workspace "target/$target/release/$binaryName"
+    $binary = Join-Path $TargetDir "$target/release/$binaryName"
 }
 if (!(Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Local release binary missing' }
 $binaryItem = Get-Item -LiteralPath $binary -Force
@@ -332,7 +438,7 @@ if ($confirmedSource.source_commit -cne $sourceProvenance.source_commit -or $con
 }
 $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
 $output = if ($OutputDirectory) { [IO.Path]::GetFullPath($OutputDirectory) } else {
-    Join-Path $workspace ".local/packages/$Platform-$stamp-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+    Join-Path $outputBase "$Platform-$stamp-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 }
 # Fresh destinations only; no recursive deletion, reused package directory or overwrite.
 if ((Test-Path -LiteralPath $output) -or (Test-Path -LiteralPath "$output.zip") -or

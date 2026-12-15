@@ -82,6 +82,7 @@ impl Journal {
         creator.verify()?;
         frozen.verify_original_binding(pair)?;
         let stored: Stored = parse(history.exact_reservation_json())?;
+        if stored.version==7 { return Err(JournalError::Invariant("legacy cancellation/cleanup refuses COPY purpose")); }
         if attempt.transaction_id() != stored.attempt.as_str() {
             return Err(JournalError::Invariant(
                 "native Final original transaction token differs",
@@ -375,6 +376,7 @@ impl Journal {
             None,
         )?;
         let stored: Stored = parse(&permit.final_record.reservation_json)?;
+        if stored.version==7 { return Err(JournalError::Invariant("legacy cancellation/cleanup refuses COPY purpose")); }
         self.append_original_linux_state(
             &key(PREPARED, &permit.final_record.attempt),
             &json,
@@ -417,6 +419,7 @@ impl Journal {
             }
         }
         let stored: Stored = parse(&permit.final_record.reservation_json)?;
+        if stored.version==7 { return Err(JournalError::Invariant("legacy cancellation/cleanup refuses COPY purpose")); }
         if permit.cleaned_json.is_none() {
             let progress = Progress {
                 version: 1,

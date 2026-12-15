@@ -8,7 +8,7 @@ use quinn::{
     Endpoint, RecvStream, SendStream,
 };
 use serde::{de::DeserializeOwned, Serialize};
-use std::{io::Write, net::SocketAddr, sync::Arc, time::Duration};
+use std::{io::Write, net::SocketAddr, sync::Arc, time::{Duration, Instant}};
 use sync_extend_core_model::{ContentId, EntryId};
 
 pub const MAX_CONTROL_BYTES: usize = 8 * 1024 * 1024 + 4096;
@@ -172,6 +172,7 @@ pub struct Connection {
     observation: Option<crate::observation::ObservedConnection>,
     budget: Option<Arc<ApplicationBudget>>,
     nonce: EntryId,
+    application_deadline: Option<Instant>,
 }
 
 impl Connection {
@@ -281,6 +282,7 @@ impl Connection {
             observation: None,
             budget,
             nonce: EntryId::random()?,
+            application_deadline: None,
         };
         // Signing allocates too: both complete frame liabilities are committed
         // before preparing the application identity exchange.
@@ -446,10 +448,23 @@ impl Connection {
         Ok(())
     }
 
+    /// Only shorten this stream's application waits. Native synchronous work
+    /// remains owned by its original adapter and is not made preemptible here.
+    pub fn restrict_application_deadline(&mut self, deadline: Instant) -> Result<()> {
+        self.application_deadline = Some(self.application_deadline.map_or(deadline, |old| old.min(deadline)));
+        self.bounded_wait(IO_TIMEOUT).map(|_| ())
+    }
+
     fn bounded_wait(&self, requested: Duration) -> Result<Duration> {
-        self.budget
+        let wait = self.budget
             .as_ref()
-            .map_or(Ok(requested), |budget| budget.bounded_wait(requested))
+            .map_or(Ok(requested), |budget| budget.bounded_wait(requested))?;
+        if let Some(deadline) = self.application_deadline {
+            let remaining = deadline.checked_duration_since(Instant::now())
+                .filter(|remaining| !remaining.is_zero())
+                .ok_or(TransportError::Protocol("supported session deadline"))?;
+            Ok(wait.min(remaining))
+        } else { Ok(wait) }
     }
 
     fn reserve(

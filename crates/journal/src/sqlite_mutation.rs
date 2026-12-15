@@ -17,6 +17,16 @@ impl Deref for OrdinarySqliteMutation<'_> {
     type Target = Connection;
     fn deref(&self) -> &Connection { self.0 }
 }
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+impl SqliteMutation for sync_extend_platform_fs::AndroidJournalSqliteWork<'_> {
+    fn progress_handler<F>(&mut self, num_ops: i32, handler: Option<F>) -> rusqlite::Result<()>
+    where F: FnMut() -> bool + Send + 'static { Self::progress_handler(self, num_ops, handler) }
+    fn transaction(&mut self) -> rusqlite::Result<Transaction<'_>> { Self::transaction(self) }
+    fn transaction_with_behavior(&mut self, behavior: TransactionBehavior) -> rusqlite::Result<Transaction<'_>> {
+        Self::transaction_with_behavior(self, behavior)
+    }
+}
 impl SqliteMutation for OrdinarySqliteMutation<'_> {
     fn progress_handler<F>(&mut self, num_ops: i32, handler: Option<F>) -> rusqlite::Result<()>
     where F: FnMut() -> bool + Send + 'static { self.0.progress_handler(num_ops, handler) }

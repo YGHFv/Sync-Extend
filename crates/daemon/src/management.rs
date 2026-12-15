@@ -23,6 +23,10 @@ pub use client::{
     restore_preview as control_restore_preview, restore_preview_owner_configured,
     restore_preview_space_registered, status as control_status, stop as control_stop,
 };
+pub(crate) use client::{
+    restore_preview_pending_space, try_restore_preview_http_turn,
+    try_restore_preview_owner_turn, RestorePreviewOwnerTurn, RestorePreviewScanEpoch,
+};
 mod dashboard;
 #[cfg(any(target_os = "linux", target_os = "android"))]
 pub(crate) use dashboard::{

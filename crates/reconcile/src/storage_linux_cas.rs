@@ -164,6 +164,29 @@ impl StorageCas {
         }
     }
 
+
+    pub(super) fn inspect_retirement_original_retaining(
+        &self,exclusive:&sync_extend_platform_fs::LinuxStorageCasExclusiveCoordination<'_>,reference:&ChunkRef,
+        retained:&mut Vec<sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure>,
+    )->crate::Result<sync_extend_platform_fs::LinuxStorageCasRetirementInspection>{
+        match self {
+            Self::Ordinary(_)=>Err(ReconcileError::Invariant("ordinary/v1 storage cannot inspect an original inside-image payload")),
+            Self::Inside(cas)=>{
+                cas.verify_owner()?;
+                let original=match cas.owner.inside_cas()?.inspect_retirement_original_retaining(exclusive,reference.content_id.as_str(),u64::from(reference.length)){
+                    Ok(original)=>original,
+                    Err(failure)=>{let(error,failure)=failure.into_error_pair();retained.push(failure);return Err(cas.actual_io(error).into());}
+                };
+                if let Err(error)=cas.verify_owner(){
+                    // Preserve actual CAS first error while the original inspection
+                    // remains in the opaque carrier. No substitute diagnostic is created.
+                    retained.push(original.retain_retirement_inspection());
+                    return Err(error.into());
+                }
+                Ok(original)
+            }
+        }
+    }
     pub(super) fn retirement_failure(&self, error: &impl std::fmt::Display) {
         if let Self::Inside(cas) = self {
             cas.owner.poison_inside_cas(error);

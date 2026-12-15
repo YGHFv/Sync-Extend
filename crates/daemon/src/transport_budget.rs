@@ -96,6 +96,8 @@ fn command_data_root(command: &Command) -> Result<Option<PathBuf>> {
         Command::RunOriginalCycle { data_dir, .. }
         | Command::ServeOriginalCycle { data_dir, .. }
         | Command::ExchangeOriginalCycle { data_dir, .. }
+        | Command::ExchangeOriginalSession { data_dir, .. }
+        | Command::ServeOriginalSession { data_dir, .. }
         | Command::ServeOriginalConflict { data_dir, .. }
         | Command::PullOriginalConflict { data_dir, .. }
         | Command::RunOriginal { data_dir, .. }

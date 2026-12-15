@@ -248,4 +248,5 @@ const SCHEMA_SCRIPTS: &[&str] = &[
     journal_sql!("migration-075.sql"),
     journal_sql!("migration-076.sql"),
     journal_sql!("migration-077.sql"),
+    journal_sql!("migration-078.sql"),
 ];

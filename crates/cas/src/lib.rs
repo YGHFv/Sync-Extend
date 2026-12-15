@@ -32,7 +32,12 @@ pub enum CasError {
 
 pub type Result<T> = std::result::Result<T, CasError>;
 
+mod content_cursor;
+pub use content_cursor::{ContentCursor, ContentCursorStep};
+
 pub struct Cas {
+    // Rust instance binding only; never a file/native authorization.
+    instance: std::sync::Arc<()>,
     root: PathBuf,
     access: Option<Box<CasAccess>>,
     coordinated_access: Option<Box<CoordinatedAccess>>,
@@ -84,6 +89,7 @@ impl Cas {
             }
         }
         Ok(Self {
+            instance: std::sync::Arc::new(()),
             root: root.to_owned(),
             access: None,
             coordinated_access: None,

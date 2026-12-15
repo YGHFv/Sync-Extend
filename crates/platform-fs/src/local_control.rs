@@ -121,8 +121,31 @@ pub struct LocalControlListener {
 }
 
 impl LocalControlListener {
+    pub fn verify_original(&self) -> io::Result<()> {
+        if private_directory(&self.path, &self.directory)? != self.identity {
+            return Err(refuse("original stopped control owner changed"));
+        }
+        Ok(())
+    }
+    /// Consume the original stopped-owner socket and directory exactly once.
+    pub fn close_retaining(self) -> Result<crate::ClosedUnixOriginalResources, crate::UnixOriginalResourceCloseFailure> {
+        use std::os::fd::IntoRawFd;
+        let mut close = crate::UnixOriginalCloseAttempt::new();
+        if let Err(error) = private_directory(&self.path, &self.directory).and_then(|key|
+            if key == self.identity { Ok(()) } else { Err(refuse("control original changed at close")) }) {
+            close.note_error(error);
+        }
+        // SAFETY: consume the sole listener into a File solely for the shared
+        // once-only close accumulator. No second socket owner survives.
+        close.close_file(unsafe { File::from_raw_fd(self.listener.into_raw_fd()) });
+        close.close_file(self.directory);
+        close.finish()
+    }
+
     pub fn bind(path: &Path) -> io::Result<Self> {
-        let directory = crate::acquire_sidecar_owner(path)?;
+        let directory = crate::UnixPrivateConfig::acquire_control_owner_closed(path)?;
+        let mut listener = None;
+        let checked = (|| {
         let identity = private_directory(path, &directory)?;
         let (address, length) = address(identity)?;
         // SAFETY: pointer-free socket creation yields one owned close-on-exec fd.
@@ -137,12 +160,13 @@ impl LocalControlListener {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: the newly created descriptor transfers sole close ownership.
-        let listener = unsafe { UnixListener::from_raw_fd(fd) };
+        listener = Some(unsafe { UnixListener::from_raw_fd(fd) });
+        let original = listener.as_ref().expect("created original control listener");
         // SAFETY: the sockaddr_un remains live for this bind call, and length
         // contains precisely the abstract-name bytes initialized above.
         if unsafe {
             libc::bind(
-                listener.as_raw_fd(),
+                original.as_raw_fd(),
                 (&address as *const libc::sockaddr_un).cast(),
                 length,
             )
@@ -151,11 +175,26 @@ impl LocalControlListener {
             return Err(io::Error::last_os_error());
         }
         // SAFETY: live bound listener and fixed bounded backlog, no pointers.
-        if unsafe { libc::listen(listener.as_raw_fd(), 4) } != 0 {
+        if unsafe { libc::listen(original.as_raw_fd(), 4) } != 0 {
             return Err(io::Error::last_os_error());
         }
+        Ok(identity)
+        })();
+        let identity = match checked {
+            Ok(identity) => identity,
+            Err(error) => {
+                use std::os::fd::IntoRawFd;
+                let mut close = crate::UnixOriginalCloseAttempt::new(); close.note_error(error);
+                if let Some(listener) = listener {
+                    // SAFETY: sole owned socket transferred for once-only close.
+                    close.close_file(unsafe { File::from_raw_fd(listener.into_raw_fd()) });
+                }
+                close.close_file(directory);
+                return Err(close.finish().err().expect("control bind first error").retain_and_report());
+            }
+        };
         Ok(Self {
-            listener,
+            listener:listener.expect("bound original control listener"),
             directory,
             path: path.to_owned(),
             identity,

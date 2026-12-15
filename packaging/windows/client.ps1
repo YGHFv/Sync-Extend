@@ -42,6 +42,8 @@ if ([bool]$StorageConfig -ne [bool]$AttemptPolicy) {
 $script:budgetConfig = $StorageConfig
 $script:budgetPolicy = $AttemptPolicy
 $script:busy = $false
+$script:accountReviewRequired = $false
+$script:managementReviewRequired = $false
 $script:restoreWorker = $null
 $script:pendingRestore = $null
 $script:restoreRequest = $null
@@ -183,6 +185,7 @@ Add-ColumnsTab 'Storage snapshots' @('来源设备', '快照报告', '报告时�
 Add-ColumnsTab 'Network' @('项目', '状态') @(225, 665) '连接与路径'
 Add-ColumnsTab 'Pull budget' @('项目', '状态') @(225, 665) '拉取预算'
 Add-ColumnsTab 'Native audit' @('项目', '只读摘要') @(210, 830) '原生历史审计'
+Add-ColumnsTab 'File streams' @('项目', '所选单文件的有限元数据观察') @(230, 790) '命名流检查'
 $lists['WebDAV'].MultiSelect = $false
 $lists['Selection preview'].Name = 'RestorePreviewRows'
 
@@ -349,6 +352,281 @@ function Set-ClientPendingRestore($Pending) {
     Set-ClientRestoreBusy $script:busy
 }
 
+# BEGIN WINDOWS STREAM INSPECTION FUNCTIONS
+function New-ClientStreamInspectionView($Value) {
+    $keys = @('schema','status','named_streams_observed','named_stream_count','named_logical_bytes',
+        'named_allocation_bytes','default_stream_bytes','observations_equal','original_closed',
+        'metadata_enumeration_complete','content_read','acl_inspected','ads_copied','atomic_snapshot')
+    if ($Value -isnot [Collections.IDictionary] -or $Value.Count -ne $keys.Count -or
+        (Get-SyncExtendUtf8ByteCount ($Value | ConvertTo-Json -Compress -Depth 3)) -gt 2048) {
+        throw 'Invalid stream inspection summary.'
+    }
+    $actualKeys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($key in $Value.Keys) {
+        if ($key -isnot [string] -or !$actualKeys.Add($key)) { throw 'Invalid stream inspection fields.' }
+    }
+    foreach ($key in $keys) { if (!$actualKeys.Contains($key)) { throw 'Invalid stream inspection fields.' } }
+    if ($Value.schema -isnot [string] -or $Value.status -isnot [string] -or
+        $Value.schema -cne 'sync-extend-windows-file-stream-inspection/v1') { throw 'Invalid stream inspection version.' }
+    foreach ($key in @('named_streams_observed','observations_equal','original_closed','metadata_enumeration_complete',
+        'content_read','acl_inspected','ads_copied','atomic_snapshot')) {
+        if ($Value[$key] -isnot [bool]) { throw 'Invalid stream inspection flag.' }
+    }
+    foreach ($key in @('named_stream_count','named_logical_bytes','named_allocation_bytes','default_stream_bytes')) {
+        $number = $Value[$key]
+        if (($number -isnot [int] -and $number -isnot [long] -and $number -isnot [uint32] -and $number -isnot [uint64]) -or
+            $number -lt 0 -or [decimal]$number -gt [decimal][long]::MaxValue) { throw 'Invalid stream inspection count.' }
+    }
+    if ($Value.named_stream_count -gt 1023 -or !$Value.observations_equal -or !$Value.original_closed -or
+        !$Value.metadata_enumeration_complete -or $Value.content_read -or $Value.acl_inspected -or
+        $Value.ads_copied -or $Value.atomic_snapshot) { throw 'Incomplete stream inspection.' }
+    $named = $Value.named_stream_count -gt 0
+    $expected = if ($named) { 'NAMED_STREAMS_OBSERVED' } else { 'NO_NAMED_STREAM_OBSERVED' }
+    if ($Value.status -cne $expected -or $Value.named_streams_observed -ne $named -or
+        (!$named -and ($Value.named_logical_bytes -ne 0 -or $Value.named_allocation_bytes -ne 0))) {
+        throw 'Contradictory stream inspection.'
+    }
+    return [pscustomobject]@{
+        Summary = if ($named) { '两次观察到命名流；这些数据未由本操作读取、复制或备份。' }
+            else { '两次有限观察未发现命名流；这不保证文件始终没有 ADS。' }
+        Rows = @(
+            ,@('观察结果', $(if ($named) { '存在命名流' } else { '本次未观察到命名流' }))
+            ,@('命名流数量', [string]$Value.named_stream_count)
+            ,@('命名流逻辑字节', [string]$Value.named_logical_bytes)
+            ,@('命名流分配字节', [string]$Value.named_allocation_bytes)
+            ,@('默认流逻辑字节', [string]$Value.default_stream_bytes)
+            ,@('原句柄', '已明确关闭；两次元数据观察相等')
+            ,@('限制', '不是原子快照；没有读取正文，没有采集 ACL，没有同步或恢复 ADS')
+        )
+    }
+}
+function Clear-ClientStreamInspection {
+    $script:streamInspectionValue = $null
+    $lists['File streams'].Items.Clear()
+    Add-ClientRow 'File streams' @('检查状态', '未完成／结果未知；旧检查结果已清除')
+}
+function Show-ClientStreamInspectionResult($Value) {
+    Clear-ClientStreamInspection
+    $view = New-ClientStreamInspectionView $Value
+    $lists['File streams'].Items.Clear()
+    foreach ($row in $view.Rows) { Add-ClientRow 'File streams' $row }
+    $script:streamInspectionValue = $Value
+    $summary.Text = $view.Summary
+    $tabs.SelectedTab = $lists['File streams'].Parent
+}
+function Complete-ClientStreamWorker($CurrentWorker) {
+    if ($CurrentWorker.Collected -or !$CurrentWorker.Handle.IsCompleted) { return }
+    # Collect this original invocation exactly once. Its runspace and actual
+    # helper objects remain owned if any original terminal is still unknown.
+    $CurrentWorker.Collected = $true
+    $result = $null
+    try {
+        $output = $CurrentWorker.Instance.EndInvoke($CurrentWorker.Handle)
+        $CurrentWorker.RawOutput = $output
+        if ($CurrentWorker.Instance.HadErrors -or $output.Count -ne 1) { throw 'Stream worker terminal unknown.' }
+        $result = $output[0]
+        if ($result -isnot [Collections.IDictionary] -or !$result.Contains('Value') -or
+            !$result.Contains('Failure') -or !$result.Contains('OriginalHelpers')) { throw 'Stream worker custody unknown.' }
+        $CurrentWorker.Result = $result
+        $script:streamInspectionTerminal = $result
+        if (@($result.OriginalHelpers | Where-Object { $null -ne $_ }).Count -ne 0 -or
+            ($result.Failure -and $result.Failure.Exception.Data.Contains('SyncExtendOriginalHelperState'))) {
+            throw 'Stream helper originals retained.'
+        }
+    } catch {
+        $CurrentWorker.TerminalError = $_
+        $script:streamInspectionTerminal = $CurrentWorker
+        Clear-ClientStreamInspection
+        $summary.Text = '原检查调用终态未确认；原资源保持保管，窗口与操作锁保留，不自动重试。'
+        return
+    }
+    # EndInvoke and the wrapper prove the common helper either completed or
+    # returned its original failure with no unclosed helper set. Dispose once.
+    try { $CurrentWorker.Instance.Dispose() }
+    catch {
+        $CurrentWorker.TerminalError = $_
+        Clear-ClientStreamInspection
+        $summary.Text = '原检查 worker 关闭未确认；操作锁保留。'
+        return
+    }
+    $script:restoreWorker = $null
+    $script:busy = $false
+    $form.UseWaitCursor = $false
+    try {
+        if ($result.Failure) { throw 'The stream inspection was not completed.' }
+        Show-ClientStreamInspectionResult $result.Value
+    } catch {
+        Clear-ClientStreamInspection
+        $summary.Text = '检查未完成／结果未知；未采用部分输出，未显示文件路径、流名称或原错误。'
+        $tabs.SelectedTab = $lists['File streams'].Parent
+    }
+    Set-ClientRestoreBusy $false
+}
+function Start-ClientStreamInspection([string]$Path, [int]$MaxStreams, [int]$MaxBufferBytes, [int]$Seconds) {
+    if ($script:busy -or $script:restoreWorker -or $script:pendingRestore -or
+        (Test-SyncExtendProtectedClientActive $script:protectedClient)) { throw 'A client owner is active.' }
+    if ($MaxStreams -lt 1 -or $MaxStreams -gt 1024 -or $MaxBufferBytes -lt 4096 -or
+        $MaxBufferBytes -gt 1048576 -or $MaxBufferBytes % 8 -ne 0 -or $Seconds -lt 1 -or $Seconds -gt 60 -or
+        !$Path -or $Path.Length -gt 32760 -or $Path -cnotmatch '\A[A-Za-z]:[\\/]' -or
+        $Path.Substring(2).Contains(':') -or $Path.IndexOfAny([char[]](0..31)) -ge 0) { throw 'Invalid explicit inspection scope.' }
+    Clear-ClientStreamInspection
+    $arguments = [string[]]@('windows-file-stream-inspect', "--path=$Path", '--max-streams',
+        $MaxStreams.ToString([Globalization.CultureInfo]::InvariantCulture), '--max-buffer-bytes',
+        $MaxBufferBytes.ToString([Globalization.CultureInfo]::InvariantCulture), '--seconds',
+        $Seconds.ToString([Globalization.CultureInfo]::InvariantCulture))
+    $worker = [Management.Automation.PowerShell]::Create()
+    try {
+        $null = $worker.AddScript({
+            param($Common, $Image, $Arguments, $TimeoutMs)
+            $ErrorActionPreference = 'Stop'
+            $value = $null; $failure = $null
+            try { . $Common; $value = Invoke-SyncExtendJson $Image $Arguments -TimeoutMs $TimeoutMs }
+            catch { $failure = $_ }
+            # Transfer actual retained helper objects and their original Tasks,
+            # Process/SafeHandle/ErrorRecords across the original runspace edge.
+            @{ Value = $value; Failure = $failure;
+                OriginalHelpers = @($script:syncExtendUnclosedHelpers | Where-Object { $null -ne $_ }) }
+        }.ToString()).AddArgument((Join-Path $PSScriptRoot 'windows-common.ps1')).AddArgument($binaryPath).
+            AddArgument($arguments).AddArgument([int]($Seconds * 1000 + 2000))
+        $script:busy = $true
+        Set-ClientRestoreBusy $true
+        $form.UseWaitCursor = $true
+        $handle = $worker.BeginInvoke()
+        $script:restoreWorker = @{ Instance = $worker; Handle = $handle; Kind = 'stream-inspection'; Collected = $false;
+            Result = $null; RawOutput = $null; TerminalError = $null }
+    } catch {
+        # No BeginInvoke result means its execution status cannot be assumed.
+        # Retain the actual instance and failure; do not retry or release locks.
+        $script:busy = $true
+        $script:restoreWorker = @{ Instance = $worker; Handle = $null; Kind = 'stream-inspection'; Collected = $true;
+            Result = $null; RawOutput = $null; TerminalError = $_ }
+        $summary.Text = '检查启动终态未确认；原 worker 与操作锁保留。'
+    }
+}
+function Show-ClientStreamInspectionDialog {
+    if ($script:busy -or $script:restoreWorker -or $script:pendingRestore -or
+        (Test-SyncExtendProtectedClientActive $script:protectedClient)) { return }
+    Clear-ClientStreamInspection
+    $picker = [Windows.Forms.OpenFileDialog]::new()
+    $picker.Multiselect = $false; $picker.CheckFileExists = $true
+    $picker.Title = '显式选择一个本地 NTFS 文件；不会读取流正文'
+    try { if ($picker.ShowDialog($form) -ne 'OK') { return }; $selected = $picker.FileName }
+    finally { $picker.Dispose() }
+    $dialog = [Windows.Forms.Form]::new()
+    $dialog.Text = '单文件命名流检查预算'; $dialog.Size = [Drawing.Size]::new(620, 300)
+    $dialog.StartPosition = 'CenterParent'; $dialog.FormBorderStyle = 'FixedDialog'
+    $dialog.MinimizeBox = $false; $dialog.MaximizeBox = $false
+    $panel = [Windows.Forms.TableLayoutPanel]::new(); $panel.Dock = 'Fill'; $panel.Padding = [Windows.Forms.Padding]::new(12)
+    $panel.ColumnCount = 2; $panel.RowCount = 5
+    $dialog.Controls.Add($panel)
+    $limits = @{}
+    $row = 0
+    foreach ($spec in @(@('Streams','最多流数（包含默认流）',1,1024,128),
+        @('Buffer','缓冲字节（8 的倍数）',4096,1048576,65536), @('Seconds','准入与采纳期限（秒）',1,60,10))) {
+        $label = [Windows.Forms.Label]::new(); $label.Text = $spec[1]; $label.AutoSize = $true
+        $number = [Windows.Forms.NumericUpDown]::new(); $number.Minimum = $spec[2]; $number.Maximum = $spec[3]; $number.Value = $spec[4]
+        $number.Increment = if ($spec[0] -ceq 'Buffer') { 8 } else { 1 }
+        $panel.Controls.Add($label,0,$row); $panel.Controls.Add($number,1,$row); $limits[$spec[0]] = $number; $row++
+    }
+    $notice = [Windows.Forms.Label]::new(); $notice.Text = '仅检查所选文件的两次元数据；不是原子快照，不备份 ADS/ACL。同步系统调用不能硬中断。'
+    $notice.Dock = 'Fill'; $panel.Controls.Add($notice,0,3); $panel.SetColumnSpan($notice,2)
+    $accept = [Windows.Forms.Button]::new(); $accept.Text = '按上述预算检查'; $accept.DialogResult = 'OK'
+    $panel.Controls.Add($accept,1,4); $dialog.AcceptButton = $accept
+    try {
+        if ($dialog.ShowDialog($form) -eq 'OK') {
+            Start-ClientStreamInspection $selected ([int]$limits.Streams.Value) ([int]$limits.Buffer.Value) ([int]$limits.Seconds.Value)
+        }
+    } catch { Clear-ClientStreamInspection; $summary.Text = '显式检查参数或启动被拒绝；结果未知。' }
+    finally { $dialog.Dispose() }
+}
+function Test-ClientStreamInspectionProbe {
+    # Real production validator/renderer/collector and actual hidden controls.
+    # Scripted wrapper responses below test UI custody only, not native HANDLEs.
+    $groups = [Collections.Generic.List[string]]::new()
+    $good = @{
+        schema='sync-extend-windows-file-stream-inspection/v1'; status='NO_NAMED_STREAM_OBSERVED';
+        named_streams_observed=$false; named_stream_count=[long]0; named_logical_bytes=[long]0;
+        named_allocation_bytes=[long]0; default_stream_bytes=[long]3; observations_equal=$true;
+        original_closed=$true; metadata_enumeration_complete=$true; content_read=$false;
+        acl_inspected=$false; ads_copied=$false; atomic_snapshot=$false
+    }
+    Show-ClientStreamInspectionResult $good
+    if ($lists['File streams'].Items.Count -ne 7 -or !$script:streamInspectionValue) { throw 'Zero inspection renderer failed.' }
+    $groups.Add('actual-zero-render')
+    $named = $good.Clone(); $named.status='NAMED_STREAMS_OBSERVED'; $named.named_streams_observed=$true
+    $named.named_stream_count=[long]2; $named.named_logical_bytes=[long]5; $named.named_allocation_bytes=[long]0
+    Show-ClientStreamInspectionResult $named
+    if ($lists['File streams'].Items[1].SubItems[1].Text -cne '2') { throw 'Named inspection renderer failed.' }
+    $groups.Add('actual-named-render-sparse-allocation')
+    foreach ($case in @('closed','equal','complete','content','acl','copied','atomic','count','zero-bytes',
+        'fraction','negative','huge','extra','missing','nested','string-flag','schema','case-key')) {
+        $bad=$good.Clone()
+        switch ($case) {
+            'closed' {$bad.original_closed=$false}; 'equal' {$bad.observations_equal=$false}
+            'complete' {$bad.metadata_enumeration_complete=$false}; 'content' {$bad.content_read=$true}
+            'acl' {$bad.acl_inspected=$true}; 'copied' {$bad.ads_copied=$true}; 'atomic' {$bad.atomic_snapshot=$true}
+            'count' {$bad.named_stream_count=[long]1}; 'zero-bytes' {$bad.named_logical_bytes=[long]1}
+            'fraction' {$bad.default_stream_bytes=[double]1.5}; 'negative' {$bad.default_stream_bytes=[long]-1}
+            'huge' {$bad.default_stream_bytes=[uint64]::MaxValue}; 'extra' {$bad.path='secret-do-not-render'}
+            'missing' {$bad.Remove('atomic_snapshot')}; 'nested' {$bad.status=@{name='secret-do-not-render'}}
+            'string-flag' {$bad.original_closed='true'}; 'schema' {$bad.schema='untrusted'}
+            'case-key' {$bad.Remove('schema');$bad['Schema']='sync-extend-windows-file-stream-inspection/v1'}
+        }
+        $rejected=$false
+        try { $null=New-ClientStreamInspectionView $bad } catch { $rejected=$true }
+        if (!$rejected) { throw 'Unsafe inspection summary adopted.' }
+    }
+    $groups.Add('actual-validator-18-adverse-relations')
+    Show-ClientStreamInspectionResult $named
+    try { Show-ClientStreamInspectionResult (@{path='secret-do-not-render'}) } catch { }
+    if ($script:streamInspectionValue -or $lists['File streams'].Items.Count -ne 1 -or
+        $lists['File streams'].Items[0].SubItems[1].Text.Contains('secret-do-not-render')) { throw 'Stale inspection retained.' }
+    $groups.Add('actual-stale-card-clearing')
+    $pendingBefore=$script:pendingRestore
+    $script:pendingRestore=@{transaction_id='pending'}
+    $rejected=$false
+    try { Start-ClientStreamInspection 'E:\fixture.bin' 8 4096 5 } catch { $rejected=$true }
+    $script:pendingRestore=$pendingBefore
+    if (!$rejected -or $script:restoreWorker) { throw 'Pending owner fence failed.' }
+    $groups.Add('actual-pending-owner-admission-fence')
+    foreach ($mode in @('closed-failure','unknown-helper','malformed-output')) {
+        $original=[Management.Automation.PowerShell]::Create()
+        $null=$original.AddScript({param($Mode)
+            if ($Mode -ceq 'malformed-output') {
+                @{ original='first-returned-owner' }; @{ original='second-returned-owner' }; return
+            }
+            $failure=[Management.Automation.ErrorRecord]::new([IO.IOException]::new('secret-do-not-render'),
+                'fixture',[Management.Automation.ErrorCategory]::InvalidResult,$null)
+            @{ Value=$null; Failure=$failure; OriginalHelpers=$(if ($Mode -ceq 'unknown-helper') { @(@{original='retained'}) } else { @() }) }
+        }.ToString()).AddArgument($mode)
+        $handle=$original.BeginInvoke()
+        if (!$handle.AsyncWaitHandle.WaitOne(5000)) { throw 'Original UI probe invocation unknown; do not replay.' }
+        $worker=@{Instance=$original;Handle=$handle;Kind='stream-inspection';Collected=$false;Result=$null;RawOutput=$null;TerminalError=$null}
+        $script:restoreWorker=$worker; $script:busy=$true
+        Complete-ClientStreamWorker $worker
+        if ($mode -ceq 'closed-failure') {
+            if ($script:busy -or $script:restoreWorker -or $script:streamInspectionValue) { throw 'Closed refusal UI state failed.' }
+        } else {
+            if (!$script:busy -or ![object]::ReferenceEquals($script:restoreWorker,$worker) -or
+                !$worker.Collected -or !$worker.TerminalError -or !(Test-ClientProtectedBlocked)) { throw 'Unknown original custody was released.' }
+            if ($mode -ceq 'malformed-output' -and @($worker.RawOutput).Count -ne 2) { throw 'Original malformed output custody lost.' }
+            # Second collection is observationally inert; it must not EndInvoke again.
+            $terminal=$worker.TerminalError
+            Complete-ClientStreamWorker $worker
+            if (![object]::ReferenceEquals($terminal,$worker.TerminalError)) { throw 'Original invocation collected twice.' }
+            # This fixture owns no native/process helper, only an opaque test
+            # marker. End the real fixture runspace explicitly after assertions.
+            $original.Dispose(); $script:restoreWorker=$null; $script:busy=$false
+        }
+        if ($summary.Text.Contains('secret-do-not-render')) { throw 'Raw inspection error disclosed.' }
+        $groups.Add("actual-collector-$mode")
+    }
+    Clear-ClientStreamInspection
+    $script:streamInspectionTerminal=$null
+    return [ordered]@{ schema='sync-extend-windows-stream-ui-probe/v1'; groups=@($groups); group_count=$groups.Count;
+        passed=$true; real_native_process_evidence=$false; actual_controls=$true }
+}
+# END WINDOWS STREAM INSPECTION FUNCTIONS
 function Start-ClientRestoreWorker([string]$Kind, $Inputs) {
     if ($script:busy -or $script:restoreWorker) { throw 'A client operation is already running.' }
     $worker = [Management.Automation.PowerShell]::Create()
@@ -389,6 +667,10 @@ $restoreWorkerTimer.Add_Tick({
     $currentWorker = $script:restoreWorker
     if (!$currentWorker) {
         if ($script:restorePreviewAtMs -gt 0 -and !$script:busy) { Set-ClientRestoreBusy $false }
+        return
+    }
+    if ($currentWorker.Kind -ceq 'stream-inspection') {
+        Complete-ClientStreamWorker $currentWorker
         return
     }
     if (!$currentWorker.Handle.IsCompleted) { return }
@@ -618,6 +900,7 @@ function Add-ClientRow {
 }
 
 function Clear-Client {
+    Clear-ClientStreamInspection
     $script:current = $null
     # Refresh re-reads the managed status. A pending receipt from the
     # previous observation must not keep stale Continue controls alive if
@@ -649,7 +932,9 @@ function Show-ClientUnavailable {
                 Add-ClientRow 'Status' @('本机服务', '已停止')
                 Add-ClientRow 'Status' @('已选版本', $status.version)
                 Add-ClientRow 'Status' @('WebDAV 运行状态', '已停止；配置保留')
-                $startButton.Enabled = $true
+                $startButton.Enabled = !$script:accountReviewRequired -and !$script:managementReviewRequired
+                if ($script:managementReviewRequired) { $summary.Text = '管理令牌操作尚未确认。请显式核查管理令牌配置；刷新不会解锁启动。' }
+                if ($script:accountReviewRequired) { $summary.Text = '账号操作尚未确认。请打开“账号与密码”，读取当前停止配置并显式核查；刷新状态不会解锁启动。' }
             } elseif (!$status.process_active) {
                 Add-ClientRow 'Status' @('已记录状态', $status.state)
                 Add-ClientRow 'Status' @('后续操作', '检查配置和日志；异常或卸载状态不会自动启动')
@@ -722,7 +1007,7 @@ function Update-Client {
 $null = Add-ClientButton '刷新状态' { Update-Client }
 if ($Managed) {
     $startButton = Add-ClientButton '启动已停止服务' {
-        if ($script:busy -or $script:current) { return }
+        if ($script:busy -or $script:current -or $script:accountReviewRequired -or $script:managementReviewRequired) { return }
         $script:busy = $true
         $startButton.Enabled = $false
         $form.UseWaitCursor = $true
@@ -761,6 +1046,151 @@ $stopButton = Add-ClientButton '停止本机服务' {
 }
 # Requests use an existing bounded private file at both launcher boundaries.
 # Always await the original invocation before removing its request file.
+function Set-ConfigurationRelocationAuthority($Context) {
+    $e = $script:configurationRelocationEditor
+    $e.Context = $Context; $e.Save.Enabled = [bool]($Context -and !$e.Worker)
+}
+function Start-ConfigurationRelocationWorker([string]$Kind) {
+    $e = $script:configurationRelocationEditor
+    if ($e.Worker) { return }
+    $worker = [Management.Automation.PowerShell]::Create(); $requestPath = $null
+    try {
+        $parameters = @{ Action = "configuration-relocation-$Kind"; InstallRoot = $InstallRoot; Deployment = $deploymentPath }
+        if ($Kind -ceq 'context') {
+            if (!$e.Destination.Text) { throw 'Choose an explicit new configuration location.' }
+            $parameters.RelocationDestination = $e.Destination.Text
+        } elseif ($Kind -ceq 'apply') {
+            if (!$e.Context) { throw 'Reload the current stopped context.' }
+            $bytes = Get-SyncExtendUtf8Bytes ($e.Context.request | ConvertTo-Json -Depth 32 -Compress)
+            if ($bytes.Length -lt 1 -or $bytes.Length -gt 32768) { throw 'The relocation request exceeds its bound.' }
+            $requestPath = Join-Path (Resolve-SyncExtendPath $InstallRoot -Directory) ('.configuration-request-' + [Guid]::NewGuid().ToString('N') + '.json')
+            Write-SyncExtendBytes $requestPath $bytes
+            $parameters.RelocationRequest = $requestPath; $parameters.OwnerGeneration = $e.Context.request.binding.owner_generation
+        }
+        Set-ConfigurationRelocationAuthority $null
+        $null = $worker.AddCommand((Join-Path $PSScriptRoot 'manage-user.ps1'))
+        foreach ($key in $parameters.Keys) { $null = $worker.AddParameter($key, $parameters[$key]) }
+        $e.Worker = @{ Instance = $worker; Handle = $worker.BeginInvoke(); Kind = $Kind; RequestPath = $requestPath; Epoch = $e.Epoch }
+        $e.Form.UseWaitCursor = $true
+        foreach ($control in @($e.Load, $e.Inspect, $e.Recover, $e.Destination)) { $control.Enabled = $false }
+        $e.Note.Text = '正在核实原安装与配置。请等待原始操作终态；不会自动启动服务、删除原件或修改旧目录权限。'
+    } catch {
+        $worker.Dispose()
+        if ($requestPath -and [IO.File]::Exists($requestPath)) { Remove-Item -LiteralPath $requestPath -Force }
+        Set-ConfigurationRelocationAuthority $null
+        $e.Note.Text = '请求未完成。请检查当前状态并重新读取；不要直接重试保存或启动。'
+    }
+}
+function Complete-ConfigurationRelocationWorker {
+    $e = $script:configurationRelocationEditor; $w = $e.Worker
+    if (!$w -or !$w.Handle.IsCompleted) { return }
+    $result = $null; $failed = $false
+    try {
+        $output = $w.Instance.EndInvoke($w.Handle)
+        if ($w.Instance.HadErrors -or $output.Count -ne 1) { throw 'Original configuration helper did not return one result.' }
+        $result = $output[0]
+    } catch { $failed = $true }
+    finally {
+        $w.Instance.Dispose(); $e.Worker = $null
+        if ($w.RequestPath -and [IO.File]::Exists($w.RequestPath)) { Remove-Item -LiteralPath $w.RequestPath -Force }
+        $e.Form.UseWaitCursor = $false
+        foreach ($control in @($e.Load, $e.Inspect, $e.Recover, $e.Destination)) { $control.Enabled = $true }
+    }
+    Set-ConfigurationRelocationAuthority $null
+    if ($w.Kind -cin @('apply', 'recover')) {
+        Clear-Client
+        $e.Proposed.Text = '当前选择需要重新核对；旧连接与导出列表已清除。'
+    } elseif ($w.Epoch -ne $e.Epoch) {
+        $e.Note.Text = '读取期间已失焦或更改位置；请重新读取当前配置。'; return
+    }
+    if ($failed -or !$result.original_resources_closed) {
+        $e.Note.Text = '操作未确认，选择可能已改变。请先检查迁移状态；服务未自动启动。'; return
+    }
+    if ($w.Kind -ceq 'context') {
+        if (!$result.owner_stopped -or !$result.request -or !$result.source_public_copies_retained -or
+            !$result.original_data_location_retained -or $result.stage86b_data_relocation_complete) {
+            $e.Note.Text = '当前停止证明或迁移范围不可用。'; return
+        }
+        $e.Proposed.Text = "原配置：$($result.request.source_deployment)`r`n拟用目录：$($result.request.destination)`r`n数据保留：$($result.original_data_directory)"
+        $e.Note.Text = '已绑定当前停止实例。保存只迁移配置和同一凭据；旧公开副本与原数据保留。不会更换密码或自动启动。'
+        Set-ConfigurationRelocationAuthority $result
+    } elseif ($w.Kind -ceq 'apply' -and $result.update_confirmed -and !$result.may_have_committed) {
+        try {
+            $next = Resolve-SyncExtendPath $result.deployment -File
+            $management = Resolve-SyncExtendPath $result.management -File
+            if ((Get-FileHash -LiteralPath $next -Algorithm SHA256).Hash -ine $result.deployment_sha256 -or
+                (Get-FileHash -LiteralPath $management -Algorithm SHA256).Hash -ine $result.management_sha256) { throw 'Relocated current binding differs.' }
+            $script:deploymentPath = $next; $script:managementPath = $management
+            $script:clientConfigurationBinding = @{ deployment = $next; management = $management;
+                deployment_sha256 = $result.deployment_sha256; management_sha256 = $result.management_sha256 }
+            $e.Current.Text = "当前已选配置：$next"
+            $e.Proposed.Text = '选择已保存。原公开配置、凭据副本和数据仍在原位置。'
+            $e.Note.Text = '配置位置已切换，服务仍停止。关闭此窗口后手动启动，再刷新和测试。此操作未使原数据私有化。'
+            $summary.Text = '配置位置已切换；旧公开副本与数据保留。请手动启动，再刷新测试。'
+            $startButton.Enabled = $true
+        } catch { $e.Note.Text = '保存后的客户端绑定未确认。请检查迁移状态并重新打开已选配置，不要直接启动。' }
+    } elseif ($w.Kind -cin @('status', 'recover')) {
+        $e.Note.Text = if ($result.configuration_relocation_resolved) {
+            "已核实完成标记。请重新打开 $($result.deployment)，再手动启动；公开副本与数据仍保留。"
+        } elseif ($result.source_closed_proof_verified) {
+            '原资源关闭证明已核实。可显式完成恢复；服务保持停止。'
+        } else { '迁移仍阻塞。缺少原资源关闭证明时，恢复不会补造成功；请保留原件并检查。' }
+    } else { $e.Note.Text = '保存未确认。请先检查迁移状态，不要直接重试或启动。' }
+}
+function New-ConfigurationRelocationEditor {
+    $dialog = [Windows.Forms.Form]::new(); $dialog.Text = '迁移配置与凭据位置'
+    $dialog.Size = [Drawing.Size]::new(880, 610); $dialog.MinimumSize = [Drawing.Size]::new(760, 570)
+    $dialog.StartPosition = 'CenterParent'; $dialog.Font = $form.Font
+    $panel = [Windows.Forms.TableLayoutPanel]::new(); $panel.Dock = 'Fill'; $panel.Padding = [Windows.Forms.Padding]::new(18)
+    $panel.ColumnCount = 1; $panel.RowCount = 7; $dialog.Controls.Add($panel)
+    foreach ($height in @(80, 50, 50, 45)) { [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', $height)) }
+    [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent', 100))
+    [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 50))
+    [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', 90))
+    $warning = [Windows.Forms.Label]::new(); $warning.Dock = 'Fill'
+    $warning.Text = '只把配置与同一凭据复制到新建的私有位置。原公开副本、原数据和工作树保留，旧副本的可访问性不变；不会轮换密码或使整个资料目录私有化。请先正常停止当前安装。'
+    $panel.Controls.Add($warning, 0, 0)
+    $current = [Windows.Forms.Label]::new(); $current.Dock = 'Fill'; $current.Text = "当前配置：$deploymentPath"; $panel.Controls.Add($current, 0, 1)
+    $destination = [Windows.Forms.TextBox]::new(); $destination.Dock = 'Top'; $destination.MaxLength = 4096
+    $destination.PlaceholderText = '明确输入全新的配置目录（不采用已存在目录）'; $panel.Controls.Add($destination, 0, 2)
+    $toolbar = [Windows.Forms.FlowLayoutPanel]::new(); $toolbar.Dock = 'Fill'
+    $load = [Windows.Forms.Button]::new(); $load.Text = '读取拟迁移配置'; $load.AutoSize = $true
+    $inspect = [Windows.Forms.Button]::new(); $inspect.Text = '检查迁移状态'; $inspect.AutoSize = $true
+    $recover = [Windows.Forms.Button]::new(); $recover.Text = '显式完成恢复'; $recover.AutoSize = $true
+    foreach ($button in @($load, $inspect, $recover)) { $toolbar.Controls.Add($button) }; $panel.Controls.Add($toolbar, 0, 3)
+    $proposed = [Windows.Forms.Label]::new(); $proposed.Dock = 'Fill'; $proposed.Text = '尚未读取当前停止实例。'; $panel.Controls.Add($proposed, 0, 4)
+    $buttons = [Windows.Forms.FlowLayoutPanel]::new(); $buttons.Dock = 'Fill'
+    $save = [Windows.Forms.Button]::new(); $save.Text = '保存新位置，保持停止'; $save.AutoSize = $true; $save.Enabled = $false
+    $close = [Windows.Forms.Button]::new(); $close.Text = '关闭'; $close.AutoSize = $true
+    $buttons.Controls.Add($save); $buttons.Controls.Add($close); $panel.Controls.Add($buttons, 0, 5)
+    $note = [Windows.Forms.Label]::new(); $note.Dock = 'Fill'; $note.Text = '位置改变、失焦或失败后须重新读取。不会删除原件或自动启动。'; $panel.Controls.Add($note, 0, 6)
+    $script:configurationRelocationEditor = @{ Form = $dialog; Current = $current; Destination = $destination; Load = $load; Inspect = $inspect;
+        Recover = $recover; Proposed = $proposed; Save = $save; Note = $note; Context = $null; Worker = $null; Epoch = 0 }
+    $load.Add_Click({ Start-ConfigurationRelocationWorker 'context' }); $save.Add_Click({ Start-ConfigurationRelocationWorker 'apply' })
+    $inspect.Add_Click({ Start-ConfigurationRelocationWorker 'status' }); $recover.Add_Click({ Start-ConfigurationRelocationWorker 'recover' })
+    $destination.Add_TextChanged({ $script:configurationRelocationEditor.Epoch++; Set-ConfigurationRelocationAuthority $null })
+    $dialog.Add_Deactivate({ $script:configurationRelocationEditor.Epoch++; Set-ConfigurationRelocationAuthority $null })
+    $close.Add_Click({ $script:configurationRelocationEditor.Form.Close() })
+    $dialog.Add_FormClosing({ param($sender, $event)
+        if ($script:configurationRelocationEditor.Worker) { $event.Cancel = $true; $script:configurationRelocationEditor.Note.Text = '原始操作仍在运行；请等待终态后再关闭。' }
+    })
+    return $script:configurationRelocationEditor
+}
+if ($Managed) {
+    $relocateConfigurationButton = Add-ClientButton '迁移配置位置…' {
+        if ($script:busy -or $script:restoreWorker) { return }
+        $script:busy = $true; $e = New-ConfigurationRelocationEditor
+        $timer = [Windows.Forms.Timer]::new(); $timer.Interval = 200
+        $timer.Add_Tick({ Complete-ConfigurationRelocationWorker }); $timer.Start()
+        try { [void]$e.Form.ShowDialog($form) }
+        finally {
+            $timer.Stop(); $timer.Dispose(); $e.Form.Dispose()
+            $script:configurationRelocationEditor = $null; $script:busy = $false
+        }
+    }
+}
+
+
 function Set-ClientExportAuthority($Context) {
     $e = $script:exportEditor
     $e.Context = $Context
@@ -841,7 +1271,7 @@ function Complete-ClientExportWorker {
         if ($result.update_confirmed -and $result.configuration_changed -and !$result.may_have_committed) {
             $e.Note.Text = '配置已保存，服务仍停止。关闭此窗口后手动启动，再刷新并测试；旧导出列表已清除。'
             $summary.Text = '导出配置已保存；请手动启动服务，再刷新并测试。'
-            $startButton.Enabled = $true
+            $startButton.Enabled = !$script:accountReviewRequired -and !$script:managementReviewRequired
         } else { $e.Note.Text = '保存未确认，配置可能已改变。请先重新读取当前配置，不要直接重试或启动。' }
         return
     }
@@ -939,6 +1369,283 @@ if ($Managed) {
             $e.Form.Dispose(); $script:exportEditor = $null; $script:busy = $false
         }
     }
+}
+
+# Account management uses its own request schema; existing grant-edit semantics
+# are unchanged. The native child alone owns operation.lock, as with exports.
+function Start-ClientAccountWorker([bool]$Apply, [bool]$Review = $false) {
+    $a = $script:accountEditor
+    if ($a.Worker) { return }
+    $parameters = @{ Action = 'webdav-account-context'; InstallRoot = $InstallRoot; Deployment = $deploymentPath }
+    $requestPath = $null; $worker = [Management.Automation.PowerShell]::Create()
+    $beginAttempted = $false
+    # Root the actual invocation before BeginInvoke; an exception is not proof
+    # that no helper started. Keep this owner even if the modal window fails.
+    $w = @{ Instance=$worker; Handle=$null; Apply=$Apply; Review=$Review; RequestPath=$null; Epoch=$a.Epoch;
+        Collected=$false; Result=$null; RawOutput=$null; TerminalError=$null; OriginalErrors=$null }
+    $script:accountWorkerTerminal = $w
+    try {
+        if ($Apply) {
+            if (!$a.Context) { throw 'Reload the stopped account context.' }
+            if ($script:accountReviewRequired -or $script:managementReviewRequired) { throw 'Explicitly review the uncertain configuration operation before another save.' }
+            $request = ConvertFrom-Json ($a.Context.request | ConvertTo-Json -Depth 24 -Compress) -AsHashtable
+            $request.action = if ($a.Mode.SelectedIndex -eq 1) { 'add-one-readonly' } else { 'rotate-one' }
+            $request.username = if ($a.Mode.SelectedIndex -eq 1) { $a.NewName.Text } else { [string]$a.Account.SelectedItem }
+            if (!$request.username -or $request.username.Length -gt 64 -or $request.username -cnotmatch '\A[A-Za-z0-9_-]+\z') { throw 'Select one valid account name.' }
+            $bytes = Get-SyncExtendUtf8Bytes ($request | ConvertTo-Json -Depth 24 -Compress)
+            if ($bytes.Length -gt 32768) { throw 'Account request exceeds its bound.' }
+            $requestPath = Join-Path (Resolve-SyncExtendPath $InstallRoot -Directory) ('.account-request-' + [Guid]::NewGuid().ToString('N') + '.json')
+            Write-SyncExtendBytes $requestPath $bytes
+            $parameters.Action = 'webdav-account-apply'; $parameters.ExportRequest = $requestPath
+            $parameters.OwnerGeneration = $request.binding.owner_generation
+        }
+        $a.Context = $null; $a.Save.Enabled = $false
+        $null = $worker.AddScript({
+            param($AccountManager, $AccountParameters)
+            $ErrorActionPreference = 'Stop'
+            $accountWorkerValues = @(); $accountWorkerFailure = $null
+            try {
+                # Dot-source in this original runspace so the common helper's
+                # script-scoped original Process/Tasks list crosses this edge.
+                $accountWorkerValues = @(. $AccountManager @AccountParameters)
+            } catch { $accountWorkerFailure = $_ }
+            @{ Value=$accountWorkerValues; Failure=$accountWorkerFailure;
+                OriginalHelpers=@($script:syncExtendUnclosedHelpers | Where-Object { $null -ne $_ }) }
+        }.ToString()).AddArgument((Join-Path $PSScriptRoot 'manage-user.ps1')).AddArgument($parameters)
+        if ($Apply) { $script:accountReviewRequired = $true; $startButton.Enabled = $false }
+        $w.RequestPath = $requestPath; $a.Worker = $w
+        $beginAttempted = $true
+        $w.Handle = $worker.BeginInvoke()
+        $a.Review.Enabled = $false
+        foreach ($control in @($a.Load, $a.Mode, $a.Account, $a.NewName)) { $control.Enabled = $false }
+        $a.Form.UseWaitCursor = $true
+        $a.Note.Text = if ($Apply) { '正在保存账号配置；服务保持停止。等待原始操作结束，不要重试或启动。' } else { '正在核验原停止实例、当前私有配置及完整账号集合…' }
+    } catch {
+        $w.TerminalError = $_; $w.RequestPath = $requestPath
+        $a.Context = $null; $a.Save.Enabled = $false
+        if ($Apply) { $script:accountReviewRequired = $true; $startButton.Enabled = $false }
+        if ($beginAttempted) {
+            # Keep the actual PowerShell instance/request/error without a second
+            # BeginInvoke, EndInvoke or Dispose after an unknown launch boundary.
+            $w.Collected = $true; $a.Worker = $w; $script:busy = $true
+            $a.Review.Enabled = $false
+            foreach ($control in @($a.Load, $a.Mode, $a.Account, $a.NewName)) { $control.Enabled = $false }
+            $a.Note.Text = '原账号调用启动或终态未确认；原 worker、请求和操作锁保持，不自动重试。'
+        } else {
+            # No BeginInvoke was entered; only our unstarted owner can close.
+            $worker.Dispose()
+            if ($requestPath -and [IO.File]::Exists($requestPath)) { Remove-Item -LiteralPath $requestPath -Force }
+            $a.Worker = $null
+            $a.Note.Text = '请求未完成；请重新读取配置。未自动启动或恢复旧密码。'
+        }
+    }
+}
+function Complete-ClientAccountWorker {
+    $a = $script:accountEditor; $w = $a.Worker
+    if (!$w -or $w.Collected -or !$w.Handle -or !$w.Handle.IsCompleted) { return }
+    $w.Collected = $true
+    $result = $null; $failed = $false
+    try {
+        $output = $w.Instance.EndInvoke($w.Handle)
+        $w.RawOutput = $output; $w.OriginalErrors = $w.Instance.Streams.Error
+        if ($output.Count -ne 1) { throw 'Original account helper result unavailable.' }
+        $wrapper = $output[0]; $w.Result = $wrapper
+        if ($wrapper -isnot [Collections.IDictionary] -or !$wrapper.Contains('Value') -or
+            !$wrapper.Contains('Failure') -or !$wrapper.Contains('OriginalHelpers')) { throw 'Original account helper custody unknown.' }
+        # A caught terminating error can leave PowerShell.HadErrors set. Only
+        # the wrapper's actual ErrorRecord can account for that sticky flag;
+        # every returned stream error must be that same original, never a copy
+        # or an unrecognized additional failure. Preserve both owners above.
+        if ($null -ne $wrapper.Failure -and $wrapper.Failure -isnot [Management.Automation.ErrorRecord]) {
+            throw 'Original account helper custody unknown.'
+        }
+        if ($w.Instance.HadErrors -or $w.OriginalErrors.Count -ne 0) {
+            if ($wrapper.Failure -isnot [Management.Automation.ErrorRecord]) { throw 'Original account helper result unavailable.' }
+            foreach ($originalError in $w.OriginalErrors) {
+                if (![object]::ReferenceEquals($originalError,$wrapper.Failure)) { throw 'Original account helper result unavailable.' }
+            }
+        }
+        if (@($wrapper.OriginalHelpers | Where-Object { $null -ne $_ }).Count -ne 0 -or
+            ($wrapper.Failure -and $wrapper.Failure.Exception.Data.Contains('SyncExtendOriginalHelperState'))) {
+            throw 'Original account helper resources retained.'
+        }
+        $failed = [bool]$wrapper.Failure
+        if (!$failed) {
+            if (@($wrapper.Value).Count -ne 1) { throw 'Original account value count unknown.' }
+            $result = @($wrapper.Value)[0]
+        }
+    } catch {
+        $w.TerminalError = $_; $w.OriginalErrors = $w.Instance.Streams.Error
+        $a.Context = $null; $a.Save.Enabled = $false; $a.Review.Enabled = $false
+        $script:busy = $true
+        $a.Note.Text = '原账号调用终态未确认；实际返回、错误、helper 和请求保持保管，窗口与操作锁保留。'
+        return
+    }
+    # The wrapper transferred original failure plus an empty helper set. Only
+    # this proven terminal may dispose once and remove this caller's request.
+    try {
+        $w.Instance.Dispose()
+        if ($w.RequestPath -and [IO.File]::Exists($w.RequestPath)) { Remove-Item -LiteralPath $w.RequestPath -Force }
+    } catch {
+        $w.TerminalError = $_; $script:busy = $true
+        $a.Context = $null; $a.Save.Enabled = $false; $a.Review.Enabled = $false
+        $a.Note.Text = '原账号 worker 或请求收尾未确认；实际 owner 与操作锁保留。'
+        return
+    }
+    $a.Worker = $null; $a.Form.UseWaitCursor = $false
+    foreach ($control in @($a.Load, $a.Mode, $a.Account, $a.NewName)) { $control.Enabled = $true }
+    $a.Context = $null; $a.Save.Enabled = $false
+    if ($w.Apply) {
+        # A failed response may follow the one active-pointer commit. All prior
+        # connection/account cards and cached selection authority are discarded.
+        $lists['WebDAV'].Items.Clear(); $script:current = $null
+        $connectionButton.Enabled = $false; $testButton.Enabled = $false; $startButton.Enabled = $false
+        $a.Account.Items.Clear(); $a.NewName.Clear()
+        if (!$failed -and $result.original_resources_closed -and $result.update_confirmed -and
+            $result.configuration_changed -and !$result.may_have_committed -and !$result.requires_configuration_review) {
+            $script:accountReviewRequired = $false
+            $a.Note.Text = '账号配置已保存，服务仍停止。请关闭窗口后显式启动、刷新，再通过“连接信息 → 读取本机密码”获取该账号新密码；离开密码窗口即清除。旧密码将在新实例加载后失效，尚未执行认证测试。'
+            $summary.Text = '账号配置已保存；请手动启动、刷新并读取本机新密码。'
+            $startButton.Enabled = !$script:managementReviewRequired
+        } else {
+            $script:accountReviewRequired = $true
+            $a.Note.Text = '保存未确认；配置可能已提交或留下私有凭据。原密码未自动恢复。请先核查配置，不要直接重试或启动。'
+            $summary.Text = '账号操作需要核查；服务未自动启动。'
+        }
+        return
+    }
+    if ($w.Epoch -ne $a.Epoch) { $a.Note.Text = '读取期间窗口已失焦；请重新读取停止证明。'; return }
+    if ($failed -or !$result.original_resources_closed -or !$result.owner_stopped -or !$result.request -or !$result.requires_explicit_restart) {
+        $a.Note.Text = '无法取得当前正常停止实例。请先正常停止服务，再重新读取。'; return
+    }
+    $a.Account.Items.Clear()
+    foreach ($username in $result.accounts) { [void]$a.Account.Items.Add([string]$username) }
+    if ($a.Account.Items.Count) { $a.Account.SelectedIndex = 0 }
+    $a.Context = $result
+    if ($w.Review) {
+        # Explicit user review was followed by this NEW native stopped-context
+        # call. A cached status response cannot clear the uncertainty latch.
+        $script:accountReviewRequired = $false; $startButton.Enabled = !$script:managementReviewRequired
+    }
+    $a.Review.Enabled = $script:accountReviewRequired
+    $a.Save.Enabled = !$script:accountReviewRequired
+    $a.Note.Text = '已核验单导出停止实例。选择一个既有账号轮换，或输入新账号；新增账号仅有本导出只读权限。保存后仍须显式启动。'
+}
+function New-ClientAccountEditor {
+    $dialog = [Windows.Forms.Form]::new(); $dialog.Text = 'WebDAV 账号与密码'
+    $dialog.Size = [Drawing.Size]::new(760, 440); $dialog.MinimumSize = $dialog.Size
+    $dialog.StartPosition = 'CenterParent'; $dialog.Font = $form.Font
+    $panel = [Windows.Forms.TableLayoutPanel]::new(); $panel.Dock = 'Fill'; $panel.Padding = [Windows.Forms.Padding]::new(18)
+    $panel.ColumnCount = 1; $panel.RowCount = 7
+    foreach ($height in @(40, 40, 36, 40, 36, 44)) { [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Absolute', $height)) }
+    [void]$panel.RowStyles.Add([Windows.Forms.RowStyle]::new('Percent', 100)); $dialog.Controls.Add($panel)
+    $load = [Windows.Forms.Button]::new(); $load.Text = '重新读取已停止实例'; $load.AutoSize = $true; $panel.Controls.Add($load, 0, 0)
+    $mode = [Windows.Forms.ComboBox]::new(); $mode.DropDownStyle = 'DropDownList'; $mode.Dock = 'Top'
+    [void]$mode.Items.Add('轮换一个已有账号的密码'); [void]$mode.Items.Add('新增一个只读账号'); $mode.SelectedIndex = 0; $panel.Controls.Add($mode, 0, 1)
+    $existingLabel = [Windows.Forms.Label]::new(); $existingLabel.Text = '轮换账号（仅轮换时使用）'; $existingLabel.Dock = 'Fill'; $panel.Controls.Add($existingLabel, 0, 2)
+    $account = [Windows.Forms.ComboBox]::new(); $account.DropDownStyle = 'DropDownList'; $account.Dock = 'Top'; $panel.Controls.Add($account, 0, 3)
+    $newName = [Windows.Forms.TextBox]::new(); $newName.MaxLength = 64; $newName.Dock = 'Top'; $newName.PlaceholderText = '新增账号名称（仅新增时使用；字母、数字、下划线、短横线）'; $panel.Controls.Add($newName, 0, 4)
+    $buttons = [Windows.Forms.FlowLayoutPanel]::new(); $buttons.Dock = 'Fill'
+    $save = [Windows.Forms.Button]::new(); $save.Text = '保存，保持服务停止'; $save.AutoSize = $true; $save.Enabled = $false
+    $review = [Windows.Forms.Button]::new(); $review.Text = '核查当前配置并解锁启动'; $review.AutoSize = $true; $review.Enabled = $false
+    $close = [Windows.Forms.Button]::new(); $close.Text = '关闭'; $buttons.Controls.Add($save); $buttons.Controls.Add($close); $panel.Controls.Add($buttons, 0, 5)
+    $buttons.Controls.Add($review)
+    $note = [Windows.Forms.Label]::new(); $note.Dock = 'Fill'; $note.Text = '请先正常停止本机服务。密码不会出现在本操作结果中；保存不会自动启动或恢复旧密码。'; $panel.Controls.Add($note, 0, 6)
+    $script:accountEditor = @{ Form=$dialog;Load=$load;Mode=$mode;Account=$account;NewName=$newName;Save=$save;Review=$review;Note=$note;Context=$null;Worker=$null;Epoch=0 }
+    $load.Add_Click({ Start-ClientAccountWorker $false }); $save.Add_Click({ Start-ClientAccountWorker $true })
+    $close.Add_Click({ $script:accountEditor.Form.Close() })
+    $review.Add_Click({
+        $a=$script:accountEditor
+        if (!$script:accountReviewRequired -or !$a.Context -or $a.Worker) { return }
+        $answer=[Windows.Forms.MessageBox]::Show($a.Form,'确认已核查账号操作的配置与保留凭据？确认后将重新验证当前停止配置；不会启动服务、恢复旧密码或删除保留文件。','核查账号配置','YesNo','Warning')
+        if($answer-eq 'Yes'){Start-ClientAccountWorker $false $true}
+    })
+    $dialog.Add_Deactivate({ $script:accountEditor.Epoch++; $script:accountEditor.Context=$null; $script:accountEditor.Save.Enabled=$false; $script:accountEditor.Review.Enabled=$false; $script:accountEditor.Note.Text='窗口已失焦；等待原操作结束后重新读取。' })
+    $dialog.Add_FormClosing({ param($sender,$event) if($script:accountEditor.Worker){$event.Cancel=$true;$script:accountEditor.Note.Text='等待原始账号操作结束后才可关闭。'} })
+    return $script:accountEditor
+}
+if ($Managed) {
+    $accountEditButton = Add-ClientButton '账号与密码…' {
+        if ($script:busy -or $script:restoreWorker) { return }
+        $script:busy = $true; $a = New-ClientAccountEditor
+        $timer = [Windows.Forms.Timer]::new(); $timer.Interval = 200
+        $timer.Add_Tick({ Complete-ClientAccountWorker }); $timer.Start()
+        try { [void]$a.Form.ShowDialog($form) }
+        finally {
+            $timer.Stop(); $timer.Dispose()
+            if ($a.Worker) {
+                # Unexpected modal failure does not release an UNKNOWN original.
+                $script:accountWorkerTerminal = $a; $script:busy = $true
+            } else { $a.Form.Dispose(); $script:accountEditor=$null; $script:busy=$false }
+        }
+    }
+}
+
+# This explicit readonly operation is the ONLY bridge that changes this app's
+# management binding after rotation. Dashboard/status refresh cannot do so.
+function Confirm-ClientManagementRotation {
+    $proof = & (Join-Path $PSScriptRoot 'manage-user.ps1') management-token-resume-context -InstallRoot $InstallRoot -Deployment $deploymentPath
+    if (!$proof.original_resources_closed -or !$proof.owner_stopped -or !$proof.resume_binding_verified -or
+        $proof.scope -cne 'fresh_stopped_management_rotation_resume_binding' -or
+        ![string]::Equals($proof.management,$managementPath,[StringComparison]::OrdinalIgnoreCase) -or
+        ([string]$proof.current_management_sha256) -cnotmatch '\A[0-9a-f]{64}\z' -or
+        !$proof.inputs -or @($proof.inputs).Count -gt 10) { throw 'Fresh original stopped management binding required.' }
+    if ((Get-FileHash -LiteralPath $deploymentPath -Algorithm SHA256).Hash -cne $script:clientConfigurationBinding.deployment_sha256) {
+        throw 'The selected deployment changed.'
+    }
+    foreach ($inputBinding in $proof.inputs) {
+        if (([string]$inputBinding.sha256) -cnotmatch '\A[0-9a-f]{64}\z' -or
+            (Get-FileHash -LiteralPath (Resolve-SyncExtendPath $inputBinding.path -File) -Algorithm SHA256).Hash -cne
+                ([string]$inputBinding.sha256).ToUpperInvariant()) { throw 'Fresh management proof input changed.' }
+    }
+    $newBinding = @{
+        deployment=$deploymentPath; management=$managementPath
+        deployment_sha256=$script:clientConfigurationBinding.deployment_sha256
+        management_sha256=([string]$proof.current_management_sha256).ToUpperInvariant()
+    }
+    $null = Confirm-SyncExtendManagementBinding $newBinding
+    $script:clientConfigurationBinding=$newBinding
+    $script:managementReviewRequired=$false
+    $startButton.Enabled = !$script:accountReviewRequired
+}
+function Invoke-ClientManagementRotation([bool]$ReviewOnly) {
+    if ($script:busy -or $script:restoreWorker -or $script:current) { return }
+    if (!$ReviewOnly -and ($script:managementReviewRequired -or $script:accountReviewRequired)) { return }
+    $question=if($ReviewOnly){'确认已核查管理令牌操作及保留的私有文件？确认后将重新读取原停止实例和当前配置。不会恢复旧令牌、删除文件或启动服务。'}else{'为当前正常停止实例生成新的本机管理令牌？新令牌不会显示或复制。配置保存后仍须手动启动；旧令牌文件会保留，不自动回滚。'}
+    if([Windows.Forms.MessageBox]::Show($form,$question,'管理令牌','YesNo','Warning') -ne 'Yes'){return}
+    $script:busy=$true; $form.UseWaitCursor=$true; $requestPath=$null
+    try {
+        if (!$ReviewOnly) {
+            $context = & (Join-Path $PSScriptRoot 'manage-user.ps1') management-token-context -InstallRoot $InstallRoot -Deployment $deploymentPath
+            if (!$context.original_resources_closed -or !$context.owner_stopped -or !$context.request -or
+                $context.scope -cne 'stopped_current_user_management_token_rotation') { throw 'Stopped token context unavailable.' }
+            $bytes=Get-SyncExtendUtf8Bytes ($context.request | ConvertTo-Json -Depth 24 -Compress)
+            if($bytes.Length -lt 1 -or $bytes.Length -gt 32768){throw 'Bounded token request required.'}
+            $requestPath=Join-Path (Resolve-SyncExtendPath $InstallRoot -Directory) ('.management-request-'+[Guid]::NewGuid().ToString('N')+'.json')
+            Write-SyncExtendBytes $requestPath $bytes
+            $script:managementReviewRequired=$true; $startButton.Enabled=$false
+            $result = & (Join-Path $PSScriptRoot 'manage-user.ps1') management-token-apply -InstallRoot $InstallRoot -Deployment $deploymentPath `
+                -OwnerGeneration $context.request.binding.owner_generation -ExportRequest $requestPath
+            if(!$result.original_resources_closed -or !$result.update_confirmed -or !$result.configuration_changed -or
+                $result.may_have_committed -or $result.requires_configuration_review){throw 'Token apply is not confirmed.'}
+        }
+        Confirm-ClientManagementRotation
+        $summary.Text='已重新核验管理配置；服务保持停止。请另行显式启动。未执行新令牌认证测试。'
+    } catch {
+        if ($script:managementReviewRequired -or $ReviewOnly) { $script:managementReviewRequired=$true; $startButton.Enabled=$false }
+        $summary.Text='管理令牌操作或核查未确认。配置可能已提交；请核查私有配置后使用“核查管理令牌配置”。未恢复旧令牌或启动服务。'
+    } finally {
+        # This invocation is synchronous: its original helper has returned
+        # before only our own request is removed. Never delete retained tokens.
+        if($requestPath -and [IO.File]::Exists($requestPath)){Remove-Item -LiteralPath $requestPath -Force}
+        $script:current=$null; $lists['WebDAV'].Items.Clear(); $connectionButton.Enabled=$false; $testButton.Enabled=$false
+        $script:restoreRequest=$null; $script:restorePreviewDigest=$null; $script:restorePreviewAtMs=0
+        $form.UseWaitCursor=$false; $script:busy=$false
+    }
+}
+if ($Managed) {
+    $null=Add-ClientButton '轮换管理令牌…' { Invoke-ClientManagementRotation $false }
+    $null=Add-ClientButton '核查管理令牌配置…' { Invoke-ClientManagementRotation $true }
 }
 
 function Get-ClientSelectedWebdavTarget([string]$Username) {
@@ -1245,6 +1952,8 @@ $null = Add-ClientButton '原生历史只读审计…' {
         $picker.Dispose()
     }
 }
+# Explicit manual operation; no automatic refresh or scan.
+$null = Add-ClientButton '检查单文件命名流…' { Show-ClientStreamInspectionDialog }
 $null = Add-ClientButton '打开配置目录' {
     Invoke-Item -LiteralPath ([IO.Path]::GetDirectoryName($deploymentPath))
 }
@@ -1267,6 +1976,7 @@ if (!$LayoutProbe) {
         -IsBlocked { Test-ClientProtectedBlocked } -OnActivity { param($Active) Set-ClientProtectedFence $Active }
 }
 if ($LayoutProbe) {
+    $streamInspectionProbe = Test-ClientStreamInspectionProbe
     $outputPath = Resolve-SyncExtendPath $LayoutProbe
     $probeDirectory = [IO.Path]::GetDirectoryName($outputPath)
     $form.ShowInTaskbar = $false
@@ -1440,6 +2150,7 @@ if ($LayoutProbe) {
         Set-ClientPendingRestore $null
     }
     $probe = [ordered]@{
+        stream_inspection_probe = $streamInspectionProbe
         probe = 'sync_extend_windows_hidden_form_layout'
         screenshot = $outputPath
         screenshot_bytes = (Get-Item -LiteralPath $outputPath).Length
@@ -1490,7 +2201,11 @@ finally {
     Close-SyncExtendProtectedClient $script:protectedClient
     $restoreWorkerTimer.Stop()
     $restoreWorkerTimer.Dispose()
-    if ($script:restoreWorker) {
+    if ($script:restoreWorker -and $script:restoreWorker.Kind -ceq 'stream-inspection') {
+        # Unexpected outer window failure never recollects or disposes an
+        # UNKNOWN original stream worker. Keep its actual invocation and helpers.
+        $script:streamInspectionTerminal = $script:restoreWorker
+    } elseif ($script:restoreWorker) {
         try { $null = $script:restoreWorker.Instance.EndInvoke($script:restoreWorker.Handle) }
         finally { $script:restoreWorker.Instance.Dispose(); $script:restoreWorker = $null }
     }

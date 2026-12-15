@@ -84,6 +84,22 @@ impl LocalSpace {
                 return Err(ReconcileError::Invariant("original page not fully applied"));
             }
         }
+        self.observe_original_native_baseline(&manifest)?;
+        if self.read_transport_peer(&source.device_id)? != *source {
+            return Err(ReconcileError::Unstable);
+        }
+        self.verify_root()?;
+        Ok(manifest)
+    }
+
+    /// Shared actual native/CAS/manifest observation. This read-only proof does
+    /// not replace explicit original pending-lineage checks by its caller.
+    pub(crate) fn observe_original_native_baseline(
+        &self,
+        manifest: &sync_extend_core_model::Manifest,
+    ) -> Result<()> {
+        self.verify_root()?;
+        self.require_no_mutation()?;
         let observed = self.stable_scan()?;
         let (logical_observed, replaced) = self.scan_with_logical_metadata(&manifest, &observed)?;
         if observed.len() != manifest.entries.len() {
@@ -113,14 +129,11 @@ impl LocalSpace {
         }
         checkpoint("before_original_applied_receipt");
         let last = scan::scan(&self.worktree, &self.cas, &self.limits)?;
-        if last != observed
-            || self.manifest()?.as_ref() != Some(&manifest)
-            || self.read_transport_peer(&source.device_id)? != *source
-        {
+        if last != observed || self.manifest()?.as_ref() != Some(manifest) {
             return Err(ReconcileError::Unstable);
         }
         self.verify_root()?;
-        Ok(manifest)
+        Ok(())
     }
 
     pub fn forwarded_applied_receipt(

@@ -136,6 +136,13 @@ impl CasAccessGuard {
         Ok(guard)
     }
 
+
+    #[cfg(target_os="linux")]
+    pub(crate) fn try_retirement_exclusive_retaining(&mut self)->Result<()>{
+        if self.file.is_some(){return Err(JournalError::Invariant("mixed retirement guard refused"));}
+        self.original_linux.as_mut().ok_or(JournalError::Invariant("actual original retirement guard absent"))?.try_exclusive()?;
+        self.verify()
+    }
     pub(crate) fn try_exclusive(&mut self) -> Result<()> {
         #[cfg(target_os = "linux")]
         if let Some(original) = &mut self.original_linux {
@@ -300,6 +307,13 @@ impl CasAccessGuard {
     pub fn close_storage_access(self) -> Result<()> {
         self.close_storage_access_retaining()
             .map_err(LinuxCasAccessCloseFailure::retain_and_report)
+    }
+    #[cfg(target_os = "linux")]
+    pub fn close_linux_storage_original_retaining(self) -> std::result::Result<(), LinuxCasAccessCloseFailure> {
+        if self.original_linux.is_none() || self.file.is_some() {
+            return Err(LinuxCasAccessCloseFailure { first: Some(JournalError::Invariant("actual unmixed original Linux CAS guard required for explicit close")),later:Vec::new(),original:Some(self),native_failure:None,guard_failure:None,actual_closed_descriptors:0 });
+        }
+        self.close_storage_access_retaining()
     }
     #[cfg(target_os = "linux")]
     pub fn close_linux_storage_original(self) -> Result<()> {
@@ -589,6 +603,18 @@ impl Journal {
         Ok(guard)
     }
 
+
+    #[cfg(target_os="linux")]
+    pub(crate) fn acquire_retirement_coordination_retaining(&self,custody:&mut crate::storage_retirement_unix::ownership::Custody)->Result<()>{
+        let original=self.original_linux_cas_coordination.as_ref().ok_or(JournalError::Invariant("actual original Linux CAS coordination required"))?;
+        self.linux_storage_cas_coordination_key()?.ok_or(JournalError::Invariant("original Linux CAS coordination binding lost"))?;
+        let parent=self.database_path.parent().ok_or(JournalError::Invariant("original Linux CAS Journal parent absent"))?;
+        let guard=match original.acquire_shared_retaining(){Ok(guard)=>guard,Err(failure)=>{
+            let(first,failure)=failure.into_error_pair();custody.platform.push(failure);return Err(first.into());
+        }};
+        custody.coordination=Some(CasAccessGuard{file:None,path:parent.join("cas-access.lock"),original_linux:Some(guard),linux_close_tracker:None});
+        custody.coordination.as_ref().expect("registered same guard").verify()?;original.verify()?;Ok(())
+    }
     pub(crate) fn acquire_cas_coordination(&self) -> Result<CasAccessGuard> {
         #[cfg(target_os = "linux")]
         if let Some(original) = &self.original_linux_cas_coordination {

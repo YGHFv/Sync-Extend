@@ -13,6 +13,11 @@ mod prefix;
 mod subtree;
 #[path = "original_relocation.rs"]
 mod relocation;
+// Distinct v6 format/native consumers; normal/pending dispatch remains explicit.
+#[path = "original_prefix_compact.rs"]
+mod compact;
+pub(super) use compact::verify_compact_lineage;
+pub(super) use compact::{PendingCompactDescription, CompactPlanOnly};
 pub(super) use relocation::{PendingRelocationDescription, RelocationPlanOnly, verify_relocation_lineage};
 pub use subtree::PreparedOriginalSubtreeNative;
 pub(super) use subtree::{PendingSubtreeDescription, SubtreePlanOnly, verify_subtree_lineage};
@@ -119,6 +124,8 @@ impl VerifiedNodeStateArchive {
 impl<'a, 'n> PendingOriginalRecovery<'a, 'n> {
     pub fn resume(mut self) -> std::result::Result<super::original::ClosedOriginalUnixPage, UnixGenerationReacquireFailure<'a, 'n>> {
         let mut node = self.original.take().expect("same retained original recovery");
+        if node.original_compact.is_some() { return node.resume_pending_compact(&self.limits); }
+        if node.original_compact_plan_only.is_some() { return node.apply_received_original_compact_page(&self.request, &self.limits); }
         if node.original_relocation.is_some() { return node.resume_pending_relocation(&self.limits); }
         if node.original_relocation_plan_only.is_some() { return node.apply_received_original_page(&self.request, &self.limits); }
         if node.original_subtree.is_some() { return node.resume_pending_subtree(&self.limits); }
@@ -221,7 +228,12 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
         for name in self.root(true).read_only_child_names(budget::MAX_OBJECTS)? {
             self.check_execution()?;
             if !name.starts_with("unix-original-") { continue; }
-            let role = if name.starts_with("unix-original-relocation-") && name.ends_with(".plan.v1") { "original_relocation_plan" }
+            let role = if name.starts_with("unix-original-compact-") && name.ends_with(".plan.v6") { "original_compact_plan" }
+                else if name.starts_with("unix-original-compact-") && name.ends_with(".ready.v6") { "original_compact_ready" }
+                else if name.starts_with("unix-original-compact-") && name.ends_with(".native.v6") { "original_compact_native" }
+                else if name.starts_with("unix-original-compact-") && name.ends_with(".intent.v6") { "original_compact_intent" }
+                else if name.starts_with("unix-original-compact-") && name.ends_with(".progress.v6") { "original_compact_progress" }
+                else if name.starts_with("unix-original-relocation-") && name.ends_with(".plan.v1") { "original_relocation_plan" }
                 else if name.starts_with("unix-original-relocation-") && name.ends_with(".ready.v1") { "original_relocation_ready" }
                 else if name.starts_with("unix-original-relocation-") && name.ends_with(".native.v1") { "original_relocation_native" }
                 else if name.starts_with("unix-original-relocation-") && name.ends_with(".intent.v1") { "original_relocation_intent" }
@@ -270,7 +282,7 @@ impl ReacquiredOriginalUnixNode<'_, '_> {
             self.original_pending_journal.as_mut().unwrap().verify_archive_source(source, &image)?;
         } else { self.verify_adopted_baseline(inspection)?; }
         let inputs = super::metadata::ordered_inputs(self.archive, &plan.before,
-            &|slot, maximum| self.held_metadata_bytes(slot, maximum))?;
+            &|slot, maximum| self.held_metadata_bytes(slot, maximum), self.execution_deadline)?;
         for (transition, intent) in inputs {
             self.original_pending_journal.as_mut().unwrap().verify_transition_input(&transition, &intent)?;
         }

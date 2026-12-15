@@ -24,7 +24,17 @@ fn writer(path: &Path) -> Result<WriterOwner> {
 
 impl WindowsStoppedSpace {
     pub fn open(data: &Path, expected: &SpaceId) -> Result<Self> {
-        let mut result = Self { space_id: expected.clone(), data: data.into(), worktree: PathBuf::new(),
+        Self::open_selected(data, Some(expected))
+    }
+    /// Discover the identity only from the same existing stopped Journal while
+    /// retaining its real data writer. This never initializes a replacement.
+    pub fn open_existing(data: &Path) -> Result<Self> {
+        Self::open_selected(data, None)
+    }
+    fn open_selected(data: &Path, expected: Option<&SpaceId>) -> Result<Self> {
+        // Not observable before verified_existing_local_identity replaces this
+        // placeholder. It creates no Journal row, space, marker or writer file.
+        let mut result = Self { space_id: "00000000000000000000000000000000".parse()?, data: data.into(), worktree: PathBuf::new(),
             journal: None, data_writer: None, worktree_writer: None, metadata: None, root: None };
         let opened = (|| -> Result<()> {
         result.metadata = Some(WindowsExistingDirectory::open(data, None)?);
@@ -37,7 +47,8 @@ impl WindowsStoppedSpace {
                 error
             })?);
             let (space_id, _, worktree) = verified_existing_local_identity(data, result.journal.as_ref().expect("retained Journal"))?;
-            if &space_id != expected { return Err(ReconcileError::Invariant("configured export space identity differs")); }
+            if expected.is_some_and(|expected| &space_id != expected) { return Err(ReconcileError::Invariant("configured export space identity differs")); }
+            result.space_id = space_id.clone();
             result.worktree = worktree;
             result.root = Some(WindowsExistingDirectory::open(&result.worktree, None)?);
             result.worktree_writer = Some(writer(&result.worktree.join(".sync-extend"))?);

@@ -77,6 +77,9 @@ pub struct ReacquiredOriginalUnixNode<'archive, 'namespace> {
     original_prefix: Option<original_durable::PendingPrefixDescription>,
     original_prefix_journal: Option<sync_extend_journal::PendingOriginalUnixPrefixJournal<'namespace>>,
     original_prefix_plan_only: Option<original_durable::PrefixPlanOnly>,
+    original_compact: Option<original_durable::PendingCompactDescription>,
+    original_compact_journal: Option<sync_extend_journal::PendingOriginalUnixCompactPrefixJournal<'namespace>>,
+    original_compact_plan_only: Option<original_durable::CompactPlanOnly>,
     original_subtree: Option<original_durable::PendingSubtreeDescription>,
     original_subtree_journal: Option<sync_extend_journal::PendingOriginalUnixSubtreeJournal<'namespace>>,
     original_subtree_plan_only: Option<original_durable::SubtreePlanOnly>,
@@ -158,6 +161,7 @@ fn slot(object: &budget::Object) -> Result<Slot> {
         | "generation_record" | "original_intent" | "original_native_plan" | "original_native_witness" | "original_native_ready"
         | "original_subtree_plan" | "original_subtree_ready" | "original_subtree_native" | "original_subtree_intent" | "original_subtree_progress"
         | "original_prefix_plan" | "original_prefix_ready" | "original_prefix_native" | "original_prefix_intent" | "original_prefix_progress"
+        | "original_compact_plan" | "original_compact_ready" | "original_compact_native" | "original_compact_intent" | "original_compact_progress"
         | "original_relocation_plan" | "original_relocation_ready" | "original_relocation_native" | "original_relocation_intent" | "original_relocation_progress"
         | "forwarded_intent" | "metadata_intent" | "ordered_receipt"
         | "forwarded_subtree_plan" | "forwarded_subtree_native" | "adoption_intent" | "adoption_progress" => true,
@@ -424,6 +428,9 @@ impl VerifiedNodeStateArchive {
             original_prefix: None,
             original_prefix_journal: None,
             original_prefix_plan_only: None,
+            original_compact: None,
+            original_compact_journal: None,
+            original_compact_plan_only: None,
             original_subtree: None,
             original_subtree_journal: None,
             original_subtree_plan_only: None,
@@ -445,7 +452,8 @@ impl VerifiedNodeStateArchive {
             // ancestry. It grants no writer: every selected inode is acquired
             // below and both real writer locks/CAS owner precede SQLite IO.
             if let Some((request, limits)) = original_recovery {
-                if node.has_original_relocation_plan()? { node.load_pending_relocation(request, limits)?; }
+                if node.has_original_compact_plan()? { node.load_pending_compact(request, limits)?; }
+                else if node.has_original_relocation_plan()? { node.load_pending_relocation(request, limits)?; }
                 else if node.has_original_subtree_plan()? { node.load_pending_subtree(request, limits)?; }
                 else if node.has_original_prefix_plan()? { node.load_pending_prefix(request, limits)?; }
                 else { node.original_recovery = Some(node.load_pending_original(request, limits)?); }
@@ -539,6 +547,7 @@ impl VerifiedNodeStateArchive {
             // are exclusive, before acquiring/opening any SQLite IO member.
             require_current_generation(node.root(true), generation, node.execution_deadline)?;
             node.select_original_ready_state()?;
+            node.select_pending_compact_graph()?;
             node.select_pending_prefix_graph()?;
             node.select_pending_subtree_graph()?;
             node.select_pending_relocation_graph()?;
@@ -643,6 +652,16 @@ impl VerifiedNodeStateArchive {
                 node.io_failures.push(f);
                 ReconcileError::Io(error)
             })?;
+            if node.original_compact.is_some() {
+                let (description,index)=node.compact_recovery_description()?;
+                let pending=OriginalUnixRestoredJournal::reopen_received_original_compact_prefix_until(native_io,description,index,
+                    inspection,node.execution_deadline.expect("compact recovery finite deadline"))
+                    .map_err(|failure| {let (error,failure)=failure.into_error_pair();
+                        node.journal_failures.push(failure);ReconcileError::Journal(error)})?;
+                node.original_compact_journal=Some(pending);
+                node.verify_pending_compact_base()?;
+                return node.check_execution();
+            }
             if node.original_relocation.is_some() {
                 let description = node.relocation_recovery_description()?;
                 let pending = OriginalUnixRestoredJournal::reopen_received_original_relocation_until(native_io, description,
@@ -931,7 +950,7 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
         Ok(())
     }
     fn has_retained_originals(&self) -> bool {
-        self.data.is_some() || self.worktree.is_some() || self.journal.is_some() || self.original_pending_journal.is_some() || self.original_prefix_journal.is_some() || self.original_subtree_journal.is_some() || self.original_relocation_journal.is_some() || self.record_file.is_some() || self.frame.is_some()
+        self.data.is_some() || self.worktree.is_some() || self.journal.is_some() || self.original_pending_journal.is_some() || self.original_prefix_journal.is_some() || self.original_compact_journal.is_some() || self.original_subtree_journal.is_some() || self.original_relocation_journal.is_some() || self.record_file.is_some() || self.frame.is_some()
             || !self.directories.is_empty() || !self.observed.is_empty() || !self.locks.is_empty() || !self.pending.is_empty()
             || !self.created.is_empty() || !self.creations.is_empty()
             || !self.history_pending.is_empty() || self.history.as_ref().is_some_and(|h| h.has_retained_originals())
@@ -1009,6 +1028,13 @@ impl<'a, 'n> ReacquiredOriginalUnixNode<'a, 'n> {
                 Ok(closed) => close.append_result(Ok(closed)),
                 Err(failure) => { let (error, failure) = failure.into_error_pair();
                     close.note_error(std::io::Error::other(error)); self.journal_failures.push(failure); }
+            }
+        }
+        if let Some(journal) = self.original_compact_journal.take() {
+            match journal.close_retaining() {
+                Ok(closed)=>close.append_result(Ok(closed)),
+                Err(failure)=>{let (error,failure)=failure.into_error_pair();
+                    close.note_error(std::io::Error::other(error));self.journal_failures.push(failure);}
             }
         }
         for failure in previous_journal {
@@ -1127,6 +1153,7 @@ impl Drop for ReacquiredOriginalUnixNode<'_, '_> {
         keep!(journal);
         keep!(original_pending_journal);
         keep!(original_prefix_journal);
+        keep!(original_compact_journal);
         keep!(original_subtree_journal);
         keep!(original_relocation_journal);
         keep!(data);

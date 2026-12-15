@@ -173,10 +173,28 @@ fn private(file: &File, directory: bool) -> io::Result<Metadata> {
 }
 
 fn mount_id(file: &File) -> io::Result<u64> {
+    if retirement_auxiliary::active(){return mount_id_auxiliary(file);}
     let mut text = String::new();
     File::open(format!("/proc/self/fdinfo/{}", file.as_raw_fd()))?
         .take(4097)
         .read_to_string(&mut text)?;
+    if text.len() > 4096 {
+        return Err(refuse("inside CAS original descriptor info bound"));
+    }
+    let mut values = text.lines().filter_map(|line| line.strip_prefix("mnt_id:"));
+    let result = values
+        .next()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|value| *value != 0)
+        .ok_or_else(|| refuse("inside CAS original runtime mount unavailable"))?;
+    if values.next().is_some() {
+        return Err(refuse("inside CAS original runtime mount ambiguous"));
+    }
+    Ok(result)
+}
+
+fn mount_id_auxiliary(file: &File) -> io::Result<u64> {
+    let text=retirement_auxiliary::read(format!("/proc/self/fdinfo/{}",file.as_raw_fd()),4096)?;
     if text.len() > 4096 {
         return Err(refuse("inside CAS original descriptor info bound"));
     }
@@ -311,6 +329,7 @@ fn check_inventory_budget(budget:Option<crate::LinuxStorageCloseBudget>)->io::Re
     Ok(())
 }
 fn directory_names_with_budget(directory:&File,maximum:usize,budget:Option<crate::LinuxStorageCloseBudget>)->io::Result<BTreeSet<String>> {
+    if retirement_auxiliary::active(){return retirement_auxiliary::names(directory,maximum,budget);}
     check_inventory_budget(budget)?;
     let dot = CString::new(".").expect("fixed descriptor-relative component");
     let opened = open_directory_at(directory, &dot)?;
@@ -368,6 +387,7 @@ fn directory_names_with_budget(directory:&File,maximum:usize,budget:Option<crate
 }
 
 fn close_original(file: File) -> io::Result<()> {
+    if retirement_auxiliary::active(){retirement_auxiliary::file(file);return Ok(());}
     let descriptor = file.into_raw_fd();
     // SAFETY: consume exactly this owned descriptor once. Do not retry EINTR:
     // Linux may have already closed it, and a reused FD must never be closed.
@@ -450,6 +470,68 @@ fn finish_cas_audit(result: io::Result<()>, stamp: Option<crate::LinuxStorageSer
     }
 }
 
+
+/// Same-thread opaque custody for failed retirement acquisition/transition.
+/// No constructor accepts an identifier, path or a reconstructed descriptor.
+#[path="storage_cas/retirement_auxiliary.rs"]
+pub(crate) mod retirement_auxiliary;
+pub struct LinuxStorageRetirementCustodyFailure {
+    first: Option<io::Error>,
+    held: Option<Box<RetirementOriginals>>,
+    auxiliary:Option<std::rc::Rc<std::cell::RefCell<retirement_auxiliary::State>>>,
+}
+#[derive(Default)]
+struct RetirementOriginals {
+    files: Vec<File>,
+    graph: Option<Graph>,
+    lease: Option<OriginalWriteLease>,
+    lease_acquire: Option<crate::linux_write_lease::OriginalWriteLeaseAcquireFailure>,
+    coordination: Option<LinuxStorageCasCoordinationGuard>,
+    inspection: Option<LinuxStorageCasRetirementInspection>,
+    boundary: Option<LinuxStorageRetirementBoundary>,
+    closed: Option<LinuxStorageRetirementClosedBoundary>,
+    file_close: Option<LinuxStorageCasFileCloseFailure>,
+    directory_close: Option<LinuxStorageCasDirectoryCloseFailure>,
+    lease_close: Option<crate::linux_write_lease::OriginalWriteLeaseCloseFailure>,
+    native_close: Option<crate::UnixOriginalResourceCloseFailure>,
+    nested: Vec<LinuxStorageRetirementCustodyFailure>,
+}
+impl LinuxStorageRetirementCustodyFailure {
+    fn new(first: io::Error, held: RetirementOriginals) -> Self {
+        Self { first: Some(first), held: Some(Box::new(held)),auxiliary:None }
+    }
+    pub fn first_error(&self) -> Option<&io::Error> { self.first.as_ref() }
+    pub fn into_error_pair(mut self) -> (io::Error, Self) {
+        let first = self.first.take().expect("actual first retirement refusal");
+        (first, self)
+    }
+    pub fn has_retained_originals(&self) -> bool { self.held.is_some() }
+}
+impl std::fmt::Debug for LinuxStorageRetirementCustodyFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LinuxStorageRetirementCustodyFailure")
+            .field("first", &self.first).field("retained", &self.held.is_some()).finish()
+    }
+}
+impl Drop for LinuxStorageRetirementCustodyFailure {
+    fn drop(&mut self) {
+        // The final State drop preserves actual outstanding resources/errors.
+        // Temporary handle clones drop normally; never borrow State in Drop.
+        drop(self.auxiliary.take());
+        if let Some(held) = self.held.take() {
+            // No close or retry in Drop. Keep the actual error with the graph.
+            let _ = Box::leak(Box::new((held, self.first.take())));
+        }
+    }
+}
+
+pub(crate) fn retirement_auxiliary_read(path:impl AsRef<std::path::Path>,max:usize)->io::Result<String>{retirement_auxiliary::read(path,max)}
+pub(crate) fn retirement_auxiliary_active()->bool{retirement_auxiliary::active()}
+pub(crate) fn retirement_auxiliary_open_path(path:&std::path::Path)->io::Result<retirement_auxiliary::FileOwner>{retirement_auxiliary::open_path(path)}
+pub(crate) fn retirement_auxiliary_note_later(error:io::Error){retirement_auxiliary::later(error)}
+pub(crate) enum RetirementAuxiliaryFile{Ordinary(File),Owned(retirement_auxiliary::FileOwner)}
+impl std::ops::Deref for RetirementAuxiliaryFile{type Target=File;fn deref(&self)->&File{match self{Self::Ordinary(f)=>f,Self::Owned(f)=>f}}}
+pub(crate) fn retirement_auxiliary_file(file:File)->RetirementAuxiliaryFile{if retirement_auxiliary::active(){RetirementAuxiliaryFile::Owned(retirement_auxiliary::file(file))}else{RetirementAuxiliaryFile::Ordinary(file)}}
 impl Graph {
     fn tighten_budget(&mut self, parent: crate::LinuxStorageCloseBudget) -> crate::LinuxStorageCloseBudget {
         let budget = self.invocation_budget.map_or(parent, |original| original.tighten(parent));
@@ -487,6 +569,7 @@ impl Graph {
             let component = name(component)?;
             same_slot(parent, &component, original)?;
             let current = open_directory_at(parent, &component)?;
+            let current=retirement_auxiliary_file(current);
             let observed = (|| {
                 same_image(&current, &self.owner, true)?;
                 if key(&current)? != key(original)? {
@@ -494,7 +577,7 @@ impl Graph {
                 }
                 Ok(())
             })();
-            let closed = close_original(current);
+            let closed = match current{RetirementAuxiliaryFile::Ordinary(f)=>close_original(f),RetirementAuxiliaryFile::Owned(f)=>{drop(f);Ok(())}};
             if let Err(error) = observed {
                 let _ = closed;
                 return Err(error);
@@ -582,6 +665,53 @@ impl Graph {
         if let Err(error) = result.verify() {
             let _ = result.close(false);
             return Err(error);
+        }
+        Ok(result)
+    }
+
+    fn duplicate_retaining(&self) -> Result<Self, LinuxStorageRetirementCustodyFailure> {
+        self.verify().map_err(|e| LinuxStorageRetirementCustodyFailure::new(e, RetirementOriginals::default()))?;
+        let mut originals = Vec::with_capacity(6);
+        let retained = (|| {
+            for original in [
+                &self.root,
+                &self.cas,
+                &self.objects,
+                &self.temporary,
+                &self.realm,
+            ] {
+                crate::linux_write_lease::check_optional_storage_budget(self.invocation_budget)?;
+                originals.push(original.try_clone()?);
+            }
+            if let Some(lost_found) = &self.lost_found {
+                originals.push(lost_found.try_clone()?);
+            }
+            Ok(())
+        })();
+        if let Err(error) = retained {
+            return Err(LinuxStorageRetirementCustodyFailure::new(error, RetirementOriginals { files: originals, ..Default::default() }));
+        }
+        let mut originals = originals.into_iter();
+        let result = Self {
+            invocation_budget: self.invocation_budget,
+            root: originals.next().expect("retained original root"),
+            cas: originals.next().expect("retained original CAS"),
+            objects: originals.next().expect("retained original objects"),
+            temporary: originals.next().expect("retained original temporary"),
+            // A lease belongs to the original open description. Never open the
+            // leased named seal again merely to construct a guard.
+            realm: originals.next().expect("retained original realm"),
+            realm_lease: Arc::clone(&self.realm_lease),
+            realm_fingerprint: self.realm_fingerprint,
+            realm_before: self.realm_before.clone(),
+            lost_found: originals.next(),
+            filesystem_id: self.filesystem_id,
+            mount_id: self.mount_id,
+            generation: self.generation,
+            owner: Arc::clone(&self.owner),
+        };
+        if let Err(error) = result.verify() {
+            return Err(LinuxStorageRetirementCustodyFailure::new(error, RetirementOriginals { graph: Some(result), ..Default::default() }));
         }
         Ok(result)
     }
@@ -995,6 +1125,7 @@ impl LinuxStorageCas {
         for shard in directory_names(&self.graph.objects,self.limits.max_entries)?{
             validate_hex(&shard,2)?;
             let original=open_directory_at(&self.graph.objects,&name(&shard)?)?;
+            let original=retirement_auxiliary_file(original);
             same_image(&original,&self.graph.owner,true)?;
             for component in directory_names(&original,self.limits.max_entries)?{
                 validate_hex(&component,64)?;
@@ -1026,6 +1157,7 @@ impl LinuxStorageCas {
         for shard in directory_names(&self.graph.objects,self.limits.max_entries)? {
             validate_hex(&shard,2)?;
             let original=open_directory_at(&self.graph.objects,&name(&shard)?)?;
+            let original=retirement_auxiliary_file(original);
             same_image(&original,&self.graph.owner,true)?;
             output.push((format!("objects/{shard}"),crate::LinuxMetadataBudget::capture_file_permissions(&original)?));
             let attribute_bytes=output.iter().try_fold(0usize,|sum,(_,(_,_,_,attributes))|{
@@ -1095,6 +1227,53 @@ impl LinuxStorageCas {
         Ok(inspection)
     }
 
+
+    pub fn inspect_retirement_original_retaining(
+        &self, exclusive: &LinuxStorageCasExclusiveCoordination<'_>, content: &str, length: u64,
+    ) -> Result<LinuxStorageCasRetirementInspection, LinuxStorageRetirementCustodyFailure> {
+        let mut held = RetirementOriginals::default();
+        let observed = (|| -> io::Result<_> {
+            validate_hex(content, 64)?;
+            if length == 0 || length > CHUNK_BYTES || length > self.limits.max_payload_bytes {
+                return Err(refuse("inside CAS checked original payload length refused"));
+            }
+            exclusive.verify()?; self.verify()?;
+            if !Arc::ptr_eq(&self.graph.owner, &exclusive.guard.owner) {
+                return Err(refuse("retirement inspection requires the same actual namespace owner"));
+            }
+            let layout = self.observation()?;
+            crate::linux_write_lease::check_optional_storage_budget(self.graph.invocation_budget)?;
+            held.files.push(open_directory_at(&self.graph.objects, &name(&content[..2])?)?);
+            same_image(&held.files[0], &self.graph.owner, true)?;
+            crate::linux_write_lease::check_optional_storage_budget(self.graph.invocation_budget)?;
+            held.files.push(open_file_at(&held.files[0], &name(content)?, true, false)?);
+            same_image(&held.files[1], &self.graph.owner, false)?;
+            if private(&held.files[1], false)?.len() != length {
+                return Err(refuse("inside CAS original checked length differs"));
+            }
+            same_slot(&held.files[0], &name(content)?, &held.files[1])?;
+            let parent=self.graph.invocation_budget.ok_or_else(||refuse("owning retirement requires the original parent deadline"))?;
+            held.lease=Some(match OriginalWriteLease::acquire_retaining(&held.files[1],parent){
+                Ok(lease)=>lease,Err(failure)=>{let(error,failure)=failure.into_error_pair();held.lease_acquire=Some(failure);return Err(error);}
+            });
+            Ok(layout)
+        })();
+        let layout = match observed { Ok(v) => v, Err(e) => return Err(LinuxStorageRetirementCustodyFailure::new(e, held)) };
+        held.graph = Some(match self.graph.duplicate_retaining() {
+            Ok(graph) => graph,
+            Err(failure) => { let (error, failure) = failure.into_error_pair(); held.nested.push(failure); return Err(LinuxStorageRetirementCustodyFailure::new(error, held)); }
+        });
+        let original = LinuxStorageCasFileGuard {
+            graph: held.graph.take(), file: held.files.pop(), parent: held.files.pop(),
+            lease: held.lease.take(), component: name(content).expect("validated hex component"),
+            shard: content[..2].to_owned(), length, before: None,
+        };
+        let mut inspection = LinuxStorageCasRetirementInspection {
+            original, possession: Arc::clone(&exclusive.guard.possession), layout,
+        };
+        let verified = (|| { inspection.original.before = Some(inspection.original.file.as_ref().expect("actual payload").metadata()?); inspection.verify(exclusive) })();
+        match verified { Ok(()) => Ok(inspection), Err(error) => Err(inspection.preserve_retirement_refusal(error)) }
+    }
     pub fn stage_new(&self, content: &str, bytes: &[u8]) -> io::Result<LinuxStorageCasStaged> {
         self.stage_new_with_before_create(content, bytes, || Ok(()))
     }
@@ -2948,6 +3127,22 @@ impl LinuxStorageCasCoordinationLoan {
 
     /// Only openat through the retained original root, with no CREATE or
     /// fallback. A fresh description makes actual guard close release flock.
+
+    pub fn acquire_shared_retaining(&self)->Result<LinuxStorageCasCoordinationGuard,LinuxStorageRetirementCustodyFailure>{
+        let mut held=RetirementOriginals::default();
+        let acquired=(||->io::Result<()>{
+            self.verify()?;
+            held.files.push(open_file_at(&self.parent,&name(COORDINATION)?,true,false)?);
+            let original=&held.files[0];
+            if key(original)?!=self.original_key{return Err(refuse("original outside CAS coordination guard opened a substitute"));}
+            if unsafe{libc::flock(original.as_raw_fd(),libc::LOCK_SH|libc::LOCK_NB)}!=0{return Err(io::Error::last_os_error());}
+            held.files.push(self.parent.try_clone()?);Ok(())
+        })();
+        if let Err(first)=acquired{return Err(LinuxStorageRetirementCustodyFailure::new(first,held));}
+        let result=LinuxStorageCasCoordinationGuard{parent:held.files.pop().expect("actual parent"),original:held.files.pop().expect("actual flock description"),parent_key:self.parent_key,original_key:self.original_key,owner:Arc::clone(&self.owner),state:CoordinationLockState::Shared,possession:Arc::new(())};
+        let verified=result.verify().and_then(|()|self.verify());
+        match verified{Ok(())=>Ok(result),Err(first)=>Err(LinuxStorageRetirementCustodyFailure::new(first,RetirementOriginals{coordination:Some(result),..Default::default()}))}
+    }
     pub fn acquire_shared(&self) -> io::Result<LinuxStorageCasCoordinationGuard> {
         self.verify()?;
         let original = open_file_at(&self.parent, &name(COORDINATION)?, true, false)?;
@@ -3348,6 +3543,17 @@ impl LinuxStorageCasExclusiveCoordination<'_> {
 }
 
 impl LinuxStorageCasRetirementInspection {
+    pub fn retain_retirement_inspection(self)->LinuxStorageRetirementCustodyFailure{
+        LinuxStorageRetirementCustodyFailure{first:None,held:Some(Box::new(RetirementOriginals{inspection:Some(self),..Default::default()})),auxiliary:None}
+    }
+    pub fn preserve_retirement_refusal(self, error: io::Error) -> LinuxStorageRetirementCustodyFailure {
+        LinuxStorageRetirementCustodyFailure::new(error, RetirementOriginals { inspection: Some(self), ..Default::default() })
+    }
+    pub fn close_file_retaining(self, budget: crate::LinuxStorageCloseBudget)
+        -> Result<LinuxStorageCasDirectoryGuard, LinuxStorageCasFileCloseFailure> {
+        self.original.close_file_retaining(budget)
+    }
+
     pub fn verify(&self, exclusive: &LinuxStorageCasExclusiveCoordination<'_>) -> io::Result<()> {
         exclusive.verify()?;
         let graph = self

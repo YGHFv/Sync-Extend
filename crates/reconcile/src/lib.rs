@@ -59,6 +59,12 @@ mod original_conflict_wire;
 mod original_cycle;
 mod original_exchange;
 mod original_worker;
+#[cfg(windows)]
+mod original_session;
+#[cfg(windows)]
+mod original_session_store;
+#[cfg(windows)]
+pub use original_session::{SupportedOriginalSessionResult, SupportedOriginalScopedCompletion};
 pub use original_apply::{OriginalApplyResult, OriginalApplyState};
 #[cfg(windows)]
 pub use original_cycle::OriginalPairedCycle;
@@ -93,6 +99,8 @@ mod read_lease;
 mod reference_reservation;
 mod replace_file;
 mod scan;
+mod owner_scan;
+pub use owner_scan::{OwnerScanAttempt, OwnerScanProgress, OwnerScanStats, OwnerScanTerminal};
 mod local_change_order;
 mod snapshot_pruning;
 mod snapshot_retention;
@@ -127,6 +135,10 @@ pub use storage_linux_owner::{
 mod storage_retirement;
 mod storage_retirement_disposal;
 mod storage_retirement_fence;
+#[cfg(target_os="linux")]
+pub use storage_retirement_fence::{LinuxOwnedUnixRetirementAdmission,LinuxOwnedUnixRetirementTerminal,LinuxUnixRetirementFailure};
+#[cfg(target_os="linux")]
+pub use storage_node::UnixRetirementNodeContext;
 #[cfg(target_os = "linux")]
 pub use storage_retirement_fence::LinuxStorageRetirementNativeTerminal;
 mod storage_retirement_owner;
@@ -134,6 +146,10 @@ mod storage_retirement_payload;
 mod storage_retirement_terminal;
 #[cfg(target_os = "linux")]
 pub use storage_node::{ClosedLinuxStorageNodeLoan, LinuxStorageNodeCloseFailure, LinuxStorageNodeAcquireFailure,StorageCaptureBounds,StorageCaptureStage,StoppedStorageCapture,StorageCaptureFailure,CapturedStorageArchive,ClosedStoppedStorageCapture};
+#[cfg(target_os = "linux")]
+pub use storage_node::{SnapshotPlacementBounds, SnapshotPlacementFacts, SnapshotPlacementFailure, SnapshotPlacementOutcome};
+#[cfg(target_os = "linux")]
+pub use storage_node::{SnapshotReplicaBounds, SnapshotReplicaTargetProgress, SnapshotReplicaProgress, SnapshotReplicaOutcome, SnapshotReplicaFailure};
 pub use storage_node::{
     StorageCoverageRequest, StorageCoverageOrigin, StorageCoverageReport,
     StorageNode, StorageNodeStatus, StorageReceivedPage, StorageReceivedSnapshot,
@@ -149,6 +165,24 @@ pub use storage_retirement_inspection::{
     LinuxStorageRetirementInspection, UnixStorageRetirementObjectObservation,
 };
 mod webdav;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+mod android_single_create;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub use android_single_create::{create_android_single_file, AndroidSingleCreateFailure,
+    AndroidSingleCreateCustody, AndroidSingleCreateFacts, AndroidSingleCreateClosed};
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+mod android_single_replace;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+mod android_single_directory;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub use android_single_directory::{create_android_single_directory, create_android_directory_once,
+    create_android_single_directory_checked,
+    AndroidSingleDirectoryClosed, AndroidSingleDirectoryFailure, AndroidSingleDirectorySummary};
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub use android_single_replace::{observe_android_replacement_pending_native, AndroidReplacementNativeObservationClosed, AndroidReplacementNativeObservationFailure,
+    inspect_android_replacement_pending, AndroidReplacementInspectionClosed, AndroidReplacementInspectionFailure,
+    replace_android_single_file, AndroidSingleReplaceFailure,
+    AndroidSingleReplaceCustody, AndroidSingleReplaceFacts, AndroidSingleReplaceClosed};
 #[cfg(windows)]
 mod webdav_local_execution;
 #[cfg(target_os = "linux")]
@@ -2349,3 +2383,19 @@ pub use unix_node_archive::{PreparedOriginalPrefixNative, PreparedOriginalSubtre
 
 #[cfg(target_os="linux")]
 pub use original_native_admission::{StoppedOrdinaryOriginalPage, OrdinaryOriginalStopFailure};
+
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+mod android_single_delete;
+#[cfg(all(target_os = "android", target_arch = "aarch64"))]
+pub use android_single_delete::{delete_android_single_file, delete_android_single_file_checked,
+    delete_android_file_once, AndroidSingleDeleteClosed, AndroidSingleDeleteFailure, AndroidSingleDeleteSummary};
+
+#[cfg(target_os="linux")]
+pub use storage_node::{SnapshotReplicaSchedulePlan,SnapshotReplicaRoundBounds,SnapshotReplicaSchedulePeerStatus,
+    SnapshotReplicaScheduleStatus,SnapshotReplicaScheduleOutcome,SnapshotReplicaScheduleFailure};
+
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+mod android_single_copy;
+#[cfg(all(target_os="android",target_arch="aarch64"))]
+pub use android_single_copy::{copy_android_single_file,copy_android_single_file_checked,copy_android_file_once,
+    AndroidSingleCopyClosed,AndroidSingleCopyFailure,AndroidSingleCopySummary};

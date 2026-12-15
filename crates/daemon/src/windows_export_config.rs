@@ -13,6 +13,13 @@ use sync_extend_reconcile::WindowsStoppedSpace;
 
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 
+#[path = "windows_account_rotation.rs"]
+mod account_rotation;
+pub use account_rotation::{context as account_context, apply as account_apply};
+#[path = "windows_management_rotation.rs"]
+mod management_rotation;
+pub use management_rotation::{context as token_context, apply as token_apply, resume_context as token_resume_context};
+
 // All early refusals use the same consuming original close path as successful
 // commands. No Drop of an unclosed writer/Journal is reported as terminal proof.
 struct Closing<T> { value: Option<T>, terminal: fn(T) -> bool }
@@ -85,6 +92,8 @@ struct Selected {
     lock: Closing<WindowsPrivateOperationLock>,
     files: Vec<Closing<WindowsPrivateConfig>>,
     program: Closing<WindowsPrivateProgram>,
+    relocation_script: Option<Closing<WindowsPrivateProgram>>,
+    relocation_terminal: Option<Closing<super::windows_configuration_relocation::CompletedRelation>>,
     root: PathBuf,
     generation: String,
     historical_gateway_sha256: String,
@@ -98,6 +107,12 @@ struct Selected {
 
 impl Selected {
     fn open(root: &Path, deployment_path: &Path, generation: &str, name: Option<&str>) -> Result<Self> {
+        Self::open_with_management(root, deployment_path, generation, name, None)
+    }
+    // Only the dedicated prepared-proof consumer supplies this exact old/new
+    // digest pair. Other callers retain the historical management requirement.
+    fn open_with_management(root: &Path, deployment_path: &Path, generation: &str,
+        name: Option<&str>, management_rotation: Option<(&str, &str)>) -> Result<Self> {
         if generation.len() != 32 || !generation.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
             return Err("exact stopped managed owner generation required".into());
         }
@@ -112,6 +127,9 @@ impl Selected {
         let state = config(&root.join("state.json"))?;
         let marker_value: Value = decode_deployment_document(marker.bytes(), 4096)?;
         let record: Value = decode_deployment_document(state.bytes(), 65536)?;
+        let relocation_selection = super::windows_configuration_relocation::selection(&record, deployment_path)?;
+        let relocation_terminal = super::windows_configuration_relocation::completed_relation(root,&record,deployment_path)?
+            .map(|terminal|Closing::new(terminal,|v|v.finish()));
         let sid = current_process_user_sid()?;
         if marker_value.as_object().map(|value| value.len()) != Some(3)
             || marker_value["format_version"] != 1 || marker_value["application"] != "SyncExtend"
@@ -142,6 +160,10 @@ impl Selected {
             || selected["format_version"] != 2 {
             return Err("source-bound installed package differs from stopped record".into());
         }
+        let relocation_script = if relocation_selection.is_some() {
+            Some(Closing::new(super::windows_configuration_relocation::supported_package(root,&version_root,selected)?,
+                |value|close_native(value.close_retaining())))
+        } else { None };
         let image_path = version_root.join("syncd.exe");
         if !same_path(&image_path, Path::new(field(process, "image")?))
             || !same_path(&image_path, &std::env::current_exe()?) {
@@ -170,7 +192,12 @@ impl Selected {
         let management_path = deployment.management.as_ref().ok_or("existing managed control configuration required")?;
         if !same_path(management_path, Path::new(field(&record, "management")?)) { return Err("managed control path differs".into()); }
         let management = config(management_path)?;
-        digest_matches(management.bytes(), &record, "management_sha256")?;
+        if let Some((historical, current)) = management_rotation {
+            if !field(&record, "management_sha256")?.eq_ignore_ascii_case(historical)
+                || !sha256(management.bytes()).eq_ignore_ascii_case(current) {
+                return Err("prepared rotation historical/current management digest differs".into());
+            }
+        } else { digest_matches(management.bytes(), &record, "management_sha256")?; }
         let management_document: ManagementConfig = decode_deployment_document(management.bytes(), 65536)?;
         management_document.validate()?;
         if management_document.token_protection != TokenProtection::WindowsUser {
@@ -196,6 +223,7 @@ impl Selected {
         let export = &document.listener.exports[index];
         let data = document.spaces.get(&export.space_id).ok_or("existing local export data root required")?;
         let space = Closing::new(WindowsStoppedSpace::open(data, &export.space_id)?, |value| value.close().is_ok());
+        if let Some(terminal)=&relocation_terminal {terminal.verify_stopped_space(&space)?;}
         let original = Closing::new(WindowsExistingDirectory::open(space.worktree_path(), export.subtree.as_ref().map(PortablePath::as_str))?, |value| close_native(value.close_retaining()));
         // The historical digest is deliberately not compared with current
         // gateway bytes: an earlier stopped edit must remain restartable.
@@ -204,7 +232,7 @@ impl Selected {
             return Err("historical running gateway binding required".into());
         }
         let result = Self { lock, files: vec![marker, state, package, deployment_input, management, token, gateway, credentials],
-            program, root: root.into(), generation: generation.into(), historical_gateway_sha256,
+            program, relocation_script, relocation_terminal, root: root.into(), generation: generation.into(), historical_gateway_sha256,
             deployment, document, gateway_index: 6, index, space, original };
         result.verify(false)?;
         Ok(result)
@@ -224,9 +252,21 @@ impl Selected {
             grants_digest: ContentId::hash(&serde_json::to_vec(&self.grants())?) })
     }
     fn verify(&self, published: bool) -> Result<()> {
+        self.verify_except(if published { Some(self.gateway_index) } else { None })
+    }
+    fn verify_management_published(&self) -> Result<()> { self.verify_except(Some(4)) }
+    fn verify_except(&self, changed: Option<usize>) -> Result<()> {
+        if let Some(terminal)=&self.relocation_terminal {terminal.verify_current(changed == Some(self.gateway_index))?;}
+        else {
+            match std::fs::symlink_metadata(self.root.join("pending-configuration-relocation.json")) {
+                Err(error) if error.kind()==std::io::ErrorKind::NotFound=>(),
+                _=>return Err("configuration relocation exclusion changed".into()),
+            }
+        }
         self.lock.verify()?; self.program.verify()?; self.space.verify()?; self.original.verify()?;
+        if let Some(script)=&self.relocation_script {script.verify()?;}
         for (index, file) in self.files.iter().enumerate() {
-            if !published || index != self.gateway_index { file.verify()?; }
+            if Some(index) != changed { file.verify()?; }
         }
         match std::fs::symlink_metadata(self.root.join("pending-restore.json")) {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
@@ -235,9 +275,11 @@ impl Selected {
         Ok(())
     }
     fn finish(self, mut value: Value, published: bool) -> Result<Value> {
-        let Self { lock, files, program, space, original, .. } = self;
+        let Self { lock, files, program, relocation_script, relocation_terminal, space, original, .. } = self;
         let space_closed = space.close();
         let mut handles_closed = original.close(); handles_closed &= program.close();
+        if let Some(script)=relocation_script {handles_closed &= script.close();}
+        if let Some(terminal)=relocation_terminal {handles_closed &= terminal.close();}
         for file in files { handles_closed &= file.close(); }
         handles_closed &= lock.close();
         if !space_closed || !handles_closed || value["original_close_uncertain"] == true {

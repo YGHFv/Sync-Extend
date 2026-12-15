@@ -15,6 +15,63 @@ struct Stored {
     passwords: BTreeMap<String, String>,
 }
 
+// Stopped-owner transactions hold the original platform-private credential bytes.
+// These mutation helpers return only platform-private stored bytes, never a
+// selected plaintext password. Explicit KSU disclosure uses the separate decoder.
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+pub(crate) fn changed_account_ciphertext(original: &[u8], before: &WebDavListener,
+    after: &WebDavListener, username: &str, add: bool) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    before.validate()?; after.validate()?;
+    let mut clear = unprotect(original)?;
+    let decoded = serde_json::from_slice::<Stored>(&clear); clear.fill(0);
+    let mut stored = decoded?;
+    validate_stored(&stored, before)?;
+    if before.listener_id != after.listener_id || stored.passwords.contains_key(username) == add {
+        return Err("exact existing rotation or absent addition account required".into());
+    }
+    let secret = format!("{}{}", EntryId::random()?, EntryId::random()?);
+    if stored.passwords.get(username) == Some(&secret) {
+        return Err("new random secret must differ; no automatic retry".into());
+    }
+    stored.passwords.insert(username.to_owned(), secret);
+    validate_stored(&stored, after)?;
+    let mut next_clear = serde_json::to_vec(&stored)?;
+    let protected = protect(&next_clear); next_clear.fill(0);
+    let protected = protected?;
+    verify_account_ciphertext(original, &protected, before, after, username, add)?;
+    Ok(protected)
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+pub(crate) fn verify_account_ciphertext(original: &[u8], next: &[u8], before: &WebDavListener,
+    after: &WebDavListener, username: &str, add: bool) -> Result<(), Box<dyn std::error::Error>> {
+    let mut clear = unprotect(original)?;
+    let decoded = serde_json::from_slice::<Stored>(&clear); clear.fill(0); let old = decoded?;
+    let mut clear = unprotect(next)?;
+    let decoded = serde_json::from_slice::<Stored>(&clear); clear.fill(0); let new = decoded?;
+    validate_stored(&old, before)?; validate_stored(&new, after)?;
+    if old.listener_id != new.listener_id || old.passwords.len() + usize::from(add) != new.passwords.len()
+        || old.passwords.contains_key(username) == add || !new.passwords.contains_key(username)
+        || old.passwords.get(username) == new.passwords.get(username)
+        || old.passwords.iter().any(|(name, secret)| name != username && new.passwords.get(name) != Some(secret)) {
+        return Err("single-account credential preservation check failed".into());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "android"))]
+fn validate_stored(stored: &Stored, listener: &WebDavListener) -> Result<(), Box<dyn std::error::Error>> {
+    listener.validate()?;
+    if stored.format_version != 1 || stored.listener_id != listener.listener_id
+        || stored.passwords.keys().collect::<std::collections::BTreeSet<_>>() !=
+            listener.accounts.iter().map(|account| &account.username).collect()
+        || stored.passwords.values().any(|secret| secret.len() != 64 || !secret.bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))) {
+        return Err("credential listener/account scope differs".into());
+    }
+    Ok(())
+}
+
 pub struct Credentials {
     passwords: BTreeMap<String, String>,
 }
@@ -96,7 +153,27 @@ impl Credentials {
         if bytes.len() > 65536 {
             return Err("credential file limit".into());
         }
-        let stored: Stored = serde_json::from_slice(&unprotect(&bytes)?)?;
+        Self::decode_original_bytes(&bytes,listener)
+    }
+
+    /// Decode already-private original-FD bytes; acquire and close ownership
+    /// remains with the Android product prefix, never a legacy Drop-only loader.
+    #[cfg(all(target_os="android",target_arch="aarch64"))]
+    pub(crate) fn from_android_original_bytes(bytes:&[u8],listener:&WebDavListener)
+        ->Result<Self,Box<dyn std::error::Error>> {
+        if bytes.len()>65536{return Err("credential original byte bound".into());}
+        Self::decode_original_bytes(bytes,listener)
+    }
+    /// Bounded original HANDLE bytes used by explicit configuration relocation.
+    /// Returns no plaintext; the caller retains and verifies its source HANDLE.
+    #[cfg(windows)]
+    pub(crate) fn validate_original_bytes(bytes:&[u8], listener:&WebDavListener)->Result<(),Box<dyn std::error::Error>> {
+        Self::decode_original_bytes(bytes,listener).map(|_|())
+    }
+
+    pub(crate) fn decode_original_bytes(bytes:&[u8],listener:&WebDavListener)->Result<Self,Box<dyn std::error::Error>> {
+        if bytes.is_empty() || bytes.len()>65536 {return Err("bounded original gateway credential required".into())}
+        let stored: Stored = serde_json::from_slice(&unprotect(bytes)?)?;
         if stored.format_version != 1
             || stored.listener_id != listener.listener_id
             || stored

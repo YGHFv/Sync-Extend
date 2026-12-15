@@ -6,7 +6,9 @@ use rusqlite::{Connection, types::ValueRef};
 use sync_extend_core_model::{Manifest, Operation};
 mod creation;
 
-const CATALOG_VERSION: u32 = 77;
+// Schema078 changes CHECK/trigger text only; table columns, keys and indexes
+// retain the same physical layout. Validate its complete catalog before dbstat.
+const CATALOG_VERSION: u32 = 78;
 const PAGE: u64 = 4096;
 const FRAME: u64 = PAGE + 24;
 // SQLite's index minLocal, with usableSize=4096 and reserved byte count zero.

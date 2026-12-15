@@ -7,6 +7,7 @@ const commands = Object.freeze({
   gateway: "/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh",
   "preview-context": "/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh preview-context",
   "toggle-context": "/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh toggle-context",
+  "account-context": "/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh account-context",
   "start-webdav": "/system/bin/sh /data/adb/modules/sync_extend/action.sh start-webdav",
 });
 
@@ -26,6 +27,17 @@ const fields = {};
   "toggle-context", "toggle-gateway", "start-webdav", "toggle-detail",
   "export-edit-select", "export-edit-context", "export-edit-current", "export-edit-path", "export-edit-writable",
   "export-edit-accounts", "export-edit-save", "export-edit-detail",
+  "account-context", "account-review", "account-action", "account-username", "account-list",
+  "account-save", "account-disclose", "account-hide", "account-secret", "account-detail",
+  "replace-inspect-state", "replace-inspect-detail", "replace-inspect-summary", "replace-inspect-space",
+  "replace-inspect-attempt", "replace-inspect-digest", "replace-inspect-path", "replace-inspect-seconds", "replace-inspect-run",
+  "replace-native-state", "replace-native-detail", "replace-native-summary", "replace-native-run",
+  "directory-state", "directory-detail", "directory-summary", "directory-space", "directory-expected",
+  "directory-path", "directory-seconds", "directory-confirm", "directory-run",
+  "delete-state", "delete-detail", "delete-summary", "delete-space", "delete-entry", "delete-expected",
+  "delete-path", "delete-seconds", "delete-confirm", "delete-run",
+  "copy-state", "copy-detail", "copy-summary", "copy-space", "copy-entry", "copy-expected",
+  "copy-source", "copy-destination", "copy-seconds", "copy-confirm", "copy-run",
 ].forEach((id) => { fields[id] = document.getElementById(id); });
 
 const canUseBridge = Boolean(window.ksu && typeof window.ksu.exec === "function");
@@ -41,6 +53,12 @@ const operationNames = Object.freeze({
   "preview-context": "读取历史范围", preview: "生成只读恢复预览",
   "export-context": "读取既有导出目录与权限", export: "保存已停止部署的导出配置",
   "toggle-context": "读取网关开关", toggle: "修改已停止部署的网关开关", "start-webdav": "请求启动已有部署",
+  "account-context": "核对停止部署的账号", account: "保存选中账号变更", "account-disclose": "显式读取一个账号的当前密钥",
+  "mkdir-once": "明确创建本机的一个空目录",
+  "delete-once": "明确移除本机一个文件的用户名称并保留旧内容",
+  "copy-once": "明确复制本机的一个普通文件到未占用目标",
+  "replace-inspect": "观察明确的 Android REPLACE pending",
+  "replace-observe-native": "显式观察这一条 Android REPLACE 的三个原生槽位",
 });
 let activeOwner = false;
 let ownerReady = false;
@@ -55,6 +73,15 @@ let toggleContext = null;
 let stoppedVerified = false;
 let exportEditContext = null;
 let exportAccountControls = [];
+let accountContext = null;
+let accountReviewRequired = false;
+let accountEpoch = 0;
+let accountSecretTimer = null;
+let replaceInspectionEpoch = 0;
+let replaceNativeEpoch = 0;
+let directoryEpoch = 0;
+let deleteEpoch = 0;
+let copyEpoch = 0;
 const validExportName = (name) => typeof name === "string" && name.length >= 1 &&
   name.length <= 64 && !/[^A-Za-z0-9_-]/.test(name);
 
@@ -98,6 +125,473 @@ function jsonUtf8ByteLength(value) {
   return utf8ByteLength(JSON.stringify(value));
 }
 
+// Only a fixed command and separately encoded literal arguments cross the bridge.
+function inspectShellArgument(value) {
+  return "'" + value.replace(/'/g, "'\\''") + "'";
+}
+
+function inspectRequest(value) {
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).sort().join(",") !== "attempt,digest,path,seconds,space" ||
+      typeof value.space !== "string" || !/^[0-9a-f]{32}$/.test(value.space) ||
+      typeof value.attempt !== "string" || !/^[0-9a-f]{32}$/.test(value.attempt) ||
+      typeof value.digest !== "string" || !/^[0-9a-f]{64}$/.test(value.digest) ||
+      typeof value.seconds !== "string" || !/^(?:[6-9]|[1-9][0-9]|[1-5][0-9]{2}|600)$/.test(value.seconds) ||
+      typeof value.path !== "string" || value.path.length === 0 || utf8ByteLength(value.path) > 4096 ||
+      value.path.normalize("NFC") !== value.path || /[\u0000-\u001f\u007f-\u009f<>:"\\|?*]/.test(value.path)) {
+    throw new Error("Inspection explicit scope refused");
+  }
+  const components = value.path.split("/");
+  if (components.length > 128 || components.some((part) => !part || part === "." || part === ".." ||
+      utf8ByteLength(part) > 255 || /[. ]$/.test(part) ||
+      /^(?:CON|PRN|AUX|NUL|CLOCK\$|CONIN\$|CONOUT\$|COM[1-9¹²³]|LPT[1-9¹²³])(?:\.|$)/i.test(part) ||
+      /^(?:\.sync-tmp|\.sync-extend|\.git)$/i.test(part))) throw new Error("Inspection portable path refused");
+  // Copy exactly these immutable primitive values; never reuse a mutable form.
+  return Object.freeze({space:value.space, attempt:value.attempt, digest:value.digest,
+    path:value.path, seconds:value.seconds});
+}
+
+function inspectBridgeCommand(value) {
+  const request = inspectRequest(value);
+  const command = "/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh replace-inspect " +
+    [request.space, request.attempt, request.digest, request.path, request.seconds].map(inspectShellArgument).join(" ");
+  if (utf8ByteLength(command) > 17408) throw new Error("Inspection command byte limit");
+  return command;
+}
+
+function inspectExactKeys(value, keys) {
+  return value !== null && typeof value === "object" && !Array.isArray(value) &&
+    Object.keys(value).sort().join(",") === keys.slice().sort().join(",");
+}
+
+function inspectResponse(code, output, request) {
+  const rootKeys = ["status","phase","fresh_originals_closed","observation_captured","pending",
+    "persisted_phase_count","persisted_phase_version","stored_change","android_phase_purpose",
+    "native_slot_evidence","historical_outcome","restart_adoption_available","mutation_authority","cleanup_authority",
+    "business_sql_written","historical_payload_recovery_performed","fresh_VFS_bookkeeping_may_write",
+    "hot_sidecar_index_and_bytes","output_error_retained","later_output_errors","omitted_output_errors"];
+  if ((code !== 0 && code !== 1) || typeof output !== "string" || output.length > 16384 ||
+      utf8ByteLength(output) > 16384 || !output.endsWith("\n")) throw new Error("Inspection original output refused");
+  const value = JSON.parse(output);
+  // Exact shallow shape rejects unknown/deep fields before reading any values.
+  if (!inspectExactKeys(value,rootKeys)) throw new Error("Inspection summary shape refused");
+  const phases = ["fresh_closed","admission","fresh_prefix","fresh_prefix_deadline","fresh_journal",
+    "fresh_journal_deadline","fresh_sqlite","scope_mismatch","observation_or_close"];
+  if (!phases.includes(value.phase) || typeof value.fresh_originals_closed !== "boolean" ||
+      typeof value.observation_captured !== "boolean" || value.native_slot_evidence !== "UNOBSERVED" ||
+      value.historical_outcome !== "UNKNOWN" || value.restart_adoption_available !== false ||
+      value.mutation_authority !== false || value.cleanup_authority !== false || value.business_sql_written !== false ||
+      value.historical_payload_recovery_performed !== false || value.fresh_VFS_bookkeeping_may_write !== true ||
+      value.hot_sidecar_index_and_bytes !== "UNAVAILABLE" || value.output_error_retained !== false ||
+      value.later_output_errors !== 0 || value.omitted_output_errors !== 0) throw new Error("Inspection authority/terminal fields refused");
+  let pending = null;
+  if (!value.observation_captured) {
+    if (value.pending !== null || value.persisted_phase_count !== null || value.persisted_phase_version !== null ||
+        value.stored_change !== null || value.android_phase_purpose !== "UNKNOWN") throw new Error("Inspection uncaptured facts refused");
+  } else if (value.pending === null) {
+    if (value.persisted_phase_count !== 0 || value.persisted_phase_version !== null || value.stored_change !== null ||
+        value.android_phase_purpose !== "UNKNOWN") throw new Error("Inspection absent facts refused");
+  } else {
+    const p = value.pending;
+    if (!inspectExactKeys(p,["state","attempt","baseline","planned","exact_record_digest","native_authority",
+        "restart_adoption_available","cleanup_authority"]) || p.state !== "pending_live_issuer_unavailable_after_restart" ||
+        p.attempt !== request.attempt || p.exact_record_digest !== request.digest ||
+        typeof p.baseline !== "string" || !/^[0-9a-f]{64}$/.test(p.baseline) ||
+        typeof p.planned !== "string" || !/^[0-9a-f]{64}$/.test(p.planned) ||
+        p.native_authority !== false || p.restart_adoption_available !== false || p.cleanup_authority !== false ||
+        value.stored_change !== "REPLACE" || !Number.isInteger(value.persisted_phase_count) ||
+        value.persisted_phase_count < 0 || value.persisted_phase_count > 4) throw new Error("Inspection pending binding refused");
+    const purpose = value.persisted_phase_count === 0 ? "UNKNOWN" : value.persisted_phase_version === 1 ?
+      "LEGACY_V2_PHASE_PREFIX" : value.persisted_phase_version === 2 ? "ANDROID_REPLACE_PHASE_PREFIX_OBSERVED" : null;
+    if (value.persisted_phase_count === 0 && value.persisted_phase_version !== null ||
+        purpose === null || value.android_phase_purpose !== purpose) throw new Error("Inspection phase relation refused");
+    pending = Object.freeze({attempt:p.attempt,digest:p.exact_record_digest,baseline:p.baseline,planned:p.planned});
+  }
+  const observed = ["PENDING_OBSERVATION_ONLY","NO_MATCHING_PENDING_OBSERVED"].includes(value.status);
+  if (value.observation_captured && !["fresh_closed","observation_or_close"].includes(value.phase)) {
+    throw new Error("Inspection capture phase refused");
+  }
+  if (code === 0) {
+    if (!observed || value.phase !== "fresh_closed" || !value.fresh_originals_closed || !value.observation_captured ||
+        (value.status === "PENDING_OBSERVATION_ONLY") !== (pending !== null)) throw new Error("Inspection successful terminal refused");
+  } else {
+    if (!["HOT_JOURNAL_RECOVERY_REQUIRED","SCOPE_MISMATCH","INSPECTION_REFUSED_OR_TERMINAL_UNKNOWN"].includes(value.status) ||
+        value.phase === "fresh_closed" || value.status === "HOT_JOURNAL_RECOVERY_REQUIRED" &&
+          (value.phase !== "fresh_journal" || value.observation_captured) ||
+        value.status === "SCOPE_MISMATCH" && (value.phase !== "scope_mismatch" || value.observation_captured) ||
+        value.status === "INSPECTION_REFUSED_OR_TERMINAL_UNKNOWN" && value.phase === "scope_mismatch") {
+      throw new Error("Inspection refusal terminal refused");
+    }
+  }
+  return Object.freeze({code,status:value.status,phase:value.phase,closed:value.fresh_originals_closed,
+    captured:value.observation_captured,count:value.persisted_phase_count,version:value.persisted_phase_version,
+    purpose:value.android_phase_purpose,pending});
+}
+
+function clearReplaceInspection(detail = "尚未观察；旧结果不能作为恢复或重试依据。") {
+  replaceInspectionEpoch += 1;
+  fields["replace-inspect-summary"].textContent = "";
+  fields["replace-inspect-summary"].hidden = true;
+  setStatus("replace-inspect","未确认",detail,"warn");
+}
+
+function showReplaceInspection(value) {
+  const rows = [["本次原始退出码",String(value.code)],["诊断状态",value.status],
+    ["新图实际关闭",value.closed ? "已确认" : "未确认，保留原始终态"],
+    ["持久观察已捕获",value.captured ? "是，仅描述" : "否"],
+    ["阶段数 / 版本",`${value.count ?? "未知"} / ${value.version ?? "未知"}`],["阶段用途",value.purpose],
+    ["历史结果 / 原生槽位","UNKNOWN / UNOBSERVED"],["恢复 / 重试 / 清理授权","无 / 无 / 无"],
+    ["新图 VFS 记账","可能写入，不能称零副作用"]];
+  if (value.pending) rows.push(["Attempt",value.pending.attempt],["Intent digest",value.pending.digest],
+    ["原 / 计划快照",`${value.pending.baseline} / ${value.pending.planned}`]);
+  showSummary("replace-inspect",rows);
+  setStatus("replace-inspect",value.code === 0 ? "仅观察完成" : "拒绝或终态未知",
+    "仅此明确调用的安全诊断。不是历史完成、原生验证或恢复；不会自动重试。",value.code === 0 ? "neutral" : "warn");
+}
+
+// Separate explicit native route; the SQL-only validator above is unchanged.
+function nativeObserveBridgeCommand(value) {
+  const request = inspectRequest(value);
+  const command = "/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh replace-observe-native " +
+    [request.space,request.attempt,request.digest,request.path,request.seconds].map(inspectShellArgument).join(" ");
+  if (utf8ByteLength(command) > 17408) throw new Error("Native observation command byte limit");
+  return command;
+}
+
+function nativeObserveResponse(code, output, request) {
+  const fail = () => { throw new Error("Native observation safe projection refused"); };
+  if ((code !== 0 && code !== 1) || typeof output !== "string" || output.length > 16384 ||
+      utf8ByteLength(output) > 16384 || !output.endsWith("\n")) fail();
+  // The actual CLI emits one compact serde_json object plus LF. Bound nesting
+  // before JSON.parse; then exact compact roundtrip rejects duplicate keys,
+  // whitespace alternatives and numbers whose spelling/precision was lost.
+  let depth = 0, quoted = false, escaped = false;
+  for (const char of output) {
+    if (quoted) { if (escaped) escaped = false; else if (char === "\\") escaped = true; else if (char === '"') quoted = false; }
+    else if (char === '"') quoted = true;
+    else if (char === "{" || char === "[") { depth += 1; if (depth > 6) fail(); }
+    else if (char === "}" || char === "]") { depth -= 1; if (depth < 0) fail(); }
+  }
+  if (quoted || depth !== 0) fail();
+  const value = JSON.parse(output);
+  if (JSON.stringify(value) + "\n" !== output) fail();
+  const rootKeys = ["format_version","status","phase","fresh_originals_closed","observation_captured","observation",
+    "native_slot_evidence","historical_outcome","historical_boot_continuity","restart_adoption_available",
+    "mutation_authority","cleanup_authority","business_sql_written","native_payload_written",
+    "historical_payload_recovery_performed","fresh_VFS_bookkeeping_may_write","hot_sidecar_index_and_bytes",
+    "output_error_retained","later_output_errors","omitted_output_errors"];
+  const phases = ["fresh_closed","admission","fresh_prefix","fresh_prefix_deadline","fresh_journal",
+    "fresh_journal_deadline","fresh_sqlite","scope_mismatch","observation_or_close"];
+  if (!inspectExactKeys(value,rootKeys) || value.format_version !== 1 || !phases.includes(value.phase) ||
+      typeof value.fresh_originals_closed !== "boolean" || typeof value.observation_captured !== "boolean" ||
+      value.historical_outcome !== "UNKNOWN" || value.historical_boot_continuity !== "UNKNOWN" ||
+      value.restart_adoption_available !== false || value.mutation_authority !== false || value.cleanup_authority !== false ||
+      value.business_sql_written !== false || value.native_payload_written !== false ||
+      value.historical_payload_recovery_performed !== false || value.fresh_VFS_bookkeeping_may_write !== true ||
+      value.hot_sidecar_index_and_bytes !== "UNAVAILABLE" || value.output_error_retained !== false ||
+      value.later_output_errors !== 0 || value.omitted_output_errors !== 0) fail();
+  // The SDK admission refusal occurs before a fresh graph/custody exists.
+  if (value.phase === "admission" && value.fresh_originals_closed) fail();
+  const digest = text => typeof text === "string" && /^[0-9a-f]{64}$/.test(text);
+  const safe = (number, minimum, maximum) => Number.isSafeInteger(number) && number >= minimum && number <= maximum;
+  const slot = input => {
+    if (inspectExactKeys(input,["state"]) && ["UNOBSERVED","ABSENT"].includes(input.state)) return Object.freeze({state:input.state});
+    if (!inspectExactKeys(input,["state","identity","content_digest","length","links"]) || input.state !== "PRESENT" ||
+        !Array.isArray(input.identity) || input.identity.length !== 2 ||
+        !input.identity.every(number=>safe(number,1,Number.MAX_SAFE_INTEGER)) || !digest(input.content_digest) ||
+        !safe(input.length,0,4194304) || !safe(input.links,1,2)) fail();
+    return Object.freeze({state:"PRESENT",identity:Object.freeze(input.identity.slice()),
+      digest:input.content_digest,length:input.length,links:input.links});
+  };
+  const classes = ["FRESH_OLD_ONLY_NO_BACKUP_OBSERVED","FRESH_OLD_AND_PREIMAGE_PAIR_OBSERVED",
+    "FRESH_OLD_PAIR_AND_NEW_SCRATCH_OBSERVED","FRESH_NEW_USER_AND_OLD_PAIR_OBSERVED","FRESH_NEW_USER_AND_PREIMAGE_OBSERVED"];
+  let observation = null;
+  if (value.observation_captured !== (value.observation !== null)) fail();
+  if (value.observation !== null) {
+    const o = value.observation;
+    if (!inspectExactKeys(o,["pending","persisted_phase_count","persisted_phase_version","purpose","native_slots",
+        "native_match","native_scope_matches","new_identity_binding","raw_generations_equal","native_slots_stable",
+        "historical_boot_continuity"]) || !safe(o.persisted_phase_count,0,4) ||
+        typeof o.native_scope_matches !== "boolean" || typeof o.raw_generations_equal !== "boolean" ||
+        typeof o.native_slots_stable !== "boolean" || o.historical_boot_continuity !== "UNKNOWN" ||
+        !inspectExactKeys(o.native_slots,["user","backup","scratch"])) fail();
+    const count = o.persisted_phase_count, version = o.persisted_phase_version;
+    const purpose = count === 0 && version === null ? "UNKNOWN" : count > 0 && version === 1 ?
+      "LEGACY_V2_PHASE_PREFIX" : count > 0 && version === 2 ? "ANDROID_REPLACE_PHASE_PREFIX_OBSERVED" : null;
+    if (purpose === null || o.purpose !== purpose) fail();
+    let pending = null;
+    if (o.pending !== null) {
+      const p = o.pending;
+      if (!inspectExactKeys(p,["state","attempt","baseline","planned","exact_record_digest","native_authority",
+          "restart_adoption_available","cleanup_authority"]) || p.state !== "pending_live_issuer_unavailable_after_restart" ||
+          p.attempt !== request.attempt || p.exact_record_digest !== request.digest || !digest(p.baseline) || !digest(p.planned) ||
+          p.native_authority !== false || p.restart_adoption_available !== false || p.cleanup_authority !== false) fail();
+      pending = Object.freeze({attempt:p.attempt,digest:p.exact_record_digest,baseline:p.baseline,planned:p.planned});
+    }
+    const slots = Object.freeze({user:slot(o.native_slots.user),backup:slot(o.native_slots.backup),scratch:slot(o.native_slots.scratch)});
+    const roles = [slots.user,slots.backup,slots.scratch];
+    const unseen = roles.every(role=>role.state === "UNOBSERVED");
+    if (pending === null) {
+      if (count !== 0 || version !== null || !unseen || o.native_scope_matches || o.native_slots_stable ||
+          o.new_identity_binding !== "UNOBSERVED" || o.native_match !== "NO_MATCHING_PENDING_OBSERVED") fail();
+    } else {
+      const index = classes.indexOf(o.native_match);
+      if (index >= 0) {
+        if (!o.native_slots_stable || !o.native_scope_matches) fail();
+        const present = roles.filter(role=>role.state === "PRESENT");
+        const same = (a,b) => a.state === "PRESENT" && b.state === "PRESENT" &&
+          a.identity[0] === b.identity[0] && a.identity[1] === b.identity[1];
+        const equal = (a,b) => same(a,b) && a.digest === b.digest && a.length === b.length;
+        for (const role of present) {
+          if (role.identity[0] !== present[0].identity[0] ||
+              present.filter(other=>same(role,other)).length !== role.links ||
+              present.some(other=>same(role,other) && (!equal(role,other) || role.links !== other.links))) fail();
+        }
+        const one = role => role.state === "PRESENT" && role.links === 1;
+        const absent = role => role.state === "ABSENT";
+        const pair = (a,b) => equal(a,b) && a.links === 2 && b.links === 2;
+        const distinct = (a,b) => a.state === "PRESENT" && b.state === "PRESENT" &&
+          !same(a,b) && a.digest !== b.digest && a.length > 0;
+        const u=slots.user,b=slots.backup,s=slots.scratch;
+        const shapes = [one(u) && absent(b) && absent(s),pair(u,b) && absent(s),
+          pair(u,b) && one(s) && distinct(s,u),one(u) && pair(b,s) && distinct(u,b),
+          one(u) && one(b) && absent(s) && distinct(u,b)];
+        if (!shapes[index]) fail();
+        const allowed = [[0,1,2,3,4],[1],[1,2],[2,3,4],[4]];
+        if (version === 2 && !allowed[count].includes(index)) fail();
+        const binding = version === 2 && count >= 3 ? "VALIDATED_PHASE2_KEY_MATCH" :
+          index >= 2 ? "CONTENT_ONLY_NEW_CANDIDATE" : "NO_NEW_FILE_OBSERVED";
+        if (o.new_identity_binding !== binding) fail();
+      } else if (o.native_match === "NATIVE_OBSERVATION_INCOMPLETE") {
+        if (o.native_slots_stable || o.raw_generations_equal || o.new_identity_binding !== "UNOBSERVED") fail();
+      } else if (o.native_match === "NATIVE_SCOPE_MISMATCH_OR_UNRESOLVED") {
+        // The real classifier can preserve its content-only/no-new binding
+        // when a zero/legacy prefix has an unrecognized shape. A scope
+        // refusal before classification instead keeps UNOBSERVED.
+        if (!["UNOBSERVED","MISMATCH","CONTENT_ONLY_NEW_CANDIDATE","NO_NEW_FILE_OBSERVED"].includes(o.new_identity_binding) ||
+            version === 2 && count > 0 && !["UNOBSERVED","MISMATCH"].includes(o.new_identity_binding)) fail();
+      } else fail();
+      if (o.raw_generations_equal && (!o.native_slots_stable || !o.native_scope_matches)) fail();
+    }
+    observation = Object.freeze({pending,count,version,purpose,slots,classification:o.native_match,
+      binding:o.new_identity_binding,scope:o.native_scope_matches,raw:o.raw_generations_equal,stable:o.native_slots_stable});
+  }
+  if (observation && !["fresh_closed","scope_mismatch","observation_or_close"].includes(value.phase)) fail();
+  if (code === 0) {
+    if (value.phase !== "fresh_closed" || !value.fresh_originals_closed || !observation || !observation.raw) fail();
+    const noMatch = observation.pending === null;
+    if (value.status !== (noMatch ? "NO_MATCHING_PENDING_OBSERVED" : "NATIVE_OBSERVATION_ONLY") ||
+        value.native_slot_evidence !== (noMatch ? "UNOBSERVED_OR_PARTIAL" : "STABLE_FRESH_OBSERVATION") ||
+        !noMatch && (!observation.scope || !observation.stable || !classes.includes(observation.classification))) fail();
+  } else {
+    if (!["HOT_JOURNAL_RECOVERY_REQUIRED","SCOPE_MISMATCH","NATIVE_OBSERVATION_REFUSED_OR_TERMINAL_UNKNOWN"].includes(value.status) ||
+        value.phase === "fresh_closed" || value.native_slot_evidence !== "UNOBSERVED_OR_PARTIAL" ||
+        value.status === "HOT_JOURNAL_RECOVERY_REQUIRED" && (value.phase !== "fresh_journal" || observation !== null) ||
+        value.status === "SCOPE_MISMATCH" && (value.phase !== "scope_mismatch" || observation?.pending === null) ||
+        value.status === "NATIVE_OBSERVATION_REFUSED_OR_TERMINAL_UNKNOWN" && value.phase === "scope_mismatch") fail();
+  }
+  return Object.freeze({code,status:value.status,phase:value.phase,closed:value.fresh_originals_closed,observation});
+}
+
+function clearReplaceNative(detail = "尚未显式观察原生槽位；历史结果与历史启动连续性始终 UNKNOWN。") {
+  replaceNativeEpoch += 1;
+  fields["replace-native-summary"].textContent = "";
+  fields["replace-native-summary"].hidden = true;
+  setStatus("replace-native","未确认",detail,"warn");
+}
+
+function showReplaceNative(value) {
+  const rows = [["本次原始退出码",String(value.code)],["诊断状态",value.status],
+    ["新图实际关闭",value.closed ? "已确认" : "未确认，保留原终态"],
+    ["历史结果 / 历史启动连续性","UNKNOWN / UNKNOWN"],["恢复 / 写入 / 清理授权","无 / 无 / 无"],
+    ["新图 VFS 记账","可能写入；不是零副作用观察"]];
+  const o = value.observation;
+  if (o) {
+    rows.push(["持久阶段数 / 版本",`${o.count} / ${o.version ?? "未知"}`],["用途",o.purpose],
+      ["本次形态",o.classification],["新身份描述",o.binding],
+      ["本次原生观察",value.code === 0 && o.pending ? "仅确认本次新鲜观察" : "未确认或部分事实；不是成功"]);
+    for (const [name,label] of [["user","用户槽位"],["backup","永久备份槽位"],["scratch","临时槽位"]]) {
+      const role = o.slots[name];
+      rows.push([label,role.state === "PRESENT" ? `${role.identity[0]}:${role.identity[1]}；${role.length} 字节；链接 ${role.links}；digest ${role.digest}` : role.state]);
+    }
+    if (o.pending) rows.push(["Attempt",o.pending.attempt],["Intent digest",o.pending.digest]);
+  }
+  showSummary("replace-native",rows);
+  setStatus("replace-native",value.code === 0 ? "仅本次观察完成" : "拒绝或终态未知",
+    "当前槽位事实不证明历史 syscall、COMMIT 或持久性，也不授予恢复、重试或删除。",value.code === 0 ? "neutral" : "warn");
+}
+
+// Explicit local mutation; never an HTTP account grant or response witness.
+function directoryRequest(value) {
+  if (!inspectExactKeys(value,["space","expected","path","seconds"]) ||
+      typeof value.expected!=="string" || !/^[0-9a-f]{64}$/.test(value.expected)) throw new Error("Directory explicit scope refused");
+  const checked=inspectRequest({space:value.space,attempt:"0".repeat(32),digest:value.expected,path:value.path,seconds:value.seconds});
+  return Object.freeze({space:checked.space,expected:value.expected,path:checked.path,seconds:checked.seconds});
+}
+function directoryBridgeCommand(value) {
+  const r=directoryRequest(value);
+  const command="/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh mkdir-once " +
+    [r.space,r.expected,r.path,r.seconds].map(inspectShellArgument).join(" ");
+  if (utf8ByteLength(command)>17408) throw new Error("Directory command byte bound");
+  return command;
+}
+function directoryResponse(code,output) {
+  const fail=()=>{throw new Error("Directory summary not adopted");};
+  const keys=["schema","status","phase","reservation","phases","history","mkdir_attempted","mkdir_confirmed",
+    "publish_attempted","publish_confirmed","native_verified","postcommit_verified","close_attempted",
+    "originals_closed","partial_or_unknown","output_failed"];
+  if (![0,1].includes(code) || typeof output!=="string" || output.length>2049 || utf8ByteLength(output)>2049 || !output.endsWith("\n")) fail();
+  let depth=0,quoted=false,escaped=false;
+  for (const ch of output) {
+    if (quoted) {if(escaped)escaped=false;else if(ch==="\\")escaped=true;else if(ch==='"')quoted=false;}
+    else if(ch==='"')quoted=true;
+    else if(ch==="{"||ch==="["){depth++;if(depth>3)fail();}
+    else if(ch==="}"||ch==="]"){depth--;if(depth<0)fail();}
+  }
+  if(quoted||depth!==0)fail();
+  let value;try{value=JSON.parse(output);}catch(_){fail();}
+  if(!inspectExactKeys(value,keys)||Object.keys(value).join(",")!==keys.join(",")||JSON.stringify(value)+"\n"!==output||
+    value.schema!=="sync-extend-android-single-directory/v1"||!["COMPLETE","PARTIAL_OR_UNKNOWN"].includes(value.status)||
+    !["admission","prefix","native_baseline","original_graph","sqlite","journal","baseline","completion","complete"].includes(value.phase))fail();
+  const outcomes=["NOT_CALLED","UNKNOWN","CONFIRMED"];
+  if(!outcomes.includes(value.reservation)||!outcomes.includes(value.history)||!Array.isArray(value.phases)||
+    value.phases.length!==4||!value.phases.every(v=>outcomes.includes(v))||!keys.slice(6).every(k=>typeof value[k]==="boolean"))fail();
+  if(value.mkdir_confirmed&&!value.mkdir_attempted||value.publish_confirmed&&!value.publish_attempted||
+    value.publish_attempted&&!value.mkdir_confirmed||value.native_verified&&!value.publish_confirmed||
+    value.postcommit_verified&&value.history!=="CONFIRMED"||value.originals_closed&&!value.close_attempted)fail();
+  if(code===0){
+    if(value.status!=="COMPLETE"||value.phase!=="complete"||value.reservation!=="CONFIRMED"||value.history!=="CONFIRMED"||
+      !value.phases.every(v=>v==="CONFIRMED")||!keys.slice(6,14).every(k=>value[k]===true)||value.partial_or_unknown||value.output_failed)fail();
+  }else if(value.status!=="PARTIAL_OR_UNKNOWN"||!value.partial_or_unknown)fail();
+  return Object.freeze({...value,phases:Object.freeze(value.phases.slice()),code});
+}
+function clearDirectory(detail="尚未执行本机目录写入；旧摘要不能作为重试依据。") {
+  directoryEpoch++;fields["directory-confirm"].checked=false;
+  fields["directory-summary"].textContent="";fields["directory-summary"].hidden=true;
+  setStatus("directory","未确认",detail,"warn");
+}
+function showDirectory(value) {
+  showSummary("directory",[["本机目录调用",value.code===0?"本次本地完成":"部分结果或未知，不能自动重试"],
+    ["预留",value.reservation],["四阶段",value.phases.join(" / ")],["本地历史",value.history],
+    ["目录创建",value.mkdir_confirmed?"原调用确认":"未确认"],["目录发布",value.publish_confirmed?"原调用确认":"未确认"],
+    ["原始资源关闭",value.originals_closed?"实际关闭":"未知"],["远端备份","未完成"]]);
+  setStatus("directory",value.code===0?"本地完成":"部分或未知","这是本次本机管理结果，不是 HTTP 响应。未确认结果不能直接重试。",value.code===0?"good":"warn");
+}
+
+// Local file DELETE uses the actual SDK nineteen-key wire, never HTTP output.
+function deleteRequest(value) {
+  if (!inspectExactKeys(value,["space","entry","expected","path","seconds"]) ||
+      typeof value.expected!=="string" || !/^[0-9a-f]{64}$/.test(value.expected)) throw new Error("Delete explicit scope refused");
+  const r=inspectRequest({space:value.space,attempt:value.entry,digest:value.expected,path:value.path,seconds:value.seconds});
+  return Object.freeze({space:r.space,entry:r.attempt,expected:r.digest,path:r.path,seconds:r.seconds});
+}
+function deleteBridgeCommand(value) {
+  const r=deleteRequest(value);
+  const command="/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh delete-once " +
+    [r.space,r.entry,r.expected,r.path,r.seconds].map(inspectShellArgument).join(" ");
+  if(utf8ByteLength(command)>17408)throw new Error("Delete command byte bound");
+  return command;
+}
+function deleteResponse(code,output) {
+  const fail=()=>{throw new Error("Delete summary not adopted");};
+  const keys=["schema","status","phase","reservation","phases","history","preserve_attempted","preserve_confirmed",
+    "remove_attempted","remove_confirmed","source_absent","preimages_retained","native_verified","postcommit_verified",
+    "close_attempted","originals_closed","partial_or_unknown","output_failed","remote_backup_complete"];
+  if(![0,1].includes(code)||typeof output!=="string"||output.length>2049||utf8ByteLength(output)>2049||!output.endsWith("\n"))fail();
+  let depth=0,quoted=false,escaped=false;
+  for(const ch of output){
+    if(quoted){if(escaped)escaped=false;else if(ch==="\\")escaped=true;else if(ch==='"')quoted=false;}
+    else if(ch==='"')quoted=true;
+    else if(ch==="{"||ch==="["){depth++;if(depth>3)fail();}
+    else if(ch==="}"||ch==="]"){depth--;if(depth<0)fail();}
+  }
+  if(quoted||depth!==0)fail();
+  let value;try{value=JSON.parse(output);}catch(_){fail();}
+  if(!inspectExactKeys(value,keys)||Object.keys(value).join(",")!==keys.join(",")||JSON.stringify(value)+"\n"!==output||
+    value.schema!=="sync-extend-android-single-delete/v1"||!["COMPLETE","PARTIAL_OR_UNKNOWN"].includes(value.status)||
+    !["admission","prefix","native_baseline","original_graph","sqlite","journal","baseline","completion","complete"].includes(value.phase))fail();
+  const outcomes=["NOT_CALLED","UNKNOWN","CONFIRMED"];
+  if(!outcomes.includes(value.reservation)||!outcomes.includes(value.history)||!Array.isArray(value.phases)||value.phases.length!==4||
+    !value.phases.every(v=>outcomes.includes(v))||!keys.slice(6).every(k=>typeof value[k]==="boolean")||value.remote_backup_complete!==false)fail();
+  if(value.preserve_confirmed&&!value.preserve_attempted||value.remove_confirmed&&!value.remove_attempted||
+    value.remove_attempted&&!value.preserve_confirmed||value.source_absent&&!value.remove_confirmed||
+    value.preimages_retained&&(!value.source_absent||!value.remove_confirmed)||
+    value.native_verified&&!keys.slice(6,12).every(k=>value[k]===true)||
+    value.postcommit_verified&&value.history!=="CONFIRMED"||value.originals_closed&&!value.close_attempted)fail();
+  if(code===0){
+    if(value.status!=="COMPLETE"||value.phase!=="complete"||value.reservation!=="CONFIRMED"||value.history!=="CONFIRMED"||
+      !value.phases.every(v=>v==="CONFIRMED")||!keys.slice(6,16).every(k=>value[k]===true)||value.partial_or_unknown||value.output_failed)fail();
+  }else if(value.status!=="PARTIAL_OR_UNKNOWN"||!value.partial_or_unknown)fail();
+  return Object.freeze({...value,phases:Object.freeze(value.phases.slice()),code});
+}
+function clearDelete(detail="尚未执行本机文件移除；旧摘要不能作为重试依据。") {
+  deleteEpoch++;fields["delete-confirm"].checked=false;
+  fields["delete-summary"].textContent="";fields["delete-summary"].hidden=true;
+  setStatus("delete","未确认",detail,"warn");
+}
+function showDelete(value) {
+  showSummary("delete",[["本机文件移除",value.code===0?"本次本地完成":"部分结果或未知，不能直接重试"],
+    ["预留",value.reservation],["四阶段",value.phases.join(" / ")],["本地历史",value.history],
+    ["用户名称消失",value.source_absent?"本次已观察":"未确认"],["两个旧内容保留名",value.preimages_retained?"本次已核验":"未确认"],
+    ["原始资源关闭",value.originals_closed?"实际关闭":"未知"],["远端备份","未完成"],["空间回收","未执行；旧内容仍保留"]]);
+  setStatus("delete",value.code===0?"本地完成":"部分或未知",value.code===0?"这是本机管理结果，不是 HTTP 204；不授权重试、恢复或清理。":"部分结果或未知，不能直接重试；这是本机管理结果，不是 HTTP 204；不授权恢复或清理。",value.code===0?"good":"warn");
+}
+
+// The local COPY wire has a distinct fixed22-key contract and keeps the same
+// pendingBridge lock as every other original module invocation.
+function copyRequest(value) {
+  if(!inspectExactKeys(value,["space","entry","expected","source","destination","seconds"]))throw new Error("Copy explicit scope refused");
+  const source=inspectRequest({space:value.space,attempt:value.entry,digest:value.expected,path:value.source,seconds:value.seconds});
+  const destination=inspectRequest({space:value.space,attempt:value.entry,digest:value.expected,path:value.destination,seconds:value.seconds});
+  if(source.path.toLowerCase()===destination.path.toLowerCase())throw new Error("Copy paths collide");
+  return Object.freeze({space:source.space,entry:source.attempt,expected:source.digest,source:source.path,destination:destination.path,seconds:source.seconds});
+}
+function copyBridgeCommand(value) {
+  const r=copyRequest(value);
+  const command="/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh copy-once "+
+    [r.space,r.entry,r.expected,r.source,r.destination,r.seconds].map(inspectShellArgument).join(" ");
+  if(utf8ByteLength(command)>32768)throw new Error("Copy command byte bound");return command;
+}
+function copyResponse(code,output) {
+  const fail=()=>{throw new Error("Copy summary not adopted");};
+  const keys=["schema","status","phase","reservation","phases","history","open_attempted","open_confirmed","stage_confirmed",
+    "publish_attempted","publish_confirmed","destination_present","source_unchanged","new_inode_verified","native_verified",
+    "postcommit_verified","close_attempted","originals_closed","partial_or_unknown","output_failed","existing_cas_only","remote_backup_complete"];
+  if(![0,1].includes(code)||typeof output!=="string"||output.length>2049||utf8ByteLength(output)>2049||!output.endsWith("\n"))fail();
+  let depth=0,quoted=false,escaped=false;
+  for(const ch of output){if(quoted){if(escaped)escaped=false;else if(ch==="\\")escaped=true;else if(ch==='"')quoted=false;}
+    else if(ch==='"')quoted=true;else if(ch==="{"||ch==="["){depth++;if(depth>3)fail();}else if(ch==="}"||ch==="]"){depth--;if(depth<0)fail();}}
+  if(quoted||depth!==0)fail();
+  let value;try{value=JSON.parse(output);}catch(_){fail();}
+  if(!inspectExactKeys(value,keys)||Object.keys(value).join(",")!==keys.join(",")||JSON.stringify(value)+"\n"!==output||
+    value.schema!=="sync-extend-android-single-copy/v1"||!["COMPLETE","PARTIAL_OR_UNKNOWN"].includes(value.status)||
+    !["admission","prefix","native_baseline","original_graph","sqlite","journal","baseline","completion","complete"].includes(value.phase))fail();
+  const outcomes=["NOT_CALLED","UNKNOWN","CONFIRMED"];
+  if(!outcomes.includes(value.reservation)||!outcomes.includes(value.history)||!Array.isArray(value.phases)||value.phases.length!==4||
+    !value.phases.every(v=>outcomes.includes(v))||!keys.slice(6).every(k=>typeof value[k]==="boolean")||
+    value.existing_cas_only!==true||value.remote_backup_complete!==false)fail();
+  if(value.open_confirmed&&!value.open_attempted||value.stage_confirmed&&!value.open_confirmed||
+    value.publish_attempted&&(!value.stage_confirmed||value.phases[2]!=="CONFIRMED")||
+    value.publish_confirmed&&!value.publish_attempted||value.destination_present&&!value.publish_confirmed||
+    value.new_inode_verified&&!value.open_confirmed||value.native_verified&&!keys.slice(6,14).every(k=>value[k]===true)||
+    value.postcommit_verified&&value.history!=="CONFIRMED"||value.originals_closed&&!value.close_attempted)fail();
+  if(code===0){if(value.status!=="COMPLETE"||value.phase!=="complete"||value.reservation!=="CONFIRMED"||value.history!=="CONFIRMED"||
+    !value.phases.every(v=>v==="CONFIRMED")||!keys.slice(6,18).every(k=>value[k]===true)||value.partial_or_unknown||value.output_failed)fail();}
+  else if(value.status!=="PARTIAL_OR_UNKNOWN"||!value.partial_or_unknown)fail();
+  return Object.freeze({...value,phases:Object.freeze(value.phases.slice()),code});
+}
+function clearCopy(detail="尚未执行本次文件复制；未知结果不能直接重试。") {
+  copyEpoch++;fields["copy-confirm"].checked=false;fields["copy-summary"].textContent="";fields["copy-summary"].hidden=true;
+  setStatus("copy","未确认",detail,"warn");
+}
+function showCopy(value) {
+  showSummary("copy",[["本机文件复制",value.code===0?"本次本地完成":"部分结果或未知，不能直接重试"],
+    ["预留",value.reservation],["四阶段",value.phases.join(" / ")],["本地历史",value.history],
+    ["目标文件",value.destination_present?"本次已观察":"未确认"],["源文件未变",value.source_unchanged?"本次已核验":"未确认"],
+    ["独立新 inode",value.new_inode_verified?"本次已核验":"未确认"],["原始资源关闭",value.originals_closed?"实际关闭":"未知"],
+    ["内容来源","仅既有已验证 CAS"],["远端备份","未完成"]]);
+  setStatus("copy",value.code===0?"本地完成":"部分或未知","这是本机管理结果，不是 HTTP 201；未知结果不能直接重试。",value.code===0?"good":"warn");
+}
 function readJson(operation, selectedExport) {
   return new Promise((resolve, reject) => {
     if (pendingBridge) {
@@ -105,7 +599,26 @@ function readJson(operation, selectedExport) {
       return;
     }
     let command;
-    if (operation === "preview-context" && selectedExport !== undefined) {
+    let inspection = null;
+    let directory = null;
+    let deletion = null;
+    let copying = null;
+    const nativeInspection = operation === "replace-observe-native";
+    if (operation === "copy-once") {
+      copying=copyRequest(selectedExport);command=copyBridgeCommand(copying);
+    } else if (operation === "delete-once") {
+      deletion=deleteRequest(selectedExport);
+      command=deleteBridgeCommand(deletion);
+    } else if (operation === "mkdir-once") {
+      directory = directoryRequest(selectedExport);
+      command = directoryBridgeCommand(directory);
+    } else if (nativeInspection) {
+      inspection = inspectRequest(selectedExport);
+      command = nativeObserveBridgeCommand(inspection);
+    } else if (operation === "replace-inspect") {
+      inspection = inspectRequest(selectedExport);
+      command = inspectBridgeCommand(inspection);
+    } else if (operation === "preview-context" && selectedExport !== undefined) {
       if (restoreId(selectedExport, 32)) command = `${commands["preview-context"]} '${selectedExport}'`;
     } else if (Object.prototype.hasOwnProperty.call(commands, operation)) {
       command = commands[operation];
@@ -123,11 +636,15 @@ function readJson(operation, selectedExport) {
     } else if (operation === "toggle" && typeof selectedExport === "string" &&
         selectedExport.length <= 4096 && selectedExport.length % 2 === 0 && /^[0-9a-f]+$/.test(selectedExport)) {
       command = `/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh toggle '${selectedExport}'`;
+    } else if (["account", "account-disclose"].includes(operation) && typeof selectedExport === "string" &&
+        selectedExport.length <= 16384 && selectedExport.length % 2 === 0 && /^[0-9a-f]+$/.test(selectedExport)) {
+      command = `/system/bin/sh /data/adb/modules/sync_extend/webroot/gateway.sh ${operation} '${selectedExport}'`;
     }
     if (!canUseBridge || !command) {
       reject(new Error("KernelSU bridge unavailable"));
       return;
     }
+    if(operation!=="copy-once")clearCopy("另一项原调用已开始；旧复制结果和确认已清除。");
     const callback = `syncExtendResult_${Date.now()}_${nextRequest++}`;
     const request = { callback, operation, completed: false, timedOut: false };
     pendingBridge = request;
@@ -145,6 +662,12 @@ function readJson(operation, selectedExport) {
       updateBusy();
     }
     function clearUncertainObservation() {
+      clearCopy("原调用终态尚未确认；原回调锁保持，不能直接重试复制。");
+      clearDelete("原调用终态尚未确认；旧结果清除，原回调锁保持，不能直接重试。");
+      clearDirectory("原调用结束尚未确认；回调锁保持，不能自动重试或推断目录状态。");
+      clearReplaceNative("原调用仍未确认结束；原生观察已清除，原回调锁保持，不能自动重试。");
+      clearReplaceInspection("原调用仍未确认结束；旧观察已清除，不能重试或判断原进程已结束。");
+      clearAccountContext();
       stoppedVerified = false;
       toggleContext = null;
       clearExportEditor();
@@ -164,7 +687,7 @@ function readJson(operation, selectedExport) {
       setStatus("operation", "等待原调用", `${operationNames[operation]}已超出界面等待时间。原调用仍未确认结束；操作保持锁定。` , "warn");
       updateBusy();
       reject(new Error("Module operation timed out"));
-    }, 8000);
+    }, copying ? Number(copying.seconds)*1000+5000 : deletion ? Number(deletion.seconds)*1000+5000 : directory ? Number(directory.seconds)*1000+5000 : inspection ? Number(inspection.seconds) * 1000 + 5000 : 8000);
     window[callback] = (code, output) => {
       if (request.completed || pendingBridge !== request) return;
       finish();
@@ -172,8 +695,44 @@ function readJson(operation, selectedExport) {
         setStatus("operation", "原调用已返回", "已收到超时调用的结束回调。旧结果未用于更新服务或恢复状态，请刷新后继续。", "warn");
         return;
       }
+      if (copying) {
+        try{const value=copyResponse(code,output);setStatus("operation","原文件复制调用已返回","仅采用本次严格核验的本机结果；未知不允许直接重试。");resolve(value);}
+        catch(_){clearCopy("原回调已返回但安全摘要不符；源、目标、提交及原资源状态 UNKNOWN。");reject(new Error("Copy output not adopted"));}
+        return;
+      }      if (deletion) {
+        try {
+          const value=deleteResponse(code,output);
+          setStatus("operation","原文件移除调用已返回","仅采用严格核验的本机结果；未知不允许直接重试。");resolve(value);
+        }catch(_){
+          clearDelete("原回调已返回但安全摘要不符；名称、提交与原资源状态 UNKNOWN。");
+          reject(new Error("Delete output not adopted"));
+        }
+        return;
+      }
+      if (directory) {
+        try {
+          const value=directoryResponse(code,output);
+          setStatus("operation","原目录调用已返回","仅采用严格核验的本地结果；未知不允许自动重试。");resolve(value);
+        } catch (_) {
+          setStatus("operation","目录结果未确认","原回调已返回但安全摘要不符；目录与提交状态 UNKNOWN。","warn");
+          reject(new Error("Directory output not adopted"));
+        }
+        return;
+      }
+      if (inspection) {
+        try {
+          const value = nativeInspection ? nativeObserveResponse(code,output,inspection) : inspectResponse(code,output,inspection);
+          setStatus("operation","原诊断回调已返回","仅采用严格核验后的安全诊断；原始退出码与资源终态分别展示。");
+          resolve(value);
+        } catch (error) {
+          setStatus("operation","诊断未确认","原回调已返回，但退出码、结构或安全范围不符；原资源结果保持 UNKNOWN。","warn");
+          reject(new Error("Inspection output not adopted"));
+        }
+        return;
+      }
       const responseLimit = operation === "preview" || operation === "preview-context" ? 262144 :
-        (["gateway", "export-context", "export"].includes(operation) ? 65536 : 16384);
+        (["gateway", "export-context", "export"].includes(operation) ? 65536 :
+          (["account", "account-context", "account-disclose"].includes(operation) ? 32768 : 16384));
       if (code !== 0 || typeof output !== "string") {
         setStatus("operation", "调用未通过", "模块返回错误；服务与原生资源状态仍需按对应结果核对。", "warn");
         reject(new Error("Module operation refused"));
@@ -196,7 +755,7 @@ function readJson(operation, selectedExport) {
         assertValidUtf8Strings(value);
         // The CLI pretty-prints native control JSON. Its display whitespace
         // does not enlarge the existing 4096-byte native protocol allowance.
-        if (!["gateway", "preview-context", "preview", "export-context", "export"].includes(operation) &&
+        if (!["gateway", "preview-context", "preview", "export-context", "export", "account", "account-context", "account-disclose"].includes(operation) &&
             jsonUtf8ByteLength(value) > 4096) {
           throw new Error("Native control response exceeds its bound");
         }
@@ -247,7 +806,13 @@ function updateBusy() {
   fields.stop.disabled = busy || !activeOwner || !canUseBridge;
   fields["toggle-context"].disabled = busy || !canUseBridge;
   fields["toggle-gateway"].disabled = busy || !canUseBridge || !stoppedVerified || !toggleContext;
-  fields["start-webdav"].disabled = busy || !canUseBridge || !stoppedVerified || !toggleContext;
+  fields["start-webdav"].disabled = busy || !canUseBridge || !stoppedVerified || !toggleContext || accountReviewRequired;
+  fields["account-context"].disabled = busy || !canUseBridge || !stoppedVerified;
+  fields["account-review"].disabled = busy || !canUseBridge || !stoppedVerified || !accountReviewRequired;
+  for (const id of ["account-action", "account-username", "account-disclose"]) {
+    fields[id].disabled = busy || !canUseBridge || !stoppedVerified || !accountContext || accountReviewRequired;
+  }
+  fields["account-save"].disabled = busy || !canUseBridge || !stoppedVerified || !accountContext || accountReviewRequired;
   fields["export-edit-select"].disabled = busy || !canUseBridge || !stoppedVerified;
   fields["export-edit-context"].disabled = busy || !canUseBridge || !stoppedVerified || !validExportName(fields["export-edit-select"].value);
   const editDisabled = busy || !canUseBridge || !stoppedVerified || !exportEditContext;
@@ -263,6 +828,13 @@ function updateBusy() {
   fields["restore-paths"].disabled = busy || !ownerReady || !canUseBridge ||
     !restoreContext?.available || fields["restore-selection"].value === "full";
   fields["restore-space"].disabled = busy || !ownerReady || !canUseBridge || !restoreContext?.spaces?.length;
+  for (const name of ["space","attempt","digest","path","seconds","run"]) {
+    fields[`replace-inspect-${name}`].disabled = busy || !canUseBridge;
+  }
+  fields["replace-native-run"].disabled = busy || !canUseBridge;
+  for(const name of ["space","expected","path","seconds","confirm","run"])fields[`directory-${name}`].disabled=busy||!canUseBridge;
+  for(const name of ["space","entry","expected","path","seconds","confirm","run"])fields[`delete-${name}`].disabled=busy||!canUseBridge;
+  for(const name of ["space","entry","expected","source","destination","seconds","confirm","run"])fields[`copy-${name}`].disabled=busy||!canUseBridge;
 }
 
 function hideConfirmation() {
@@ -525,6 +1097,60 @@ function showSummary(category, rows) {
     target.append(label, detail);
   }
   target.hidden = false;
+}
+
+// Optional, bounded facts from the existing resource owner's sample. Invalid
+// extensions degrade independently; they do not discard an otherwise valid
+// dashboard or turn absence into an assertion that no conflict/chunk exists.
+function diagnosticDetailsRows(summary, workspace = false) {
+  const object = (value) => value !== null && typeof value === "object" && !Array.isArray(value);
+  const exact = (value, names) => object(value) && Object.keys(value).length === names.length &&
+    names.every((name) => Object.prototype.hasOwnProperty.call(value, name));
+  const unknown = [
+    ...(workspace ? [["冲突详情", "未知；未提供、已省略或格式无法核对，不能据此判定没有冲突"]] : []),
+    ["不可读取块详情", "未知；未提供、已省略或格式无法核对，仍以上方检查计数为准"],
+    ["处置范围", "本页只读；处理冲突或补齐内容须独立核对来源、权限和完整检查范围，本页不会自动修复或清理"],
+  ];
+  if (!object(summary)) return unknown;
+  const details = summary.diagnostic_details;
+  const names = ["format_version", "sample_limit", "unavailable_chunks", "unavailable_chunks_truncated",
+    ...(workspace ? ["conflicts", "conflicts_truncated"] : [])];
+  const chunks = workspace ? summary.chunks : summary;
+  if (!exact(details, names) || details.format_version !== 1 || details.sample_limit !== 1 ||
+      !object(chunks) || !count(chunks.unavailable_chunks_count) || chunks.unavailable_chunks_count > 64 ||
+      !Array.isArray(details.unavailable_chunks) ||
+      details.unavailable_chunks.length !== Math.min(1, chunks.unavailable_chunks_count) ||
+      details.unavailable_chunks.some((chunk) => !identifier(chunk, 64)) ||
+      typeof details.unavailable_chunks_truncated !== "boolean" ||
+      details.unavailable_chunks_truncated !== (chunks.unavailable_chunks_count > 1)) return unknown;
+  const rows = [];
+  if (workspace) {
+    if (!count(summary.conflict_admissions_count) || summary.conflict_admissions_count > 128 ||
+        typeof summary.conflict_admissions_truncated !== "boolean" ||
+        (summary.conflict_admissions_truncated && summary.conflict_admissions_count !== 128) ||
+        !Array.isArray(details.conflicts) ||
+        details.conflicts.length !== Math.min(1, summary.conflict_admissions_count) ||
+        typeof details.conflicts_truncated !== "boolean" ||
+        details.conflicts_truncated !== (summary.conflict_admissions_truncated || summary.conflict_admissions_count > 1) ||
+        details.conflicts.some((conflict) => !exact(conflict,
+          ["transaction_id", "resolution_applied", "worktree_materialized"]) ||
+          !identifier(conflict.transaction_id, 32) || typeof conflict.resolution_applied !== "boolean" ||
+          typeof conflict.worktree_materialized !== "boolean")) return unknown;
+    for (const conflict of details.conflicts) {
+      rows.push(["冲突事务样本", `${conflict.transaction_id}；解决方案${conflict.resolution_applied ? "已提交" : "尚未提交"}；` +
+        `文件${conflict.worktree_materialized ? "已写入工作树" : "尚未写入工作树"}`]);
+    }
+    rows.push(["冲突详情范围", details.conflicts_truncated ?
+      "最多 1 条；其余冲突未展示，计数也可能是截取样本" :
+      details.conflicts.length ? "当前冲突观察共 1 条；不是处置授权" : "当前观察未记录冲突事务；不是全局无冲突证明"]);
+  }
+  for (const chunk of details.unavailable_chunks) rows.push(["不可读取块样本", chunk]);
+  rows.push(["不可读取块详情范围", details.unavailable_chunks_truncated ?
+    "最多 1 条；其余不可读取块未展示" : details.unavailable_chunks.length ?
+      "检查样本内共 1 条；缺失、损坏或访问被拒均可能，不据此推断具体原因" :
+      "检查样本内未发现不可读取块；未检查内容仍未知"]);
+  rows.push(unknown[unknown.length - 1]);
+  return rows;
 }
 
 function metadataCapabilitiesView(capabilities) {
@@ -1039,6 +1665,7 @@ function showDashboard(owner) {
       ["冲突样本", `${local.conflict_admissions_count}${local.conflict_admissions_truncated ? "（已截取）" : ""}`],
       ["当前块检查", `${chunks.checked_chunks} / ${chunks.total_current_chunks}；不可读取 ${chunks.unavailable_chunks_count}`],
       ["读租约：总数 / 活跃 / 到期", `${leases.total} / ${leases.active} / ${leases.expired_pending_recovery}`],
+      ...diagnosticDetailsRows(local, true),
     ]);
     setStatus("workspace", "已有样本",
       `${chunks.all_current_chunks_checked ? "已检查当前块。" : "块检查仅为部分抽样。"} ` +
@@ -1073,6 +1700,7 @@ function showDashboard(owner) {
       ["逻辑交付累计 / 额度", `${storage.charged_logical_delivery_bytes} / ${storage.traffic_byte_limit} B`],
       ["受保护块检查", `${storage.checked_chunks} / ${storage.protected_chunks}；不可读取 ${storage.unavailable_chunks_count}`],
       ["快照报告总数", storage.total_snapshot_reports],
+      ...diagnosticDetailsRows(storage),
     ]);
     setStatus("storage", storage.expired ? "策略已到期" : "已有样本",
       `${storage.expired ? "新接收会拒绝；受保护内容不会自动清理。 " : ""}` +
@@ -1093,6 +1721,34 @@ function showDashboard(owner) {
   showNativeHistoryAudit(value.native_history_audit,
     value.observation ? value.observation.local.space_id : undefined);
   showGatewayAvailability();
+}
+
+function exportOperationDetail(item) {
+  const unknown = "文件操作能力未报告；连接测试仅验证读取。";
+  const value = item.operation_support;
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).length !== 5 ||
+      !["format_version", "configuration_only", "read_methods", "mutation_methods", "file_mutations"]
+        .every(key => Object.prototype.hasOwnProperty.call(value, key)) ||
+      value.format_version !== 1 || value.configuration_only !== true ||
+      !Array.isArray(value.read_methods) ||
+      value.read_methods.length !== 4 ||
+      !["GET", "HEAD", "PROPFIND", "OPTIONS"].every((method, index) => value.read_methods[index] === method) ||
+      !Array.isArray(value.mutation_methods) || value.mutation_methods.length > 5 ||
+      !["unavailable", "runtime_required"].includes(value.file_mutations)) return unknown;
+  const methods = value.mutation_methods;
+  const full = ["PUT", "DELETE", "MOVE", "COPY", "MKCOL"];
+  const validMethods = methods.length === 0 ||
+    (methods.length === 1 && methods[0] === "PUT") ||
+    (methods.length === full.length && full.every((method, index) => methods[index] === method));
+  if (!validMethods ||
+      (value.file_mutations === "unavailable") !== (methods.length === 0) ||
+      (!item.writable && methods.length !== 0)) return unknown;
+  if (value.file_mutations === "unavailable") {
+    return "当前配置和平台仅提供文件读取，不能上传、删除、移动、复制或新建目录。";
+  }
+  const candidates = methods.length === 1 ? "上传文件" : "上传、删除、移动、复制和新建目录";
+  return `配置可请求${candidates}；实际操作仍需当前服务和账号授权。连接测试仅验证读取。`;
 }
 
 function exportRow(item) {
@@ -1118,7 +1774,7 @@ function exportRow(item) {
   heading.className = "export-summary";
   access.className = "export-access";
   name.textContent = item.name;
-  access.textContent = item.writable ? "配置允许写入（连接测试仅验证读取）" : "只读";
+  access.textContent = `${item.writable ? "配置允许写入" : "配置为只读"}。${exportOperationDetail(item)}`;
   scope.className = "export-scope";
   if (item.space_id === undefined && item.subtree === undefined) {
     scope.textContent = "导出范围未知";
@@ -1179,6 +1835,7 @@ function showGateway(value) {
 
 async function refresh() {
   if (busy) return;
+  clearAccountContext();
   hideConfirmation();
   setBusy(true);
   stoppedVerified = false;
@@ -1424,7 +2081,8 @@ fields["toggle-gateway"].addEventListener("click", async () => {
 });
 
 fields["start-webdav"].addEventListener("click", async () => {
-  if (busy || !stoppedVerified || !toggleContext) return;
+  if (busy || !stoppedVerified || !toggleContext || accountReviewRequired) return;
+  clearAccountContext();
   setBusy(true);
   stoppedVerified = false;
   toggleContext = null;
@@ -1444,6 +2102,7 @@ fields["start-webdav"].addEventListener("click", async () => {
 
 
 function clearExportEditor(detail = "原编辑上下文已清除。确认停止后重新读取目录与权限。") {
+  clearAccountContext();
   exportEditContext = null; exportAccountControls = [];
   fields["export-edit-accounts"].textContent = "";
   fields["export-edit-current"].textContent = "尚未读取绑定的原配置。";
@@ -1533,6 +2192,271 @@ fields["export-edit-save"].addEventListener("click", async () => {
     clearExportEditor("本次保存未确认，配置可能已改变。请重新确认停止并读取当前目录与权限，再决定下一步；不要直接重试。");
   } finally { setBusy(false); }
 });
+
+function hideAccountSecret() {
+  if (accountSecretTimer !== null) clearTimeout(accountSecretTimer);
+  accountSecretTimer = null;
+  fields["account-secret"].textContent = "";
+  fields["account-secret"].hidden = true;
+}
+
+function clearAccountContext() {
+  accountEpoch += 1;
+  accountContext = null;
+  hideAccountSecret();
+  fields["account-list"].textContent = "账号上下文已清除；确认停止后重新读取。";
+}
+
+function validAccountContext(value) {
+  const request = value?.request, binding = request?.binding;
+  // Keep this new flow compatible with WebViews lacking Object.hasOwn.
+  const exactFields = (object, names) => object !== null && typeof object === "object" && !Array.isArray(object) &&
+    Object.keys(object).length === names.length && names.every(name => Object.prototype.hasOwnProperty.call(object, name));
+  const u64 = (v) => typeof v === "string" && /^(0|[1-9][0-9]{0,19})$/.test(v) && BigInt(v) <= 18446744073709551615n;
+  if (!value || value.format_version !== 1 || value.scope !== "fixed_ksu_stopped_account_v1" ||
+      value.context_confirmed !== true || value.owner_stopped !== true || value.original_resources_closed !== true ||
+      value.original_close_uncertain !== false || value.configuration_changed !== false || value.service_started !== false ||
+      value.requires_explicit_restart !== true || value.management_token_changed !== false || value.remote_backup_complete !== false ||
+      value.first_error !== null || value.plaintext_displayed !== false || Object.prototype.hasOwnProperty.call(value, "secret") ||
+      !exactFields(request, ["format_version", "binding", "export_name", "action", "username"]) || request.format_version !== 1 ||
+      request.action !== "rotate-one" || request.username !== "" || !validExportName(request.export_name) ||
+      !exactFields(binding, ["module", "deployment", "gateway", "credential", "control_device", "control_inode", "control_uid", "original_files", "original_parents"]) ||
+      !["module", "deployment", "gateway", "credential"].every(key => restoreId(binding[key], 64)) ||
+      !u64(binding.control_device) || !u64(binding.control_inode) || !Number.isSafeInteger(binding.control_uid) ||
+      binding.control_uid < 0 || binding.control_uid > 4294967295 ||
+      !["original_files", "original_parents"].every(key => Array.isArray(binding[key]) && binding[key].length === 4 &&
+        binding[key].every(row => Array.isArray(row) && row.length === 2 && row.every(u64))) || !Array.isArray(value.accounts) ||
+      value.accounts.length < 1 || value.accounts.length > 64 || !value.accounts.every(validExportName) ||
+      new Set(value.accounts).size !== value.accounts.length) throw new Error("Stopped account context not confirmed");
+  return value;
+}
+
+function showAccountContext(value) {
+  accountContext = validAccountContext(value);
+  fields["account-list"].textContent = `导出 ${value.request.export_name} 的已有账号：${value.accounts.join("、")}。`;
+  fields["account-detail"].textContent = accountReviewRequired ?
+    "账号变更需要核查。普通读取不会解锁启动；请使用明确的核查操作，不要直接重试保存。" :
+    "原私有配置与停止属主已核对并关闭。选择一个已有账号轮换，或填写不存在的新账号；新增只获读取授权。";
+}
+
+function accountRequest(action) {
+  if (!accountContext || !validExportName(fields["account-username"].value)) throw new Error("Select a valid account");
+  const username = fields["account-username"].value;
+  const exists = accountContext.accounts.includes(username);
+  if (!["rotate-one", "add-one-readonly", "disclose-one"].includes(action) ||
+      (action === "add-one-readonly" ? exists : !exists)) throw new Error("Account action scope differs");
+  const request = {...accountContext.request, action, username};
+  const bytes = new TextEncoder().encode(JSON.stringify(request));
+  if (bytes.length > 8192) throw new Error("Account request exceeds bound");
+  return {request, hex:Array.from(bytes, byte => byte.toString(16).padStart(2, "0")).join("")};
+}
+
+fields["account-context"].addEventListener("click", async () => {
+  if (busy || !stoppedVerified) return;
+  clearAccountContext(); const epoch = accountEpoch; setBusy(true);
+  try {
+    const value = await readJson("account-context");
+    if (epoch !== accountEpoch || document.hidden) throw new Error("Context focus changed");
+    showAccountContext(value);
+  } catch (error) { clearAccountContext(); fields["account-detail"].textContent = "账号上下文无法确认。保持停止，核查固定私有部署、单个导出和原凭据。"; }
+  finally { setBusy(false); }
+});
+
+fields["account-save"].addEventListener("click", async () => {
+  if (busy || !stoppedVerified || accountReviewRequired) return;
+  let pending;
+  try { pending = accountRequest(fields["account-action"].value); }
+  catch (error) { fields["account-detail"].textContent = "请填写与操作对应的有效账号：轮换须已存在，新增须不存在；名称仅含字母、数字、下划线或短横线。"; return; }
+  const confirmationEpoch = accountEpoch;
+  if (!window.confirm(pending.request.action === "rotate-one" ?
+      `轮换账号 ${pending.request.username}？旧密钥将失效。其它账号与授权保持不变，服务不会启动。` :
+      `新增只读账号 ${pending.request.username}？仅授权当前导出读取，服务不会启动。`)) return;
+  if (!accountContext || confirmationEpoch !== accountEpoch || document.hidden) return;
+  accountReviewRequired = true;
+  clearAccountContext(); const epoch = accountEpoch;
+  toggleContext = null; exportEditContext = null; stoppedVerified = false; setBusy(true);
+  try {
+    const value = await readJson("account", pending.hex);
+    if (epoch !== accountEpoch || document.hidden || !value || value.format_version !== 1 ||
+        value.scope !== "fixed_ksu_stopped_account_v1" || value.action !== pending.request.action || value.username !== pending.request.username ||
+        value.update_confirmed !== true || value.gateway_published !== true || value.configuration_changed !== true ||
+        value.may_have_committed !== false || value.first_error !== null || value.original_resources_closed !== true ||
+        value.original_close_uncertain !== false || value.requires_configuration_review !== false || value.owner_stopped !== true ||
+        value.service_started !== false || value.plaintext_displayed !== false || Object.prototype.hasOwnProperty.call(value, "secret") ||
+        value.management_token_changed !== false || !restoreId(value.gateway_digest, 64)) throw new Error("Account change not confirmed");
+    accountReviewRequired = false;
+    clearRuntime("账号配置已保存，后台未启动。请重新确认停止、读取当前账号；密钥只通过显式显示动作交付。");
+    clearExportTests("账号配置已变，请重新启动并鉴权测试");
+    fields.exports.textContent = ""; fields.exports.hidden = true;
+    fields["account-detail"].textContent = "账号变更及原资源关闭已确认。旧凭据与配置备份保留且不自动删除。先确认停止再读取账号，可显式显示新密钥；启动后另做真实鉴权测试。";
+  } catch (error) {
+    fields["account-detail"].textContent = "本次账号变更未确认，可能已经提交。启动保持锁定；不要重试、回滚或删除凭据。重新确认停止后明确核查当前配置。";
+  } finally { pending = null; setBusy(false); }
+});
+
+fields["account-review"].addEventListener("click", async () => {
+  if (busy || !stoppedVerified || !accountReviewRequired) return;
+  clearAccountContext(); const epoch = accountEpoch; setBusy(true);
+  try {
+    const before = validAccountContext(await readJson("account-context"));
+    if (epoch !== accountEpoch || document.hidden) throw new Error("Review focus changed");
+    showAccountContext(before);
+    if (!window.confirm("请核查当前账号、固定网关配置及保留的凭据/备份。确认当前配置是要使用的版本后，重新核验并解锁本页面启动；不会启动、删除或回滚。")) return;
+    const after = validAccountContext(await readJson("account-context"));
+    if (epoch !== accountEpoch || document.hidden || JSON.stringify(before.request.binding) !== JSON.stringify(after.request.binding)) {
+      throw new Error("Review configuration changed");
+    }
+    showAccountContext(after); accountReviewRequired = false;
+    fields["account-detail"].textContent = "已按你的明确核查重新确认当前配置。启动锁已解除；仍需另行读取网关开关并显式启动。";
+  } catch (error) { clearAccountContext(); fields["account-detail"].textContent = "核查未确认，启动锁保留。请保持停止并检查私有配置与保留的文件。"; }
+  finally { setBusy(false); }
+});
+
+fields["account-disclose"].addEventListener("click", async () => {
+  if (busy || !stoppedVerified || accountReviewRequired) return;
+  let pending;
+  try { pending = accountRequest("disclose-one"); }
+  catch (error) { fields["account-detail"].textContent = "请先读取当前账号并填写一个已有账号。"; return; }
+  const confirmationEpoch = accountEpoch;
+  if (!window.confirm(`仅在当前页面显示 ${pending.request.username} 的当前访问密钥30秒？请确认周围无人观看。不会复制、记录或启动服务。`)) return;
+  if (!accountContext || confirmationEpoch !== accountEpoch || document.hidden) return;
+  hideAccountSecret(); const epoch = accountEpoch; setBusy(true);
+  try {
+    let value = await readJson("account-disclose", pending.hex);
+    if (epoch !== accountEpoch || document.hidden || !value || value.format_version !== 1 || value.scope !== "fixed_ksu_stopped_account_v1" ||
+        value.action !== "disclose-one" || value.username !== pending.request.username || value.disclosure_confirmed !== true ||
+        value.first_error !== null || value.original_resources_closed !== true || value.original_close_uncertain !== false ||
+        value.configuration_changed !== false || value.service_started !== false || value.plaintext_displayed !== true ||
+        typeof value.secret !== "string" || !/^[0-9a-f]{64}$/.test(value.secret)) throw new Error("Disclosure not confirmed");
+    fields["account-secret"].textContent = `${pending.request.username}：${value.secret}`;
+    fields["account-secret"].hidden = false;
+    delete value.secret; value = null;
+    accountSecretTimer = setTimeout(hideAccountSecret, 30000);
+    fields["account-detail"].textContent = "仅显示所选当前密钥；30秒后或离开页面立即隐藏。旧密钥拒绝及新密钥可用仍需启动后的真实鉴权测试。";
+  } catch (error) { hideAccountSecret(); fields["account-detail"].textContent = "当前密钥未能确认交付；未采用旧上下文或未知回调。重新确认停止并读取账号。"; }
+  finally { pending = null; setBusy(false); }
+});
+fields["account-hide"].addEventListener("click", () => { accountEpoch += 1; hideAccountSecret(); });
+fields["account-username"].addEventListener("input", hideAccountSecret);
+fields["account-action"].addEventListener("change", hideAccountSecret);
+window.addEventListener("blur", () => { clearAccountContext(); updateBusy(); });
+document.addEventListener("visibilitychange", () => { if (document.hidden) { clearAccountContext(); updateBusy(); } });
+
+fields["replace-inspect-run"].addEventListener("click", async () => {
+  if (busy || !canUseBridge) return;
+  clearReplaceNative("已选择 SQL-only 检查；旧原生观察已清除。");
+  let request;
+  try {
+    request = inspectRequest({space:fields["replace-inspect-space"].value,
+      attempt:fields["replace-inspect-attempt"].value,digest:fields["replace-inspect-digest"].value,
+      path:fields["replace-inspect-path"].value,seconds:fields["replace-inspect-seconds"].value});
+  } catch (error) {
+    clearReplaceInspection("请明确填写小写 ID、digest、有效相对路径与 6–600 整数秒；不会修正或执行无效输入。");
+    return;
+  }
+  clearReplaceInspection("正在观察明确记录。等待同一次原回调，不自动重试。");
+  const epoch = replaceInspectionEpoch;
+  setBusy(true);
+  try {
+    const value = await readJson("replace-inspect",request);
+    if (replaceInspectionEpoch !== epoch || document.hidden) return;
+    showReplaceInspection(value);
+  } catch (error) {
+    if (replaceInspectionEpoch === epoch) clearReplaceInspection("诊断未采用或原终态未知。不要据此恢复、删除或重试；请核查原调用。");
+  } finally { request = null; setBusy(false); }
+});
+for (const name of ["space","attempt","digest","path","seconds"]) {
+  fields[`replace-inspect-${name}`].addEventListener("input", () => clearReplaceInspection("输入已改变；旧观察已清除。"));
+}
+window.addEventListener("blur", () => clearReplaceInspection("页面失去观察上下文；旧结果已清除，原回调锁保持。"));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearReplaceInspection("页面已隐藏；旧结果已清除，原回调锁保持。");
+});
+
+fields["replace-native-run"].addEventListener("click", async () => {
+  if (busy || !canUseBridge) return;
+  let request;
+  try {
+    request = inspectRequest({space:fields["replace-inspect-space"].value,attempt:fields["replace-inspect-attempt"].value,
+      digest:fields["replace-inspect-digest"].value,path:fields["replace-inspect-path"].value,seconds:fields["replace-inspect-seconds"].value});
+  } catch (error) { clearReplaceNative("请明确填写五项有效范围；不会修正输入或启动无效观察。"); return; }
+  clearReplaceInspection("已显式选择原生槽位观察；这不是 SQL-only 检查。");
+  clearReplaceNative("正在等待本次 SQL / 原生三槽位 / SQL 观察的原回调，不自动重试。");
+  const epoch = replaceNativeEpoch;
+  setBusy(true);
+  try {
+    const value = await readJson("replace-observe-native",request);
+    if (replaceNativeEpoch !== epoch || document.hidden) return;
+    showReplaceNative(value);
+  } catch (error) {
+    if (replaceNativeEpoch === epoch) clearReplaceNative("原生诊断未采用或原终态未知；不得据此恢复、删除或重试。");
+  } finally { request = null; setBusy(false); }
+});
+for (const name of ["space","attempt","digest","path","seconds"]) {
+  fields[`replace-inspect-${name}`].addEventListener("input", () => clearReplaceNative("输入已改变；旧原生观察已清除。"));
+}
+window.addEventListener("blur", () => clearReplaceNative("页面离开；原生结果已清除，原回调锁保持。"));
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) clearReplaceNative("页面已隐藏；原生结果已清除，原回调锁保持。");
+});
+
+fields["directory-run"].addEventListener("click",async()=>{
+  if(pendingBridge||busy||!canUseBridge)return;
+  let request;
+  try{
+    if(fields["directory-confirm"].checked!==true)throw new Error("Explicit confirmation required");
+    request=directoryRequest({space:fields["directory-space"].value,expected:fields["directory-expected"].value,
+      path:fields["directory-path"].value,seconds:fields["directory-seconds"].value});
+  }catch(_){clearDirectory("请明确填写四项有效范围并确认本次目录写入；无效输入不会执行。");return;}
+  clearDirectory("正在等待这次本机目录写入的原回调；不会自动重试。");
+  const epoch=directoryEpoch;setBusy(true);
+  try{
+    const value=await readJson("mkdir-once",request);
+    if(directoryEpoch!==epoch||document.hidden)return;
+    showDirectory(value);
+  }catch(_){if(directoryEpoch===epoch)clearDirectory("本机目录结果未采用或原终态未知；不得直接重试，请核查原调用。");}
+  finally{setBusy(false);}
+});
+for(const name of ["space","expected","path","seconds"])fields[`directory-${name}`].addEventListener("input",()=>clearDirectory("输入已改变；旧目录摘要和确认已清除。"));
+window.addEventListener("blur",()=>clearDirectory("页面离开本次上下文；旧目录摘要清除，原回调锁保持。"));
+document.addEventListener("visibilitychange",()=>{if(document.hidden)clearDirectory("页面已隐藏；原回调锁保持。目录状态 UNKNOWN。");});
+
+fields["copy-run"].addEventListener("click",async()=>{
+  if(busy)return;
+  let request;
+  try{if(fields["copy-confirm"].checked!==true)throw new Error("Explicit confirmation required");
+    request=copyRequest({space:fields["copy-space"].value,entry:fields["copy-entry"].value,expected:fields["copy-expected"].value,
+      source:fields["copy-source"].value,destination:fields["copy-destination"].value,seconds:fields["copy-seconds"].value});}
+  catch(_){clearCopy("请明确填写六项有效范围并确认本次复制；目标必须未占用，且内容已在 CAS 中核验。");return;}
+  clearCopy("正在等待本次原文件复制回调；不会自动重试。");
+  const epoch=copyEpoch;setBusy(true);
+  try{const value=await readJson("copy-once",request);if(copyEpoch!==epoch||document.hidden)return;showCopy(value);}
+  catch(_){if(copyEpoch===epoch)clearCopy("复制结果未采用或原终态未知；不能直接重试，请核查原调用。");}
+  finally{setBusy(false);}
+});
+for(const name of ["space","entry","expected","source","destination","seconds"])fields[`copy-${name}`].addEventListener("input",()=>clearCopy("输入已改变；旧复制摘要和确认已清除。"));
+window.addEventListener("blur",()=>clearCopy("页面离开本次上下文；原回调锁保持，不能直接重试复制。"));
+document.addEventListener("visibilitychange",()=>{if(document.hidden)clearCopy("页面已隐藏；复制状态 UNKNOWN，原回调锁保持。");});
+fields["delete-run"].addEventListener("click",async()=>{
+  if(pendingBridge||busy||!canUseBridge)return;
+  let request;
+  try{
+    if(fields["delete-confirm"].checked!==true)throw new Error("Explicit confirmation required");
+    request=deleteRequest({space:fields["delete-space"].value,entry:fields["delete-entry"].value,expected:fields["delete-expected"].value,
+      path:fields["delete-path"].value,seconds:fields["delete-seconds"].value});
+  }catch(_){clearDelete("请明确填写五项有效范围并确认本次文件移除；无效输入不会执行。");return;}
+  clearDelete("正在等待这次本机文件移除的原回调；不会自动重试。");
+  const epoch=deleteEpoch;setBusy(true);
+  try{
+    const value=await readJson("delete-once",request);
+    if(deleteEpoch!==epoch||document.hidden)return;
+    showDelete(value);
+  }catch(_){if(deleteEpoch===epoch)clearDelete("文件移除结果未采用或原终态未知；不能直接重试，请核查原调用。");}
+  finally{request=null;setBusy(false);}
+});
+for(const name of ["space","entry","expected","path","seconds"])fields[`delete-${name}`].addEventListener("input",()=>clearDelete("输入已改变；旧文件移除摘要和确认已清除。"));
+window.addEventListener("blur",()=>clearDelete("页面离开本次上下文；原回调锁保持。"));
+document.addEventListener("visibilitychange",()=>{if(document.hidden)clearDelete("页面已隐藏；原回调锁保持，文件移除状态 UNKNOWN。");});
 
 if (canUseBridge) {
   refresh();

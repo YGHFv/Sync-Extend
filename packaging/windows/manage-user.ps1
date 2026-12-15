@@ -3,7 +3,9 @@
 param(
     [Parameter(Mandatory, Position = 0)]
     [ValidateSet('install', 'start', 'resume', 'status', 'stop', 'upgrade', 'rollback', 'uninstall', 'webdav-enable', 'webdav-disable',
-        'restore', 'restore-resume', 'webdav-export-context', 'webdav-export-apply')][string]$Action,
+        'restore', 'restore-resume', 'webdav-export-context', 'webdav-export-apply', 'webdav-account-context', 'webdav-account-apply',
+        'management-token-context', 'management-token-apply', 'management-token-resume-context',
+    'configuration-relocation-context', 'configuration-relocation-apply', 'configuration-relocation-status', 'configuration-relocation-recover')][string]$Action,
     [string]$InstallRoot = (Join-Path $env:LOCALAPPDATA 'SyncExtend\install'),
     [string]$Package = (Join-Path $PSScriptRoot 'package.json'),
     [string]$Deployment = (Join-Path $env:LOCALAPPDATA 'SyncExtend\client\deployment.json'),
@@ -13,6 +15,8 @@ param(
     [string]$RestoreRequestHex,
     [string]$ExportName,
     [string]$ExportRequest,
+    [string]$RelocationDestination,
+    [string]$RelocationRequest,
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$RestorePreviewDigest,
     [long]$RestorePreviewAtMs,
     [string]$RestoreBudgets,
@@ -37,6 +41,9 @@ $markerPath = Join-Path $root 'owner.json'
 $statePath = Join-Path $root 'state.json'
 $versions = Join-Path $root 'versions'
 $pendingRestorePath = Join-Path $root 'pending-restore.json'
+$pendingConfigurationRelocationPath = Join-Path $root 'pending-configuration-relocation.json'
+$script:configurationRelocation = $null
+$script:relocationBootstrap = $null
 $script:restoreLaunchPending = $null
 # In-memory ownership of the exact child created by this restore invocation.
 # This Process object is never serialized or used as a persistent grant.
@@ -191,7 +198,47 @@ function Confirm-PackageImage {
         (Get-FileHash -LiteralPath $imagePath -Algorithm SHA256).Hash -ne $Manifest.sha256) {
         throw 'The package executable differs from its declared size or hash.'
     }
+    if ($script:configurationRelocation) {
+        Assert-ConfigurationRelocationPackage $imagePath $Manifest
+    }
     return $imagePath
+}
+
+function Assert-ConfigurationRelocationPackage([string]$Image, $Manifest) {
+    # A manifest flag alone cannot make an older PE or management script
+    # understand the selector. Probe the exact hash-bound PE and require its
+    # compiled lifecycle script to match both the inventory and actual script.
+    $capability = Invoke-SyncExtendJson $Image @('windows-configuration-relocation-capabilities')
+    $scriptEntry = @($Manifest.package_files | Where-Object path -CEQ 'manage-user.ps1')
+    $scriptPath = Join-Path ([IO.Path]::GetDirectoryName($Image)) 'manage-user.ps1'
+    if ($capability.format_version -ne 1 -or $capability.configuration_relocation_protocol -ne 1 -or
+        $capability.scope -cne 'configuration_and_credentials_only' -or
+        $capability.original_data_location_retained -ne $true -or
+        $capability.source_public_copies_retained -ne $true -or
+        $capability.stage86b_data_relocation_complete -ne $false -or
+        $capability.managed_script_lf_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+        $scriptEntry.Count -ne 1 -or (Get-Item -LiteralPath $scriptPath).Length -ne $scriptEntry[0].bytes -or
+        (Get-FileHash -LiteralPath $scriptPath -Algorithm SHA256).Hash -ine $scriptEntry[0].sha256) {
+        throw 'This selected package does not support the explicit configuration relocation protocol.'
+    }
+    $scriptText = [IO.File]::ReadAllText($scriptPath, [Text.UTF8Encoding]::new($false, $true)).Replace("`r`n", "`n")
+    $callerText = [IO.File]::ReadAllText($PSCommandPath, [Text.UTF8Encoding]::new($false, $true)).Replace("`r`n", "`n")
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        $scriptHash = [Convert]::ToHexString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($scriptText))).ToLowerInvariant()
+        $callerHash = [Convert]::ToHexString($hash.ComputeHash([Text.Encoding]::UTF8.GetBytes($callerText))).ToLowerInvariant()
+    } finally { $hash.Dispose() }
+    $prior = $script:relocationBootstrap
+    $knownPrior = $prior -and (Test-SamePackageManifest $Manifest $prior.Selected) -and
+        $Manifest.version_id -ceq $prior.Selected.version_id -and
+        $Manifest.sha256 -ceq $prior.Selected.sha256 -and
+        $Manifest.source_tree -ceq $prior.Predecessor.source_tree -and
+        $scriptHash -ceq $prior.Predecessor.managed_script_lf_sha256 -and
+        $callerHash -ceq $prior.CandidateScriptHash
+    if ($scriptHash -cne $capability.managed_script_lf_sha256 -or
+        ($callerHash -cne $scriptHash -and !$knownPrior)) {
+        throw 'Use the selected package management script that understands this configuration relocation.'
+    }
 }
 
 function Install-Package {
@@ -199,6 +246,26 @@ function Install-Package {
     $manifestPath = Resolve-SyncExtendPath $ManifestPath -File
     $manifest = Read-SyncExtendJson $manifestPath 65536
     $imagePath = Get-PackageImage $manifest
+    # Installation publishes the complete bounded package, including the exact
+    # management script required by relocation-aware lifecycle checks. Legacy
+    # installed images remain stoppable; incomplete old versions are never
+    # silently repaired or adopted as complete packages.
+    $allowed = @('client-view.ps1', 'client.ps1', 'configure-client.ps1', 'launch-client.ps1',
+        'manage-user.ps1', 'map-webdav.ps1', 'protected-deployment-client.ps1',
+        'protected-deployment-owner.ps1', 'register-service.ps1', 'run.ps1',
+        'Start-SyncExtend.cmd', 'syncd.exe', 'windows-common.ps1',
+        'windows-native-launch.cs', 'windows-owner-channel.cs')
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $total = [long]0
+    if ($manifest.package_files.Count -ne $allowed.Count) { throw 'A complete supported Windows package inventory is required.' }
+    foreach ($entry in $manifest.package_files) {
+        if ($entry.path -cnotin $allowed -or !$seen.Add($entry.path) -or
+            $entry.bytes -gt $(if ($entry.path -ceq 'syncd.exe') { 536870912 } else { 1048576 })) {
+            throw 'The Windows package contains an unsupported member or exceeds its bound.'
+        }
+        $total += $entry.bytes
+        if ($total -gt 551550976) { throw 'The complete Windows package exceeds its byte bound.' }
+    }
     $packageDirectory = [IO.Path]::GetDirectoryName($manifestPath)
     Confirm-PackageInventory $packageDirectory $manifest
     $source = Confirm-PackageImage (Join-Path $packageDirectory 'syncd.exe') $manifest
@@ -209,15 +276,50 @@ function Install-Package {
         if ($stored.version_id -cne $manifest.version_id -or !(Test-SamePackageManifest $stored $manifest)) {
             throw 'This version is already installed with different source or package content.'
         }
+        $null = Resolve-SyncExtendPath $directory -Directory
+        Confirm-PackageInventory $directory $manifest
     } else {
         $staging = Resolve-SyncExtendPath (Join-Path $versions ('.new-' + [Guid]::NewGuid().ToString('N')))
-        [void][IO.Directory]::CreateDirectory($staging)
+        $stageSecurity = [Security.AccessControl.DirectorySecurity]::new()
+        $stageSecurity.SetOwner($sid)
+        $stageSecurity.SetAccessRuleProtection($true, $false)
+        $stageSecurity.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+            $sid, 'FullControl', 'ContainerInherit,ObjectInherit', 'None', 'Allow'))
+        [IO.FileSystemAclExtensions]::Create([IO.DirectoryInfo]::new($staging), $stageSecurity)
+        $null = Resolve-SyncExtendPath $staging -Directory
+        $actualSecurity = Get-Acl -LiteralPath $staging
+        $actualRules = @($actualSecurity.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+        if (!$actualSecurity.AreAccessRulesProtected -or
+            $actualSecurity.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
+            $actualRules.Count -ne 1 -or $actualRules[0].IdentityReference -ne $sid -or
+            $actualRules[0].AccessControlType -ne 'Allow') {
+            throw 'The new package staging directory is not private to the current user.'
+        }
+        # Each complete source member was checked above. Copy into the private
+        # unpublished stage with CREATE_NEW semantics, then verify all bytes
+        # again before checking the PE/capability or publishing this version.
+        foreach ($entry in $manifest.package_files) {
+            $sourceMember = Resolve-SyncExtendPath (Join-Path $packageDirectory $entry.path) -File
+            [IO.File]::Copy($sourceMember, (Join-Path $staging $entry.path), $false)
+        }
         $stageImage = Join-Path $staging 'syncd.exe'
-        [IO.File]::Copy($source, $stageImage, $false)
-        $null = Confirm-PackageImage $stageImage $manifest
         Write-SyncExtendJson (Join-Path $staging 'package.json') $manifest
+        Confirm-PackageInventory $staging $manifest
+        $null = Confirm-PackageImage $stageImage $manifest
+        # A failed copy/verification/move retains the original selector and
+        # stage for inspection. No rollback, deletion, or automatic start.
         [IO.Directory]::Move($staging, $directory)
     }
+    $null = Resolve-SyncExtendPath $directory -Directory
+    $finalSecurity = Get-Acl -LiteralPath $directory
+    $finalRules = @($finalSecurity.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]))
+    if (!$finalSecurity.AreAccessRulesProtected -or
+        $finalSecurity.GetOwner([Security.Principal.SecurityIdentifier]) -ne $sid -or
+        $finalRules.Count -ne 1 -or $finalRules[0].IdentityReference -ne $sid -or
+        $finalRules[0].AccessControlType -ne 'Allow') {
+        throw 'The installed package directory is not private to the current user.'
+    }
+    Confirm-PackageInventory $directory $manifest
     $null = Confirm-PackageImage $imagePath $manifest
     return $manifest
 }
@@ -270,6 +372,15 @@ function Start-Installed {
     param($Selected, [string]$Config, $Previous)
     $image = Confirm-PackageImage (Get-PackageImage $Selected -Installed) $Selected
     $deploymentPath = Resolve-SyncExtendPath $Config -File
+    if ($script:configurationRelocation -and
+        ![string]::Equals($deploymentPath, $script:configurationRelocation.destination_deployment,
+            [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'This installation selects the relocated configuration. Use its selected deployment path.'
+    }
+    if ($script:configurationRelocation) {
+        $proof = Invoke-SyncExtendJson $image @('windows-configuration-relocation-stopped', '--install-root', $root, '--deployment', $deploymentPath) -TimeoutMs 90000
+        if (!$proof.owner_stopped -or !$proof.original_resources_closed) { throw 'Relocated configuration did not produce actual stopped resource proof.' }
+    }
     $profile = Read-SyncExtendJson $deploymentPath
     $managementPath = Resolve-SyncExtendPath $profile.management -File
     $binding = @{
@@ -304,6 +415,9 @@ function Start-Installed {
     if ($gateway) {
         $record.gateway = $gateway.path
         $record.gateway_sha256 = $gateway.sha256
+    }
+    if ($script:configurationRelocation) {
+        $record.configuration_relocation = $script:configurationRelocation
     }
     $keepForRestore = $false
     $child = New-SyncExtendLoggedProcess $image @('deployment-run', '--config', $binding.deployment) `
@@ -433,6 +547,7 @@ function Set-InstalledGateway($Record, [bool]$Enable, [int]$Port) {
     if ($Enable -and $gateway -and $gateway.enabled) { throw 'WebDAV is already enabled in this profile.' }
     if ($gateway -and $scopeOptions.Count) { throw 'This gateway already has a configured export scope.' }
     if (!$Enable -and (!$gateway -or !$gateway.enabled)) { throw 'WebDAV is already disabled in this profile.' }
+    if ($script:configurationRelocation -and !$gateway) { throw 'Adding a new gateway after configuration relocation requires a separate explicit transaction.' }
     if ($Enable -and !$gateway -and $Port -eq [Net.IPEndPoint]::Parse((Read-SyncExtendJson $configuration.management).address).Port) {
         throw 'Use a different WebDAV port from local management.'
     }
@@ -478,14 +593,15 @@ function Set-InstalledGateway($Record, [bool]$Enable, [int]$Port) {
     }
 }
 
-function Invoke-InstalledExport($Record, [bool]$Apply) {
+function Invoke-InstalledExport($Record, [bool]$Apply, [bool]$AccountChange = $false, [bool]$ManagementToken = $false, [bool]$ResumeToken = $false) {
     if (!$Record -or $Record.state -cne 'stopped' -or !$Record.process_exit_verified -or $Record.exit_code -ne 0 -or
         !$Record.owner_generation -or ($OwnerGeneration -and $OwnerGeneration -cne $Record.owner_generation) -or
         ![string]::Equals((Resolve-SyncExtendPath $Deployment -File), $Record.deployment, [StringComparison]::OrdinalIgnoreCase)) {
         throw 'Stop this managed profile successfully before editing its existing exports.'
     }
     $image = Confirm-PackageImage (Get-PackageImage $Record.selected -Installed) $Record.selected
-    $arguments = @('windows-webdav-export', '--install-root', $root, '--deployment', $Record.deployment,
+    $nativeAction = if ($ManagementToken) { 'windows-management-token' } elseif ($AccountChange) { 'windows-webdav-account' } else { 'windows-webdav-export' }
+    $arguments = @($nativeAction, '--install-root', $root, '--deployment', $Record.deployment,
         '--owner-generation', $Record.owner_generation)
     if ($Apply) {
         # Keep the outer launcher command line bounded too. The native command
@@ -497,12 +613,133 @@ function Invoke-InstalledExport($Record, [bool]$Apply) {
         }
         $arguments += @('--request', $requestPath)
     } else {
-        $arguments += '--context'
-        if ($ExportName) { $arguments += @('--export-name', $ExportName) }
+        $arguments += $(if ($ResumeToken) { '--resume-context' } else { '--context' })
+        if (!$ManagementToken -and !$AccountChange -and $ExportName) { $arguments += @('--export-name', $ExportName) }
     }
     # Native operation.lock plus original handles are authoritative. The caller
     # owns its request file and removes it only after this actual helper ends.
     Invoke-SyncExtendJson $image $arguments -TimeoutMs 90000
+}
+
+
+function Invoke-ConfigurationRelocation($Record) {
+    if (!$Record) { throw 'A selected installed profile is required.' }
+    $image = Confirm-PackageImage (Get-PackageImage $Record.selected -Installed) $Record.selected
+    $arguments = @('--install-root', $root, '--deployment', $Record.deployment)
+    if ($Action -cin @('configuration-relocation-status', 'configuration-relocation-recover')) {
+        $arguments = @('windows-configuration-relocation-inspect') + $arguments
+        if ($Action -ceq 'configuration-relocation-recover') { $arguments += '--complete' }
+    } else {
+        if ($Record.state -cne 'stopped' -or !$Record.process_exit_verified -or $Record.exit_code -ne 0 -or
+            ($OwnerGeneration -and $OwnerGeneration -cne $Record.owner_generation) -or
+            ![string]::Equals((Resolve-SyncExtendPath $Deployment -File), $Record.deployment, [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Stop the selected installed profile successfully before relocating configuration.'
+        }
+        $arguments += @('--owner-generation', $Record.owner_generation)
+        if ($Action -ceq 'configuration-relocation-apply') {
+            if (!$RelocationRequest) { throw 'A bounded private relocation request file is required.' }
+            $requestPath = Resolve-SyncExtendPath $RelocationRequest -File
+            if ((Get-Item -LiteralPath $requestPath).Length -lt 1 -or (Get-Item -LiteralPath $requestPath).Length -gt 32768) {
+                throw 'The private relocation request exceeds its bound.'
+            }
+            $arguments = @('windows-configuration-relocation-apply') + $arguments + @('--request', $requestPath)
+        } else {
+            if (!$RelocationDestination) { throw 'Choose an explicit new private configuration destination.' }
+            $destination = Resolve-SyncExtendPath $RelocationDestination
+            $arguments = @('windows-configuration-relocation-context') + $arguments + @('--destination', $destination)
+        }
+    }
+    Invoke-SyncExtendJson $image $arguments -TimeoutMs 120000
+}
+function Read-ConfigurationRelocationGuardLine($Guard) {
+    $remaining = 305000 - [int]$Guard.Clock.ElapsedMilliseconds
+    if ($remaining -le 0) { throw 'Configuration relocation guard deadline expired.' }
+    $read = $Guard.Process.StandardOutput.ReadLineAsync()
+    if (!$read.Wait($remaining)) { throw 'Configuration relocation guard did not finish.' }
+    $line = $read.GetAwaiter().GetResult()
+    if (!$line -or $line.Length -gt 8192) { throw 'Configuration relocation guard receipt is missing or excessive.' }
+    ConvertFrom-SyncExtendJson $line
+}
+function Start-ConfigurationRelocationGuard($Record) {
+    # Publish/verify only a complete candidate version under the existing
+    # private installation and operation.lock. This changes no state selector,
+    # original installed PE, configuration, or owner. Refusal retains the stage.
+    $candidate = Install-Package $Package
+    $image = Confirm-PackageImage (Get-PackageImage $candidate -Installed) $candidate
+    $capability = Invoke-SyncExtendJson $image @('windows-configuration-relocation-capabilities')
+    $prior = $capability.lifecycle_predecessor_package
+    if (!$prior -or $prior.source_tree -cne '75933fc1a7359790902d6c037bcd0acf8fbe4265' -or
+        $prior.managed_script_lf_sha256 -cne '04f790f5eb368eab73a0540d45d341b63bd0feab51f0d603f35ed8e9b6bfc792') {
+        throw 'The candidate lacks the exact reviewed relocation lifecycle compatibility binding.'
+    }
+    $script:relocationBootstrap = @{ Selected = $Record.selected; Predecessor = $prior;
+        CandidateScriptHash = $capability.managed_script_lf_sha256 }
+    $originalImage = Get-PackageImage $Record.selected -Installed
+    $originalDirectory = [IO.Path]::GetDirectoryName($originalImage)
+    $originalManifest = Read-SyncExtendJson (Join-Path $originalDirectory 'package.json') 65536
+    $null = Get-PackageImage $originalManifest -Installed
+    if (!(Test-SamePackageManifest $originalManifest $Record.selected)) {
+        throw 'The original selected package differs from its installed manifest.'
+    }
+    Confirm-PackageInventory $originalDirectory $Record.selected
+    $null = Confirm-PackageImage $originalImage $Record.selected
+    # The candidate runs the same native guard, which reopens and retains the
+    # actual original selected package/program/script and completed relation.
+    # Its predecessor path binds the full canonical manifest, not this hint.
+    $info = [Diagnostics.ProcessStartInfo]::new()
+    $info.FileName = $image; $info.UseShellExecute = $false; $info.CreateNoWindow = $true
+    $info.RedirectStandardInput = $true; $info.RedirectStandardOutput = $true; $info.RedirectStandardError = $true
+    $info.StandardOutputEncoding = [Text.Encoding]::UTF8; $info.StandardErrorEncoding = [Text.Encoding]::UTF8
+    foreach ($argument in @('windows-configuration-relocation-guard', '--install-root', $root, '--deployment', $Record.deployment)) {
+        $info.ArgumentList.Add($argument)
+    }
+    $process = [Diagnostics.Process]::Start($info)
+    $guard = @{ Process = $process; Error = $process.StandardError.ReadToEndAsync(); Clock = [Diagnostics.Stopwatch]::StartNew(); Ready = $null }
+    try {
+        $ready = Read-ConfigurationRelocationGuardLine $guard
+        if ($ready.format_version -ne 1 -or $ready.state -cne 'configuration_relocation_guard_ready' -or
+            !$ready.input_handles_retained -or $ready.finish_deadline_secs -ne 300 -or $process.HasExited -or
+            $ready.stable_selection_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+            (Get-FileHash -LiteralPath $statePath -Algorithm SHA256).Hash -ine $ready.original_state_sha256) { throw 'Exact completed relocation guard required.' }
+        $guard.Ready = $ready
+        return $guard
+    } catch {
+        $process.StandardInput.Close()
+        if ($process.WaitForExit(310000)) { $process.Dispose() }
+        else {
+            if (!$script:unclosedRelocationGuards) { $script:unclosedRelocationGuards = [Collections.Generic.List[object]]::new() }
+            $script:unclosedRelocationGuards.Add($process)
+        }
+        throw 'Configuration relocation guard was not established. Keep this installation unchanged.'
+    }
+}
+function Complete-ConfigurationRelocationGuard($Guard, [bool]$Success) {
+    $process = $Guard.Process
+    $verified = $false
+    try {
+        if ($Success -and !$process.HasExited -and $Guard.Clock.ElapsedMilliseconds -lt 295000) {
+            $process.StandardInput.Write("finish`n"); $process.StandardInput.Close()
+            $end = Read-ConfigurationRelocationGuardLine $Guard
+            $remaining = [Math]::Max(1, 305000 - [int]$Guard.Clock.ElapsedMilliseconds)
+            $verified = $process.WaitForExit($remaining) -and $process.ExitCode -eq 0 -and
+                $end.format_version -eq 1 -and $end.state -ceq 'configuration_relocation_guard_complete' -and
+                $end.stable_selection_sha256 -ceq $Guard.Ready.stable_selection_sha256 -and
+                $end.original_resources_closed -and $end.selection_relation_verified -and
+                $process.StandardOutput.ReadToEnd().Length -eq 0 -and $Guard.Error.Wait($remaining) -and
+                $Guard.Error.GetAwaiter().GetResult().Length -eq 0
+        }
+    } finally {
+        try { $process.StandardInput.Close() } catch {}
+        if ($process.WaitForExit([Math]::Max(1, 310000 - [int]$Guard.Clock.ElapsedMilliseconds))) {
+            $handle = $process.SafeHandle; $process.Dispose()
+            if (!$handle.IsClosed) { $verified = $false }
+        } else {
+            if (!$script:unclosedRelocationGuards) { $script:unclosedRelocationGuards = [Collections.Generic.List[object]]::new() }
+            $script:unclosedRelocationGuards.Add($process)
+            $verified = $false
+        }
+    }
+    if ($Success -and !$verified) { throw 'Lifecycle completion is unconfirmed because the original configuration relocation guard did not finish. Inspect current state before retrying.' }
 }
 
 function Save-PendingRestore($Pending) {
@@ -1058,14 +1295,29 @@ function Invoke-ManagedRestore($Record, $Pending, [bool]$Resume) {
 }
 
 $lockPath = Resolve-SyncExtendPath (Join-Path $root 'operation.lock')
-$exportAction = $Action -cin @('webdav-export-context', 'webdav-export-apply')
+$exportAction = $Action -cin @('webdav-export-context', 'webdav-export-apply', 'webdav-account-context', 'webdav-account-apply',
+    'management-token-context', 'management-token-apply', 'management-token-resume-context',
+    'configuration-relocation-context', 'configuration-relocation-apply', 'configuration-relocation-status', 'configuration-relocation-recover')
 # An edited gateway has a new current digest; the stopped state intentionally
 # keeps the last running digest. Obtain one native stopped context before taking
 # the lifecycle lock, then bind every byte again under that lock before start.
 $resumeExportBinding = $null
+$resumeManagementProof = $null
 if ($Action -ceq 'resume' -and (Test-Path -LiteralPath $statePath)) {
     $stopped = Read-SyncExtendJson $statePath
-    if ($stopped.state -ceq 'stopped' -and $stopped.gateway -and
+    if ($stopped.state -ceq 'stopped' -and
+        (Get-FileHash -LiteralPath $stopped.management -Algorithm SHA256).Hash -cne $stopped.management_sha256) {
+        $resumeManagementProof = Invoke-InstalledExport $stopped $false $false $true $true
+        if (!$resumeManagementProof.owner_stopped -or !$resumeManagementProof.original_resources_closed -or
+            !$resumeManagementProof.resume_binding_verified -or $resumeManagementProof.owner_generation -cne $stopped.owner_generation -or
+            ![string]::Equals($resumeManagementProof.historical_management_sha256,$stopped.management_sha256,[StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The management selector has no fresh verified stopped rotation binding.'
+        }
+        $resumeExportBinding = @{}
+        foreach ($inputBinding in $resumeManagementProof.inputs) {
+            $resumeExportBinding[$inputBinding.path] = ([string]$inputBinding.sha256).ToUpperInvariant()
+        }
+    } elseif ($stopped.state -ceq 'stopped' -and $stopped.gateway -and
         (Get-FileHash -LiteralPath $stopped.gateway -Algorithm SHA256).Hash -cne $stopped.gateway_sha256) {
         $resumeExportBinding = @{}
         foreach ($path in @($markerPath, $statePath, $stopped.deployment, $stopped.management, $stopped.gateway)) {
@@ -1080,17 +1332,61 @@ if ($Action -ceq 'resume' -and (Test-Path -LiteralPath $statePath)) {
 }
 # Export commands take the exact same lock in native code. Keeping a second
 # conflicting parent-process HANDLE would prevent the command from running.
+$relocationGuard = $null
+$relocationActionCompleted = $false
 $lock = if (!$exportAction) { [IO.File]::Open($lockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
 try {
     $record = if (Test-Path -LiteralPath $statePath) { Read-SyncExtendJson $statePath }
     if ($record -and ($record.format_version -ne 1 -or $record.owner_sid -cne $sid.Value)) { throw 'Install state ownership differs.' }
+    # A pending record excludes lifecycle operations; it is never another active
+    # selector or permission to fall back to the old public configuration.
+    $relocationPending = try {
+        $null = Get-Item -LiteralPath $pendingConfigurationRelocationPath -Force -ErrorAction Stop
+        $true
+    } catch [Management.Automation.ItemNotFoundException] { $false }
+    $relocationNativeAction = $Action -cin @('configuration-relocation-status', 'configuration-relocation-recover')
+    $relocationTerminalShape = if ($relocationPending) { try { Read-SyncExtendJson $pendingConfigurationRelocationPath 65536 } catch { $null } }
+    if ($relocationPending -and $Action -cne 'status' -and !$relocationNativeAction -and
+        (!$record.configuration_relocation -or $relocationTerminalShape.phase -cne 'complete')) {
+        throw 'Configuration relocation is unresolved. Inspect and explicitly recover it before starting or changing this installation.'
+    }
+    if ($record.configuration_relocation) {
+        $selection = $record.configuration_relocation
+        if ($selection.format_version -ne 1 -or
+            $selection.transaction_id -cnotmatch '\A[0-9a-f]{32}\z' -or
+            $selection.original_owner_generation -cnotmatch '\A[0-9a-f]{32}\z' -or
+            $selection.source_state_sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+            $selection.selected_inputs_digest -cnotmatch '\A[0-9a-f]{64}\z' -or
+            $selection.source_public_copies_retained -ne $true -or
+            $selection.original_data_location_retained -ne $true -or
+            $selection.stage86b_data_relocation_complete -ne $false -or
+            ![string]::Equals($record.deployment, $selection.destination_deployment,
+                [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'The explicit configuration relocation selection differs. Keep the installation stopped and inspect it.'
+        }
+        $script:configurationRelocation = $selection
+        if ($Action -ceq 'start' -and
+            ![string]::Equals((Resolve-SyncExtendPath $Deployment -File), $selection.destination_deployment,
+                [StringComparison]::OrdinalIgnoreCase)) {
+            throw 'Start requires the explicitly selected relocated deployment path.'
+        }
+    }
+    if ($record.configuration_relocation -and !$exportAction -and $Action -cne 'status') {
+        $relocationGuard = Start-ConfigurationRelocationGuard $record
+    }
     $pending = Get-PendingRestore
     if ($pending -and $Action -cnotin @('status', 'restore-resume')) {
         throw "Restoration transaction $($pending.transaction_id) is pending. Continue it before starting, switching, uninstalling or changing the gateway."
     }
     switch ($Action) {
+        { $_ -cin @('configuration-relocation-context', 'configuration-relocation-apply', 'configuration-relocation-status', 'configuration-relocation-recover') } { Invoke-ConfigurationRelocation $record }
         'webdav-export-context' { Invoke-InstalledExport $record $false }
         'webdav-export-apply' { Invoke-InstalledExport $record $true }
+        'webdav-account-context' { Invoke-InstalledExport $record $false $true }
+        'webdav-account-apply' { Invoke-InstalledExport $record $true $true }
+        'management-token-context' { Invoke-InstalledExport $record $false $false $true }
+        'management-token-apply' { Invoke-InstalledExport $record $true $false $true }
+        'management-token-resume-context' { Invoke-InstalledExport $record $false $false $true $true }
         'restore' { Invoke-ManagedRestore $record $pending $false }
         'restore-resume' { Invoke-ManagedRestore $record $pending $true }
         'install' { Install-Package $Package }
@@ -1120,7 +1416,10 @@ try {
                 }
                 $null = Confirm-Configuration @{
                     deployment = $record.deployment; deployment_sha256 = $record.deployment_sha256
-                    management = $record.management; management_sha256 = $record.management_sha256
+                    management = $record.management
+                    management_sha256 = if ($resumeManagementProof) { ([string]$resumeManagementProof.current_management_sha256).ToUpperInvariant() } else { $record.management_sha256 }
+                    gateway = $record.gateway
+                    gateway_sha256 = if ($resumeManagementProof) { ([string]$resumeManagementProof.current_gateway_sha256).ToUpperInvariant() } else { $resumeExportBinding[$record.gateway] }
                 }
             } else { $null = Confirm-Configuration $record }
             # Retain the selected installed image and previous version. Resuming
@@ -1154,7 +1453,9 @@ try {
                     process_exit_verified = $(if ($record.Contains('process_exit_verified')) { [bool]$record.process_exit_verified } else {
                         $record.state -ceq 'stopped' -and $record.exit_code -eq 0
                     })
-                    management = $health; pending_restore = $pendingView }
+                    management = $health; pending_restore = $pendingView
+                    configuration_relocation_pending = $relocationPending
+                    configuration_relocation = $script:configurationRelocation }
             } finally { if ($process) { $process.Dispose() } }
         }
         'stop' {
@@ -1212,4 +1513,8 @@ try {
             [pscustomobject]@{ uninstalled = $true; profile = $record.deployment; retained_versions = $versions }
         }
     }
-} finally { if ($lock) { $lock.Dispose() } }
+    $relocationActionCompleted = $true
+} finally {
+    try { if ($relocationGuard) { Complete-ConfigurationRelocationGuard $relocationGuard $relocationActionCompleted } }
+    finally { $script:relocationBootstrap = $null; if ($lock) { $lock.Dispose() } }
+}

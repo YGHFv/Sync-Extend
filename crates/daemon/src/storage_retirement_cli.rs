@@ -2,10 +2,41 @@
 use clap::Subcommand;
 use std::path::Path;
 use sync_extend_reconcile::StorageNode;
+#[cfg(target_os = "linux")]
+mod placement;
 
 #[cfg(target_os = "linux")]
 #[derive(Subcommand)]
 pub enum LinuxOwnerAction {
+    /// Persist one fixed all-target schedule without transferring content.
+    SnapshotReplicaScheduleInit { #[arg(long)] plan:std::path::PathBuf },
+    /// One fresh bounded round; unknown effects never replay automatically.
+    SnapshotReplicaScheduleRound {
+        #[arg(long)] plan:std::path::PathBuf,
+        #[arg(long)] expected_generation:u64,
+        #[arg(long,value_parser=clap::value_parser!(u32).range(1..=8))] max_targets_this_round:u32,
+    },
+    /// Read descriptive progress without a target writer or handoff.
+    SnapshotReplicaScheduleStatus {
+        #[arg(long)] schedule_id:String,
+        #[arg(long,value_parser=clap::value_parser!(u32).range(1..=1048576))] max_output_bytes:u32,
+    },
+    /// Replicate one exact snapshot to ALL explicitly listed local targets, then hand off once.
+    SnapshotReplicateLocalAll {
+        #[arg(long)]
+        plan: std::path::PathBuf,
+    },
+    /// Execute one explicit finite plan on the same original acquired graphs.
+    SnapshotPlaceLocalPlan {
+        #[arg(long)]
+        plan: std::path::PathBuf,
+    },
+    /// Place one exact retained snapshot on one fitting explicitly ordered local
+    /// target, hand off its owner reference, then close every original graph.
+    SnapshotPlaceLocalOnce {
+        #[arg(long)]
+        plan: std::path::PathBuf,
+    },
     /// Receive one signed page containing no content, then close that same graph.
     /// This does not create a listener or run a general Storage service.
     ContentFreeReceive {
@@ -67,6 +98,14 @@ pub enum LinuxOwnerAction {
     Status,
     /// Audit original metadata and retained storage history without native actions.
     Audit,
+    /// Commit one operator-selected exact snapshot owner handoff through this
+    /// acquired original node. Does not transfer content or delete CAS bytes.
+    SnapshotHandoff {
+        #[arg(long)]
+        policy: std::path::PathBuf,
+        #[arg(long)]
+        evidence: std::path::PathBuf,
+    },
     /// Inspect one retired original and report its complete stable expectations.
     Inspect {
         #[arg(long)]
@@ -118,6 +157,11 @@ enum ParsedLinuxOwnerAction {
     Init,
     Status,
     Audit,
+    SnapshotHandoff {
+        policy: Box<sync_extend_transport::SnapshotStorageHandoffPolicy>,
+        evidence: Vec<sync_extend_transport::SnapshotStorageHandoffEvidence>,
+        input_closed_descriptors: usize,
+    },
     Inspect(
         sync_extend_core_model::ContentId,
         sync_extend_core_model::ContentId,
@@ -132,6 +176,38 @@ enum ParsedLinuxOwnerAction {
         bool,
     ),
     Cancel(sync_extend_core_model::EntryId),
+}
+
+/// Descriptive operation facts survive later inventory/output/native-close
+/// failure. They grant no retry, physical deletion or new owner authority.
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug)]
+enum SnapshotHandoffEffect {
+    NotAttempted,
+    AttemptedCommitUnknown,
+    CommittedNow,
+    AlreadyCommitted,
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct SnapshotHandoffFailure {
+    first: Box<dyn std::error::Error>,
+    effect: SnapshotHandoffEffect,
+}
+
+#[cfg(target_os = "linux")]
+impl std::fmt::Display for SnapshotHandoffFailure {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "snapshot handoff effect {:?}; no automatic retry or deletion: {}", self.effect, self.first)
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl std::error::Error for SnapshotHandoffFailure {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(self.first.as_ref())
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -181,6 +257,23 @@ pub fn run_linux_owner_before_threads(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let entered = std::time::Instant::now();
     if !(1..=60_000).contains(&owner_timeout_ms) { return Err("owner-timeout-ms must be in 1..=60000".into()); }
+    match action {
+        LinuxOwnerAction::SnapshotReplicaScheduleInit{plan}=>return placement::run_schedule(config_path,Some(plan),None,None,entered,owner_timeout_ms),
+        LinuxOwnerAction::SnapshotReplicaScheduleRound{plan,expected_generation,max_targets_this_round}=>
+            return placement::run_schedule(config_path,Some(plan),Some((*expected_generation,*max_targets_this_round as usize)),None,entered,owner_timeout_ms),
+        LinuxOwnerAction::SnapshotReplicaScheduleStatus{schedule_id,max_output_bytes}=>
+            return placement::run_schedule(config_path,None,None,Some((schedule_id,*max_output_bytes as usize)),entered,owner_timeout_ms),
+        _=>{},
+    }
+    if let LinuxOwnerAction::SnapshotReplicateLocalAll { plan } = action {
+        return placement::run_replicas(config_path, plan, entered, owner_timeout_ms);
+    }
+    if let LinuxOwnerAction::SnapshotPlaceLocalPlan { plan } = action {
+        return placement::run_plan(config_path, plan, entered, owner_timeout_ms);
+    }
+    if let LinuxOwnerAction::SnapshotPlaceLocalOnce { plan } = action {
+        return placement::run(config_path, plan, entered, owner_timeout_ms);
+    }
     use std::sync::Arc;
     use sync_extend_reconcile::{read_linux_storage_owner_config_until, LinuxStorageOwner};
     use super::storage::owner_acquire::RetainedPreServiceStorage;
@@ -208,11 +301,37 @@ pub fn run_linux_owner_before_threads(
     check_owner_invocation(budget)?;
     // Parse both complete typed inputs and IDs before owner/native acquisition.
     let parsed = match action {
-        LinuxOwnerAction::Run { .. } | LinuxOwnerAction::Capture { .. } | LinuxOwnerAction::ContentFreeReceive { .. } | LinuxOwnerAction::ContentFreeReceivePlan { .. } => unreachable!("handled before ordinary owner inspection"),
+        LinuxOwnerAction::SnapshotReplicaScheduleInit { .. } | LinuxOwnerAction::SnapshotReplicaScheduleRound { .. } |
+        LinuxOwnerAction::SnapshotReplicaScheduleStatus { .. } |
+        LinuxOwnerAction::SnapshotReplicateLocalAll { .. } | LinuxOwnerAction::SnapshotPlaceLocalPlan { .. } | LinuxOwnerAction::SnapshotPlaceLocalOnce { .. } | LinuxOwnerAction::Run { .. } | LinuxOwnerAction::Capture { .. } | LinuxOwnerAction::ContentFreeReceive { .. } | LinuxOwnerAction::ContentFreeReceivePlan { .. } => unreachable!("handled before ordinary owner inspection"),
         LinuxOwnerAction::BootstrapBudget => ParsedLinuxOwnerAction::BootstrapBudget,
         LinuxOwnerAction::Init => ParsedLinuxOwnerAction::Init,
         LinuxOwnerAction::Status => ParsedLinuxOwnerAction::Status,
         LinuxOwnerAction::Audit => ParsedLinuxOwnerAction::Audit,
+        LinuxOwnerAction::SnapshotHandoff { policy, evidence } => {
+            // Parse before owner acquisition. Each helper returns only after
+            // rereading and explicitly closing the same anchored original FD.
+            let (policy_bytes, policy_closed) = super::storage_migration_cli::read_input_closed(
+                policy, 65_536, budget)?;
+            let policy: sync_extend_transport::SnapshotStorageHandoffPolicy =
+                serde_json::from_slice(&policy_bytes)?;
+            policy.validate()?;
+            check_owner_invocation(budget)?;
+            let (evidence_bytes, evidence_closed) = super::storage_migration_cli::read_input_closed(
+                evidence, sync_extend_transport::MAX_CONTROL_BYTES, budget)?;
+            let evidence: Vec<sync_extend_transport::SnapshotStorageHandoffEvidence> =
+                serde_json::from_slice(&evidence_bytes)?;
+            if evidence.len() > 1024 || evidence.len() != policy.required_storage_targets.len() {
+                return Err("snapshot handoff exact bounded explicit target evidence required".into());
+            }
+            check_owner_invocation(budget)?;
+            ParsedLinuxOwnerAction::SnapshotHandoff {
+                policy: Box::new(policy), evidence,
+                input_closed_descriptors: policy_closed.actual_closed_descriptors()
+                    .checked_add(evidence_closed.actual_closed_descriptors())
+                    .ok_or("snapshot handoff input close count overflow")?,
+            }
+        }
         LinuxOwnerAction::Inspect {
             storage_id,
             content_id,
@@ -288,6 +407,7 @@ pub fn run_linux_owner_before_threads(
     if matches!(
         &parsed,
         ParsedLinuxOwnerAction::Inspect(..)
+            | ParsedLinuxOwnerAction::SnapshotHandoff { .. }
             | ParsedLinuxOwnerAction::Admit(..)
             | ParsedLinuxOwnerAction::Execute(..)
             | ParsedLinuxOwnerAction::Cancel(..)
@@ -298,6 +418,19 @@ pub fn run_linux_owner_before_threads(
         );
     }
     match &parsed {
+        ParsedLinuxOwnerAction::SnapshotHandoff { policy, evidence, .. } => {
+            let expected = config.expected_device.as_ref()
+                .ok_or("snapshot handoff actual storage device expectation required")?;
+            if policy.space_id != storage_config.space_id || &policy.storage_device != expected {
+                return Err("snapshot handoff exact configured space and original owner device required".into());
+            }
+            // Signature, exact retained report, independent current keys,
+            // acyclic target set and deadline are checked again by the real
+            // node against its own policy and ledgers before SQL handoff.
+            if evidence.len() != policy.required_storage_targets.len() {
+                return Err("snapshot handoff exact explicit evidence count required".into());
+            }
+        }
         ParsedLinuxOwnerAction::Admit(intent) | ParsedLinuxOwnerAction::Execute(intent, ..) => {
             intent.validate(
                 &storage_config,
@@ -335,6 +468,11 @@ pub fn run_linux_owner_before_threads(
         Ok(node)=>node,
         Err(failure)=>return Err(Box::new(RetainedPreServiceStorage::node_refused(failure,owner,budget).close_remaining(budget))),
     };
+    if matches!(&parsed,ParsedLinuxOwnerAction::Admit(..)|ParsedLinuxOwnerAction::Execute(..)) {
+        return sync_extend_journal::JournalBackupImage::with_original_inspection_deadline(budget.deadline(),|| owned_unix_retirement_action(parsed,node,owner,budget,metadata_before_journal_open));
+    }
+    let is_snapshot_handoff = matches!(&parsed, ParsedLinuxOwnerAction::SnapshotHandoff { .. });
+    let mut handoff_effect = SnapshotHandoffEffect::NotAttempted;
     let report = sync_extend_journal::JournalBackupImage::with_original_inspection_deadline(budget.deadline(),|| -> Result<serde_json::Value, Box<dyn std::error::Error>> {
             let result = match &parsed {
                 ParsedLinuxOwnerAction::BootstrapBudget => {
@@ -342,6 +480,28 @@ pub fn run_linux_owner_before_threads(
                 }
                 ParsedLinuxOwnerAction::Init | ParsedLinuxOwnerAction::Status => {
                     serde_json::Value::Null
+                }
+                ParsedLinuxOwnerAction::SnapshotHandoff { policy, evidence, input_closed_descriptors } => {
+                    check_owner_invocation(budget)?;
+                    handoff_effect = SnapshotHandoffEffect::AttemptedCommitUnknown;
+                    let handed_off = node.handoff_retained_snapshot_storage(policy, evidence)?;
+                    handoff_effect = if handed_off { SnapshotHandoffEffect::CommittedNow }
+                        else { SnapshotHandoffEffect::AlreadyCommitted };
+                    check_owner_invocation(budget)?;
+                    serde_json::json!({
+                        "operation":"snapshot_owner_handoff",
+                        "handed_off":handed_off,
+                        "durable_handoff_present":true,
+                        "storage_id":policy.storage_id,
+                        "required_storage_targets":policy.required_storage_targets,
+                        "original_inputs_explicitly_closed":true,
+                        "actual_input_closed_descriptors":input_closed_descriptors,
+                        "content_transfer_executed":false,
+                        "physical_deletion_executed":false,
+                        "native_applied":false,
+                        "remote_backup_complete":false,
+                        "automatic_placement_executed":false,
+                    })
                 }
                 ParsedLinuxOwnerAction::Audit => serde_json::json!({
                     "admissions":node.storage_retirement_admissions()?,
@@ -462,14 +622,40 @@ pub fn run_linux_owner_before_threads(
                 "pending_resume_authority":false,
             }))
     });
-    match RetainedPreServiceStorage::finish_operation(report,node,owner,budget) {
+    let terminal: Result<(), Box<dyn std::error::Error>> = match RetainedPreServiceStorage::finish_operation(report,node,owner,budget) {
         Ok((report,node_closed,closed)) => {
             let value=serde_json::json!({"result":report,"closed":closed.observation()});
-            check_owner_invocation(budget).and_then(|_|super::print(&value)).map_err(|error|
+            check_owner_invocation(budget).and_then(|_| {
+                if is_snapshot_handoff {
+                    // A fallible stdout write keeps committed effects and the
+                    // actual closed originals in the existing typed error path.
+                    use std::io::Write;
+                    let mut bytes = serde_json::to_vec_pretty(&value)?;
+                    bytes.push(b'\n');
+                    let stdout = std::io::stdout();
+                    let mut output = stdout.lock();
+                    output.write_all(&bytes)?;
+                    output.flush()?;
+                    Ok(())
+                } else {
+                    super::print(&value)
+                }
+            }).map_err(|error|
                 Box::new(super::storage::owner_acquire::ClosedOwnerActionOutputFailure::new(error,node_closed,closed)) as Box<dyn std::error::Error>)
         }
         Err(failure)=>Err(Box::new(failure)),
-    }
+    };
+    // Only the new action adds this pure tail deadline check; legacy operator
+    // terminals keep their existing behavior. No post-output IO is introduced.
+    let terminal = if is_snapshot_handoff {
+        terminal.and_then(|()| check_owner_invocation(budget))
+    } else { terminal };
+    terminal.map_err(|first| {
+        if is_snapshot_handoff {
+            Box::new(SnapshotHandoffFailure { first, effect: handoff_effect })
+                as Box<dyn std::error::Error>
+        } else { first }
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -696,4 +882,92 @@ pub fn run(config: &Path, action: Action) -> Result<(), Box<dyn std::error::Erro
         )?,
     }
     Ok(())
+}
+
+/// Retains the actual original holder and outer Arc together with the first
+/// non-cloned error. Abandonment performs no SQL, retry or native close.
+#[cfg(target_os="linux")]
+struct OwnedRetirementCliFailure<T:'static>{
+    held:Option<T>,owner:Option<std::sync::Arc<sync_extend_reconcile::LinuxStorageOwner>>,
+    first:Option<Box<dyn std::error::Error>>,budget:sync_extend_platform_fs::LinuxStorageCloseBudget,
+}
+#[cfg(target_os="linux")]
+impl<T:'static> std::fmt::Debug for OwnedRetirementCliFailure<T>{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+    f.debug_struct("OwnedRetirementCliFailure").field("first",&self.first).field("actual_holder",&self.held.is_some()).field("actual_outer_owner",&self.owner.is_some()).finish()}}
+#[cfg(target_os="linux")]
+impl<T:'static> std::fmt::Display for OwnedRetirementCliFailure<T>{fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{std::fmt::Display::fmt(self.first.as_ref().expect("actual first error"),f)}}
+#[cfg(target_os="linux")]
+impl<T:'static> std::error::Error for OwnedRetirementCliFailure<T>{fn source(&self)->Option<&(dyn std::error::Error+'static)>{self.first.as_deref()}}
+#[cfg(target_os="linux")]
+impl<T:'static> Drop for OwnedRetirementCliFailure<T>{fn drop(&mut self){
+    if self.held.is_some() || self.owner.is_some(){let _=Box::leak(Box::new((self.held.take(),self.owner.take(),self.first.take(),self.budget)));}
+}}
+#[cfg(target_os="linux")]
+fn retain_owned_retirement_cli<T:'static>(first:Box<dyn std::error::Error>,held:T,owner:std::sync::Arc<sync_extend_reconcile::LinuxStorageOwner>,budget:sync_extend_platform_fs::LinuxStorageCloseBudget)->Box<dyn std::error::Error>{
+    Box::new(OwnedRetirementCliFailure{held:Some(held),owner:Some(owner),first:Some(first),budget})
+}
+#[cfg(target_os="linux")]
+fn owned_unix_retirement_action(
+    action:ParsedLinuxOwnerAction,node:sync_extend_reconcile::StorageNode,
+    owner:std::sync::Arc<sync_extend_reconcile::LinuxStorageOwner>,budget:sync_extend_platform_fs::LinuxStorageCloseBudget,
+    metadata_before_journal_open:impl serde::Serialize,
+)->Result<(),Box<dyn std::error::Error>>{
+    let(node,result)=match action{
+        ParsedLinuxOwnerAction::Admit(intent)=>{
+            let admission=match node.admit_unix_storage_retirement_intent_retaining(&intent,budget){
+                Ok(value)=>value,Err(failure)=>return Err(retain_owned_retirement_cli(Box::new(failure),(),owner,budget)),
+            };
+            let value=match serde_json::to_value(admission.observation()){
+                Ok(value)=>value,Err(first)=>return Err(retain_owned_retirement_cli(Box::new(first),admission,owner,budget)),
+            };
+            let node=match admission.close_retaining(budget){Ok(node)=>node,Err(failure)=>return Err(retain_owned_retirement_cli(Box::new(failure),(),owner,budget))};
+            (node,value)
+        }
+        ParsedLinuxOwnerAction::Execute(intent,disposition,release)=>{
+            let terminal=match node.execute_unix_storage_retirement_intent_retaining(&intent,disposition,budget){
+                Ok(value)=>value,Err(failure)=>return Err(retain_owned_retirement_cli(Box::new(failure),(),owner,budget)),
+            };
+            let(terminal,observed)=match terminal.observation_retaining(){Ok(value)=>value,Err(failure)=>return Err(retain_owned_retirement_cli(Box::new(failure),(),owner,budget))};
+            let(terminal,value)=if release{
+                let(terminal,released)=match terminal.release_retaining(){Ok(value)=>value,Err(failure)=>return Err(retain_owned_retirement_cli(Box::new(failure),(),owner,budget))};
+                (terminal,serde_json::json!({"terminal_before_explicit_release":observed,"explicit_release":released,"original_terminal_witnesses_closed":true}))
+            }else{(terminal,serde_json::json!({"terminal":observed,"explicit_release_requested":false,"content_fence_retained":true,"original_terminal_witnesses_closed":true}))};
+            let node=match terminal.close_retaining(budget){Ok(node)=>node,Err(failure)=>return Err(retain_owned_retirement_cli(Box::new(failure),(),owner,budget))};
+            (node,value)
+        }
+        _=>unreachable!("only consuming fresh retirement branches enter owning dispatch"),
+    };
+    let auxiliary=sync_extend_platform_fs::LinuxStorageRetirementCustodyFailure::auxiliary_custody();
+    let report_result=auxiliary.with_auxiliary(budget,|| (||->Result<serde_json::Value,Box<dyn std::error::Error>>{
+        check_owner_invocation(budget)?;
+        let inventory=node.linux_storage_journal_inventory()?;
+        Ok(serde_json::json!({
+            "status":serde_json::Value::Null,"owner":owner.observation()?,
+            "metadata_before_journal_open":metadata_before_journal_open,
+            "journal":{"schema_version":inventory.schema_version(),"tables":inventory.tables().len(),"stored_rows":inventory.rows().len(),"logical_bytes":inventory.logical_bytes(),"fingerprint":inventory.fingerprint(),"local_state_rows":inventory.rows().iter().filter(|row|row.table()=="local_state").count()},
+            "retirement_result":result,"retirement_history":serde_json::Value::Null,
+            "restore_authority":false,"native_authority":false,"cleanup_authority":false,"pending_resume_authority":false,
+        }))
+    })());
+    let report=match report_result{
+        Err(first)=>return Err(retain_owned_retirement_cli(Box::new(first),(node,auxiliary),owner,budget)),
+        Ok((Err(first),_))=>return Err(retain_owned_retirement_cli(first,(node,auxiliary),owner,budget)),
+        Ok((Ok(_),Some(first)))=>return Err(retain_owned_retirement_cli(Box::new(first),(node,auxiliary),owner,budget)),
+        Ok((Ok(value),None))=>value};
+    // This is reached only after confirmed SQL and explicit child terminals.
+    // It closes the same acquired Node/outer owner in their established order.
+    let(report,node_closed,closed)=match super::storage::owner_acquire::RetainedPreServiceStorage::finish_operation(Ok(report),node,owner,budget){
+        Ok(value)=>value,Err(failure)=>return Err(Box::new(failure)),
+    };
+    let output=(||->Result<(),Box<dyn std::error::Error>>{
+        use std::io::Write;
+        check_owner_invocation(budget)?;
+        let value=serde_json::json!({"result":report,"closed":closed.observation()});
+        let mut bytes=serde_json::to_vec_pretty(&value)?;bytes.push(b'\n');
+        check_owner_invocation(budget)?;
+        let stdout=std::io::stdout();let mut output=stdout.lock();
+        output.write_all(&bytes)?;check_owner_invocation(budget)?;
+        output.flush()?;check_owner_invocation(budget)?;Ok(())
+    })();
+    match output{Ok(())=>Ok(()),Err(first)=>Err(Box::new(super::storage::owner_acquire::ClosedOwnerActionOutputFailure::new(first,node_closed,closed)))}
 }
