@@ -1,6 +1,6 @@
 id=sync_extend
 name=SyncExtend Paired File Alpha
-version=0.1.0
-versionCode=1
+version=1.0.0
+versionCode=10000
 author=YGHFv
 description=Arm64 local history and explicitly paired QUIC file serving. Configuration required; automatic multiway sync is not available.
